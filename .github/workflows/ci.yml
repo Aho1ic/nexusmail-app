@@ -80,7 +80,8 @@ jobs:
           exit 1
 
   swift:
-    runs-on: macos-15
+    # The apps build with the Xcode pinned in scripts/apple-toolchain.env; only this image has it.
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -89,6 +90,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Select the pinned Xcode and install the pinned gomobile
+        run: |
+          source scripts/apple-toolchain.env
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+          go install "golang.org/x/mobile/cmd/gomobile@${GOMOBILE_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Build the mail engine framework
         run: TARGETS=macos bash scripts/build-apple-mailcore.sh
       - name: Test each package
