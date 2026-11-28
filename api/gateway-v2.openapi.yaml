@@ -1,0 +1,777 @@
+openapi: 3.1.0
+info:
+  title: NexusMail Gateway API v2
+  version: 2.0.0
+  description: >-
+    Unified TempMail Gateway API v2 for official hosted and self-hosted instances.
+    Complies with spec_ios_tempmail_subscription_platform.md §8, §12.2, §12.5.
+    Every data-plane route requires a bearer credential: on the official deployment the access token Control
+    issues (Ed25519-signed; the gateway verifies it with Control's public key), on a self-hosted node the node's
+    owner token (NEXUSMAIL_GATEWAY_OWNER_TOKEN). The ingress is authenticated by its own signature instead.
+    On the official deployment, when Control cannot be asked for the account's plan (unreachable, 429 or 5xx), a
+    signed-in request still reads what the account already has; creating a mailbox and reading the quota answer
+    503 `entitlement_unavailable` with `Retry-After`, never 401.
+servers:
+  - url: /api/gateway/v2
+security:
+  - bearerAuth: []
+paths:
+  /capabilities:
+    get:
+      summary: Retrieve runtime gateway capabilities and deployment bounds
+      responses:
+        '200':
+          description: Capabilities snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayCapabilities'
+        '401': { $ref: '#/components/responses/Error' }
+
+  /me/entitlements:
+    get:
+      summary: Get authoritative user entitlement and daily quota ledger
+      responses:
+        '200':
+          description: Entitlement status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EntitlementLedger'
+        '401': { $ref: '#/components/responses/Error' }
+
+  /domains:
+    get:
+      summary: List available domains for temporary mailbox creation
+      responses:
+        '200':
+          description: Available domains list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/DomainSummary' }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /mailboxes:
+    get:
+      summary: List mailboxes owned by the authenticated profile
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [receiving, closed, expired] }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 100 }
+      responses:
+        '200':
+          description: Mailbox list with cursor pagination
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Mailbox' }
+                  next_cursor: { type: string }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Create a temporary mailbox atomically consuming quota
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [domain_id, entitlement_source]
+              properties:
+                domain_id: { type: string }
+                entitlement_source:
+                  type: string
+                  enum: [free_daily, manual_grant, subscription]
+      responses:
+        '201':
+          description: Mailbox created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateMailboxResponse'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409':
+          description: >-
+            `active_mailbox_exists`: an official account holds one receiving mailbox at a time (§9.1), whatever the
+            source; a create while one is still receiving is refused and consumes nothing. A mailbox that has closed
+            (its window ended, its last message arrived, or it was deleted) does not count. Also an idempotency
+            conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '429': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /operations/{key}:
+    get:
+      summary: Query idempotent task status
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Task result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, status, server_time_ms]
+                properties:
+                  key: { type: string }
+                  status: { type: string, enum: [pending, completed, failed] }
+                  resource_id: { type: string }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /mailboxes/{id}:
+    get:
+      summary: Get details of a temporary mailbox
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Mailbox details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mailbox, server_time_ms]
+                properties:
+                  mailbox: { $ref: '#/components/schemas/Mailbox' }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Explicitly delete a mailbox and purge messages
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204':
+          description: Mailbox deleted
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /mailboxes/{id}/extend:
+    post:
+      summary: Extend temporary mailbox retention window (capability controlled)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: If-Match
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [requested_duration_ms]
+              properties:
+                requested_duration_ms: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Mailbox extended
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [mailbox, server_time_ms]
+                properties:
+                  mailbox: { $ref: '#/components/schemas/Mailbox' }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /mailboxes/{id}/live-activity:
+    put:
+      summary: Register the mailbox's Live Activity push token (iOS), so its updates are pushed over APNs
+      description: >
+        Kept in memory until the mailbox's read window closes; register again after an app launch. The push carries
+        the counts, the latest sender's name and the newest code. 501 when the gateway has no APNs key.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, environment]
+              properties:
+                token: { type: string, description: Hex ActivityKit push token }
+                environment: { type: string, enum: [production, sandbox] }
+                message_count: { type: integer, minimum: 0 }
+                latest_sender: { type: string }
+                code: { type: string, maxLength: 32 }
+      responses:
+        '204': { description: Registered }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Forget the mailbox's Live Activity push token
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Forgotten (or never registered) }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /mailboxes/{id}/messages:
+    get:
+      summary: List messages received by a temporary mailbox
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 100 }
+      responses:
+        '200':
+          description: Message headers list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/MessageSummary' }
+                  next_cursor: { type: string }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+
+  /messages/{id}:
+    get:
+      summary: Get sanitized message content and extracted OTP codes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Message details
+          headers:
+            Cache-Control:
+              schema: { type: string, example: 'private, no-store' }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageDetail'
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+    patch:
+      summary: Update message status flags
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: If-Match
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                is_read: { type: boolean }
+                is_starred: { type: boolean }
+      responses:
+        '200':
+          description: Updated message flags
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageSummary'
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /messages/{id}/attachments/{attachment_id}:
+    get:
+      summary: Download message attachment with streaming and range support
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: attachment_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Attachment binary data
+          headers:
+            Content-Type: { schema: { type: string } }
+            Content-Disposition: { schema: { type: string } }
+            Cache-Control: { schema: { type: string, example: 'private, no-store' } }
+          content:
+            application/octet-stream: {}
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '410': { $ref: '#/components/responses/Error' }
+
+  /messages/{id}/raw:
+    get:
+      summary: Export raw RFC822 MIME message
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Raw RFC822 message
+          headers:
+            Content-Type: { schema: { type: string, example: 'message/rfc822' } }
+            Cache-Control: { schema: { type: string, example: 'private, no-store' } }
+          content:
+            message/rfc822: {}
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /events:
+    get:
+      summary: Subscribe to this owner's realtime events over a WebSocket upgrade
+      description: >-
+        Each connection is scoped to the owner the request authenticated as; an event
+        for another owner is never delivered, because an event carrying a foreign
+        mailbox or message id would confirm that resource exists even with no content.
+        The stream is not persisted: after a disconnect the client reconciles over
+        REST, and `sequence` is a per-connection ordering hint, not a durable cursor.
+        Frames are `{type, sequence, occurred_at, data}`. `TEMP_MAIL_RECEIVED` carries
+        `data.mailbox_id` and `data.message_id`; `TEMP_MAILBOX_UPDATED` carries
+        `data.mailbox_id` and `data.change` (`created`, `deleted` or `extended`) and tells
+        the owner's other devices to re-read the mailbox list. Neither carries content.
+      parameters:
+        - name: Upgrade
+          in: header
+          required: true
+          schema: { type: string, enum: [websocket] }
+      responses:
+        '101':
+          description: Switching protocols; the socket streams event frames
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /owner/domains:
+    get:
+      summary: List the owner's receiving domains (self-hosted capability)
+      description: >-
+        Only a self-hosted owner holds this capability. The official deployment answers
+        403 for a plain user, and the route is not merely hidden in the UI: hiding a
+        control while leaving the endpoint callable is not an access control.
+      responses:
+        '200':
+          description: The owner's domains
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/DomainSummary' }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /ingress/deliver:
+    post:
+      summary: Ingress endpoint for Cloudflare Email Worker and MTA delivery
+      description: >-
+        Authenticates via HMAC-SHA256 signature v2 headers over canonical string.
+        Envelope From/To must be RFC 3986 encoded.
+      parameters:
+        - name: X-Nexus-Key-Id
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Nexus-Timestamp-Ms
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Nexus-Nonce
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Nexus-Delivery-Id
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Nexus-Envelope-From
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Nexus-Envelope-To
+          in: header
+          required: true
+          schema: { type: string }
+        - name: X-Nexus-Signature
+          in: header
+          required: true
+          schema: { type: string, example: 'v2=base64url_sig' }
+        - name: X-Nexus-Content-SHA256
+          in: header
+          required: false
+          description: >-
+            The body's SHA-256 as lowercase hex: the value the canonical string's last line already carries, so
+            it adds nothing to sign. It lets the gateway verify the request from its headers before reading the
+            body. A request that states it and verifies is never refused for its source address and may use
+            every concurrent slot; one that does not is the only kind subject to the per-source failure budget
+            (429) and it may hold at most half the slots. A body that differs from the stated digest fails the
+            signature. Senders should always send it.
+          schema: { type: string, pattern: '^[0-9a-f]{64}$' }
+      requestBody:
+        required: true
+        content:
+          message/rfc822: {}
+      security: []
+      responses:
+        '200':
+          description: Message accepted and delivered
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, delivery_id, replayed]
+                properties:
+                  status: { type: string, example: 'accepted' }
+                  delivery_id: { type: string }
+                  replayed:
+                    type: boolean
+                    description: >-
+                      True when this delivery id was already recorded and the response was answered from
+                      its receipt, so nothing new was stored. A sender that retries on failure uses it to
+                      distinguish a redelivery it may stop retrying from a first acceptance.
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404':
+          description: Recipient mailbox not found, or not accepting mail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '409':
+          description: Replayed nonce, or a delivery id reused with different content
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '413':
+          description: >-
+            Message larger than the ingress bound or the recipient mailbox's own per-message limit. Final for this
+            message: a sender must not retry it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '429':
+          description: >-
+            Too many failed deliveries from this source among requests that did not state a verifiable
+            X-Nexus-Content-SHA256 (failures before, during and at the bound of the body read count; accepted
+            traffic never does). A request that authenticated from its headers is never refused this way.
+            Honor Retry-After
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '503':
+          description: >-
+            Ingress is not configured on this deployment, or it is at its concurrent-delivery bound
+            (code ingress_busy, with Retry-After); a temporary condition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >-
+        Official: the Control-issued access token. Self-hosted: the node's owner token.
+  schemas:
+    GatewayCapabilities:
+      type: object
+      required:
+        - instance_id
+        - api_version
+        - deployment
+        - auth_methods
+        - capabilities
+        - limits_version
+        - server_time_ms
+        - purchase_enabled
+      properties:
+        instance_id: { type: string }
+        api_version: { type: string, example: '2.0' }
+        deployment: { type: string, enum: [official, self_hosted] }
+        auth_methods:
+          type: array
+          description: >-
+            The credentials this deployment accepts: official_bearer (the Control-issued access token),
+            owner_token (a self-hosted node's NEXUSMAIL_GATEWAY_OWNER_TOKEN), or api_key and session (the embedded
+            server's own API key or browser session). /capabilities itself requires one of them, so a client
+            learns the kind from its setup (official sign-in, or the credential it was given for the node) and
+            uses this field to confirm the profile matches the deployment.
+          items: { type: string, enum: [official_bearer, owner_token, api_key, session] }
+        capabilities:
+          type: object
+          required: [receive, send, extend, raw_export, shares]
+          properties:
+            receive: { type: boolean }
+            send: { type: boolean }
+            extend: { type: boolean }
+            raw_export: { type: boolean }
+            shares: { type: boolean }
+            owner_domain_admin: { type: boolean }
+            owner_policy_admin: { type: boolean }
+        limits_version: { type: integer }
+        server_time_ms: { type: integer, format: int64 }
+        purchase_enabled: { type: boolean }
+
+    EntitlementLedger:
+      type: object
+      required:
+        - free_quota
+        - server_time_ms
+      properties:
+        free_quota:
+          type: object
+          required: [day, free_used, free_limit, reset_at]
+          properties:
+            day: { type: string, example: '2026-10-10' }
+            free_used: { type: integer }
+            free_limit: { type: integer }
+            reset_at: { type: integer, format: int64 }
+        subscription:
+          type: object
+          properties:
+            status: { type: string, enum: [free, active, grace, billing_retry, expired, revoked] }
+            plan_version: { type: string }
+            expires_at: { type: integer, format: int64 }
+        manual_grants:
+          type: array
+          items:
+            type: object
+            required: [grant_id, remaining, expires_at]
+            properties:
+              grant_id: { type: string }
+              remaining: { type: integer }
+              expires_at: { type: integer, format: int64 }
+        server_time_ms: { type: integer, format: int64 }
+
+    DomainSummary:
+      type: object
+      required: [id, domain, is_default, accepts_new]
+      properties:
+        id: { type: string }
+        domain: { type: string }
+        is_default: { type: boolean }
+        accepts_new: { type: boolean }
+
+    Mailbox:
+      type: object
+      required:
+        - id
+        - address
+        - status
+        - accepted_message_count
+        - max_messages
+        - created_at
+        - accept_until
+        - read_until
+        - offline_read_lease_until
+        - policy_version
+        - entitlement_source
+        - revision
+      properties:
+        id: { type: string }
+        address: { type: string }
+        status: { type: string, enum: [receiving, closed, expired] }
+        accepted_message_count: { type: integer }
+        max_messages: { type: integer }
+        created_at: { type: integer, format: int64 }
+        accept_until: { type: integer, format: int64 }
+        read_until: { type: integer, format: int64 }
+        offline_read_lease_until:
+          type: integer
+          format: int64
+          description: >-
+            DEC-22 short offline read lease (official deployment). Each authenticated online read of the mailbox
+            (GET /mailboxes/{id} and listing its messages) renews it to the server time plus the configured
+            window (at most 60000 ms), never past read_until and never backwards. A client may show cached
+            content offline only until this instant; after it, it must re-verify online. Listing messages renews
+            the lease without restating it; GET /mailboxes/{id} returns the renewed value.
+        policy_version: { type: string }
+        entitlement_source: { type: string, enum: [free_daily, manual_grant, subscription] }
+        revision: { type: integer }
+
+    CreateMailboxResponse:
+      type: object
+      required: [mailbox, quota, server_time_ms]
+      properties:
+        mailbox: { $ref: '#/components/schemas/Mailbox' }
+        quota:
+          type: object
+          required: [day, free_used, free_limit, reset_at]
+          properties:
+            day: { type: string }
+            free_used: { type: integer }
+            free_limit: { type: integer }
+            reset_at: { type: integer, format: int64 }
+        server_time_ms: { type: integer, format: int64 }
+
+    MessageSummary:
+      type: object
+      required:
+        - id
+        - mailbox_id
+        - from
+        - subject
+        - received_at
+        - has_attachments
+        - is_read
+        - is_starred
+        - revision
+      properties:
+        id: { type: string }
+        mailbox_id: { type: string }
+        from: { type: string }
+        subject: { type: string }
+        snippet: { type: string }
+        received_at: { type: integer, format: int64 }
+        has_attachments: { type: boolean }
+        is_read: { type: boolean }
+        is_starred: { type: boolean }
+        otp_codes:
+          type: array
+          items: { type: string }
+        revision: { type: integer }
+
+    MessageDetail:
+      type: object
+      required:
+        - id
+        - mailbox_id
+        - from
+        - subject
+        - received_at
+        - html_body
+        - is_read
+        - is_starred
+        - attachments
+        - revision
+      properties:
+        id: { type: string }
+        mailbox_id: { type: string }
+        from: { type: string }
+        to: { type: string }
+        subject: { type: string }
+        received_at: { type: integer, format: int64 }
+        text_body: { type: string }
+        html_body: { type: string }
+        otp_codes:
+          type: array
+          items: { type: string }
+        is_read: { type: boolean }
+        is_starred: { type: boolean }
+        attachments:
+          type: array
+          items:
+            type: object
+            required: [id, filename, content_type, size_bytes]
+            properties:
+              id: { type: string }
+              filename: { type: string }
+              content_type: { type: string }
+              size_bytes: { type: integer }
+              cid: { type: string }
+        revision: { type: integer }
+
+    ErrorPayload:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details: { type: object }
+
+  responses:
+    Error:
+      description: Error response structure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'

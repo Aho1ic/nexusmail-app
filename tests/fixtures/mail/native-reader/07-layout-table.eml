@@ -1,0 +1,10 @@
+From: Bank <bank@example.invalid>
+To: user@example.invalid
+Subject: Statement
+Message-ID: <table@example.invalid>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<table width="600" cellpadding="8" style="border-collapse:collapse">
+<tr><td style="color:#123456;padding:8px">Balance</td><td align="right" style="font-weight:bold">1,234.56</td></tr>
+</table>

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security issue / 安全问题
+    url: https://github.com/Aho1ic/nexusmail-app/security/advisories/new
+    about: Report privately. Never in a public issue. / 请私密报告，不要发公开 issue。

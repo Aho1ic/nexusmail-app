@@ -1,0 +1,481 @@
+openapi: 3.1.0
+info:
+  title: NexusMail Control API v1
+  version: 1.0.0
+  description: >-
+    Official multi-tenant control plane API for identity, Apple Sign-In, StoreKit 2,
+    and account lifecycle. Complies with spec_ios_tempmail_subscription_platform.md §10, §11, §12.3.
+servers:
+  - url: /api/control/v1
+# Every route takes the Ed25519-signed access token as a bearer credential unless it says otherwise: the sign-in
+# routes are what obtain one, and Apple's notifications authenticate by their own signed payload.
+security:
+  - bearerAuth: []
+paths:
+  /auth/challenges:
+    post:
+      summary: Request a cryptographic challenge for Apple Sign-In
+      description: >-
+        The nonce goes into the Sign in with Apple request verbatim; the identity token that comes back must carry
+        it, which is what binds the sign-in to this challenge. The body is optional.
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                device_hint: { type: string, description: A display hint only; it binds nothing. }
+      responses:
+        '201':
+          description: Challenge generated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge_id, nonce, expires_at_ms]
+                properties:
+                  challenge_id: { type: string }
+                  nonce: { type: string }
+                  expires_at_ms: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /auth/apple:
+    post:
+      summary: Sign in with Apple or register a new official account
+      description: >-
+        The first sign-in creates the account and composes its free entitlement. Limited per source address
+        (429 rate_limited with Retry-After).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, identity_token, device_id]
+              properties:
+                challenge_id: { type: string }
+                identity_token:
+                  type: string
+                  description: The Apple identity token, whose nonce claim must equal the challenge's nonce.
+                device_id: { type: string, description: The device the session (refresh-token family) is bound to. }
+                device_label: { type: string }
+                attestation_object:
+                  type: string
+                  description: Optional App Attest attestation over the challenge; its state is decided by the server.
+      responses:
+        '200':
+          description: Session created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /auth/refresh:
+    post:
+      summary: Rotate refresh token to obtain a new token pair
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: Token rotated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '401': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+
+  /auth/session:
+    delete:
+      summary: Revoke current session
+      description: >-
+        Revokes the session (refresh-token family) the refresh token belongs to, on the account the bearer access
+        token authenticates. Other devices of the account stay signed in. An unknown or already-revoked refresh
+        token still answers 204, so a client that is unsure whether it signed out can retry safely.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '204': { description: Session revoked }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /me:
+    get:
+      summary: Get authenticated user profile
+      responses:
+        '200':
+          description: User profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '401': { $ref: '#/components/responses/Error' }
+
+  /me/devices:
+    get:
+      summary: List registered devices for current user
+      responses:
+        '200':
+          description: Devices list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Device' }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /me/devices/{id}:
+    delete:
+      summary: Revoke a registered device
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Device revoked }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /me/push-tokens:
+    post:
+      summary: Register APNs push notification token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, environment, device_id]
+              properties:
+                token: { type: string }
+                environment: { type: string, enum: [sandbox, production] }
+                device_id: { type: string }
+      responses:
+        '201': { description: Push token registered }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /me/entitlements:
+    get:
+      summary: Get user subscription and grant projections
+      responses:
+        '200':
+          description: User entitlements
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserEntitlements'
+        '401': { $ref: '#/components/responses/Error' }
+
+  /store/products:
+    get:
+      summary: List available StoreKit 2 subscription products and purchases switch
+      responses:
+        '200':
+          description: Products list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [products, purchase_enabled, environment, server_time_ms]
+                properties:
+                  products:
+                    type: array
+                    items:
+                      type: object
+                      required: [product_id, type]
+                      properties:
+                        product_id: { type: string }
+                        type: { type: string }
+                  purchase_enabled: { type: boolean, example: false }
+                  environment: { type: string, enum: [sandbox, production] }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /store/transactions/verify:
+    post:
+      summary: Submit a StoreKit 2 transaction JWS for authoritative verification
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [signed_transaction_jws]
+              properties:
+                signed_transaction_jws: { type: string }
+                # Optional: a transaction on its own still establishes the paid period, and demanding renewal
+                # info would reject valid first purchases.
+                renewal_info_jws: { type: string }
+      responses:
+        '200':
+          description: Transaction verified and entitlements updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verified, transaction_id, status, duplicate, entitlement, pending_apply, server_time_ms]
+                properties:
+                  verified: { type: boolean }
+                  transaction_id: { type: string }
+                  status: { type: string, enum: [free, active, grace, billing_retry, expired, revoked] }
+                  # True when the ledger already held this transaction. A retry after a lost response is the
+                  # normal way this happens, which is why it is a field rather than an error.
+                  duplicate: { type: boolean }
+                  # The same view GET /me/entitlements returns, so a purchase and a read cannot disagree.
+                  entitlement: { $ref: '#/components/schemas/UserEntitlements' }
+                  pending_apply: { type: boolean }
+                  server_time_ms: { type: integer, format: int64 }
+        '202':
+          description: |
+            The transaction was recorded but the entitlement projection has not caught up, so the response
+            carries no entitlement view. Saying so with a server error would tell the client to retry a
+            purchase Apple has already taken.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verified, transaction_id, status]
+                properties:
+                  verified: { type: boolean }
+                  transaction_id: { type: string }
+                  status: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403':
+          description: Purchases are disabled for this deployment (§11.2).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '409':
+          description: |
+            The purchase needs an explicit claim: it carries no appAccountToken, or the subscription lineage
+            is already bound to another account.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '422': { $ref: '#/components/responses/Error' }
+
+  /notifications/apple/store:
+    post:
+      summary: Webhook endpoint for App Store Server Notifications V2
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [signedPayload]
+              properties:
+                signedPayload: { type: string }
+      responses:
+        '200': { description: Notification accepted and acknowledged }
+        '400': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /notifications/apple/identity:
+    post:
+      summary: Webhook endpoint for Apple identity change and account deletion signals
+      security: []
+      description: >-
+        Apple reports that a user changed or deleted their Apple account. The payload is an
+        Apple-signed JWS and is verified before anything is applied; an unverifiable payload is
+        refused and changes nothing. An unknown subject is acknowledged, not errored: after a
+        deletion the identity is gone and Apple may still send a signal.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [payload]
+              properties:
+                payload: { type: string }
+      responses:
+        '200': { description: Notification verified and applied }
+        '400': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /me:
+    delete:
+      summary: Initiate complete account deletion
+      description: >-
+        Revokes sessions, devices and push tokens immediately, and schedules the records for
+        purge after the retention window. Idempotent: a repeat reports the existing job. An
+        active Apple subscription is not a reason to refuse, and deleting does not cancel it.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                apple_authorization_code:
+                  type: string
+                  description: >-
+                    The single-use code from a Sign in with Apple the user confirmed the deletion with. The
+                    server exchanges it and revokes the resulting token after accepting the deletion; it is
+                    never stored. Omitted by older clients.
+      responses:
+        '202':
+          description: Deletion scheduled and access revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, status, access_revoked_at_ms, purge_after_ms, subscription_notice]
+                properties:
+                  user_id: { type: string }
+                  status: { type: string, enum: [requested, revoking, purged, failed] }
+                  access_revoked_at_ms: { type: integer, format: int64 }
+                  purge_after_ms: { type: integer, format: int64 }
+                  subscription_notice: { type: string }
+                  apple_revocation:
+                    type: string
+                    enum: [revoked, code_refused, failed, no_code, not_configured]
+                    description: >-
+                      What happened to the Sign in with Apple authorization. The deletion stands in every
+                      case; only `revoked` means Apple confirmed the revocation.
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: The access token from AuthSession (Ed25519-signed, ten minutes).
+  schemas:
+    AuthSession:
+      type: object
+      required:
+        - user_id
+        - device_id
+        - access_token
+        - refresh_token
+        - expires_at_ms
+      properties:
+        user_id: { type: string }
+        device_id: { type: string }
+        access_token:
+          type: string
+          description: Ed25519-signed bearer credential, valid for ten minutes; accepted by Control and the official gateway.
+        refresh_token: { type: string }
+        expires_at_ms: { type: integer, format: int64 }
+        created:
+          type: boolean
+          description: True when this sign-in created the account.
+        app_account_token:
+          type: string
+          format: uuid
+          description: >-
+            The account's StoreKit binding token, stable for the account. Present when the deployment sells
+            subscriptions; pass it to Product.PurchaseOption.appAccountToken.
+
+    UserProfile:
+      type: object
+      required:
+        - id
+        - status
+        - created_at_ms
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [active, restricted, pending_deletion] }
+        created_at_ms: { type: integer, format: int64 }
+
+    Device:
+      type: object
+      required:
+        - id
+        - device_name
+        - created_at_ms
+        - last_seen_at_ms
+      properties:
+        id: { type: string }
+        device_name: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        last_seen_at_ms: { type: integer, format: int64 }
+
+    UserEntitlements:
+      type: object
+      required:
+        - tier
+        - status
+        - daily_free_quota
+        - server_time_ms
+      properties:
+        tier: { type: string, enum: [free, subscriber] }
+        status: { type: string, enum: [active, grace, billing_retry, expired] }
+        daily_free_quota:
+          type: object
+          required: [used, limit, reset_at_ms]
+          properties:
+            used: { type: integer }
+            limit: { type: integer }
+            reset_at_ms: { type: integer, format: int64 }
+        # The paid state, in the several states of the platform spec rather than as a boolean: a
+        # "will_renew" flag alone would collapse grace and billing-retry into "not active" and cut off a
+        # user Apple still considers paid. `product_id` is the store product this subscription is for, so
+        # the client can name the plan it owns without trusting its own purchase record.
+        subscription:
+          type: object
+          required: [status, plan_version, expires_at_ms, product_id, will_renew]
+          properties:
+            status: { type: string, enum: [free, active, grace, billing_retry, expired, revoked] }
+            plan_version: { type: string }
+            expires_at_ms: { type: integer, format: int64 }
+            product_id: { type: string }
+            will_renew: { type: boolean }
+        server_time_ms: { type: integer, format: int64 }
+
+    ErrorPayload:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details: { type: object }
+
+  responses:
+    Error:
+      description: Error response structure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'

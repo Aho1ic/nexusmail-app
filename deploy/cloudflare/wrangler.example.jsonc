@@ -1,0 +1,62 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "nexusmail-ingress-v2",
+  "main": "ingress-v2.js",
+  "compatibility_date": "2024-10-01",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  // Email Routing and Queues invoke this Worker directly; it needs no public URL. The fetch handler
+  // answers a bare 404 anyway.
+  "workers_dev": false,
+  // Environment variables (non-sensitive)
+  "vars": {
+    "NEXUSMAIL_URL": "https://gateway.example.com",
+    "NEXUSMAIL_KEY_ID": "cf-ingress-v2-01",
+    "MAX_MESSAGE_BYTES": "10485760" // 10 MiB limit
+  },
+  // Encrypted spool objects (AES-256-GCM, key NEXUSMAIL_SPOOL_KEY). A dedicated bucket, separate from
+  // any export or backup bucket (spec §9.5 item 4). Add a lifecycle rule deleting `spool/` objects after
+  // 1 day as the backstop for objects whose cleanup failed; the consumer deletes them within ~5 minutes.
+  "r2_buckets": [
+    {
+      "binding": "SPOOL_BUCKET",
+      "bucket_name": "nexusmail-ingress-spool"
+    }
+  ],
+  // Spool queue: opaque references only (object key, delivery id, envelope, created_at, attempts).
+  "queues": {
+    "producers": [
+      {
+        "queue": "nexusmail-ingress-spool",
+        "binding": "INGRESS_QUEUE"
+      }
+    ],
+    "consumers": [
+      {
+        // The Worker schedules its own retries (backoff 5/10/20/40/60 s, Retry-After as a floor) and stops
+        // at the 5-minute window, which takes at most ~7 retries. max_retries stays above that so a message
+        // reaches the DLQ only when the consumer itself keeps failing; retry_delay applies to those
+        // implicit retries. One message per batch: a hung attempt holds up no other message.
+        "queue": "nexusmail-ingress-spool",
+        "max_batch_size": 1,
+        "max_retries": 10,
+        "retry_delay": 10,
+        "dead_letter_queue": "nexusmail-ingress-dlq"
+      },
+      {
+        // Dead letters are consumed by the same Worker (told apart by queue name): it logs a content-free
+        // alert, deletes the R2 object and acks.
+        "queue": "nexusmail-ingress-dlq",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 3,
+        "retry_delay": 30
+      }
+    ]
+  }
+  // Secrets to configure via CLI:
+  // - NEXUSMAIL_INBOUND_SECRET: wrangler secret put NEXUSMAIL_INBOUND_SECRET
+  // - NEXUSMAIL_SPOOL_KEY (base64 of 32 random bytes):
+  //     openssl rand -base64 32 | wrangler secret put NEXUSMAIL_SPOOL_KEY
+}

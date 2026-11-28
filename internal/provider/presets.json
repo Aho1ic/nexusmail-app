@@ -1,0 +1,80 @@
+{
+  "providers": [
+    {
+      "id": "qq",
+      "domains": ["qq.com", "foxmail.com"],
+      "imap": { "host": "imap.qq.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp.qq.com", "port": 465, "tls": "tls" },
+      "auth": ["authorization_code"],
+      "serverSavesSent": false,
+      "note": "QQ documents official client authorization, but NexusMail's mail-access contract remains unverified as of 2026-10-15; keep the authorization-code login, not an invented OAuth flow (docs/provider-authorization.md)."
+    },
+    {
+      "id": "163",
+      "domains": ["163.com"],
+      "imap": { "host": "imap.163.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp.163.com", "port": 465, "tls": "tls" },
+      "auth": ["authorization_code"],
+      "serverSavesSent": false,
+      "note": "NetEase: the RFC 2971 ID handshake on connect, a 'too many connections' rate limit, and no \\Archive folder until a client creates one."
+    },
+    {
+      "id": "126",
+      "domains": ["126.com"],
+      "imap": { "host": "imap.126.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp.126.com", "port": 465, "tls": "tls" },
+      "auth": ["authorization_code"],
+      "serverSavesSent": false,
+      "note": "The same NetEase service as 163 under a second domain, with every quirk 163 has."
+    },
+    {
+      "id": "gmail",
+      "domains": ["gmail.com", "googlemail.com"],
+      "imap": { "host": "imap.gmail.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp.gmail.com", "port": 465, "tls": "tls" },
+      "auth": ["oauth2", "app_password"],
+      "serverSavesSent": true,
+      "note": "OAuth first where the client has it (the self-hosted server); the apps use a Google app password until Google verifies NexusMail's OAuth client. Gmail files sent mail itself."
+    },
+    {
+      "id": "outlook",
+      "domains": ["outlook.com", "hotmail.com", "live.com", "msn.com"],
+      "imap": { "host": "outlook.office365.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp-mail.outlook.com", "port": 587, "tls": "starttls" },
+      "auth": ["oauth2"],
+      "serverSavesSent": true,
+      "note": "Microsoft accepts only OAuth for consumer accounts. Outlook files sent mail itself."
+    },
+    {
+      "id": "icloud",
+      "domains": ["icloud.com", "me.com", "mac.com"],
+      "imap": { "host": "imap.mail.me.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp.mail.me.com", "port": 587, "tls": "starttls" },
+      "auth": ["app_password"],
+      "serverSavesSent": false,
+      "note": "App-specific password. 587/STARTTLS is what Apple documents; there is no implicit-TLS port. iCloud's SMTP does not file sent mail, so the client appends to Sent."
+    },
+    {
+      "id": "yahoo",
+      "domains": [
+        "yahoo.com", "ymail.com", "rocketmail.com", "yahoo.co.uk", "yahoo.ie", "yahoo.ca", "yahoo.com.au",
+        "yahoo.co.nz", "yahoo.co.in", "yahoo.fr", "yahoo.de", "yahoo.it", "yahoo.es", "yahoo.com.br",
+        "yahoo.com.mx", "yahoo.com.ar", "yahoo.com.tw", "yahoo.com.hk", "yahoo.com.sg"
+      ],
+      "imap": { "host": "imap.mail.yahoo.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp.mail.yahoo.com", "port": 465, "tls": "tls" },
+      "auth": ["app_password"],
+      "serverSavesSent": true,
+      "note": "Third-party apps need an app password; Yahoo's OAuth for mail is only for clients Yahoo has approved. Yahoo files SMTP-sent mail in Sent itself, so the client does not append. yahoo.co.jp is Yahoo! JAPAN, a different service, and is not listed."
+    },
+    {
+      "id": "aol",
+      "domains": ["aol.com", "aim.com", "aol.co.uk", "aol.de", "aol.fr", "verizon.net"],
+      "imap": { "host": "imap.aol.com", "port": 993, "tls": "tls" },
+      "smtp": { "host": "smtp.aol.com", "port": 465, "tls": "tls" },
+      "auth": ["app_password"],
+      "serverSavesSent": false,
+      "note": "App password, as for Yahoo, whose platform AOL runs on; verizon.net mail moved to AOL. Whether AOL files SMTP-sent mail is unverified, so the client appends: a duplicate in Sent is better than a missing copy."
+    }
+  ]
+}

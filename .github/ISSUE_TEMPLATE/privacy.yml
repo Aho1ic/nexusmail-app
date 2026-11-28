@@ -1,0 +1,15 @@
+name: Privacy question / 隐私疑问
+description: How the app handles your data, or something in this code that looks wrong. / App 怎样处理你的数据，或代码里看起来不对的地方。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you think you found a vulnerability, report it privately instead (see SECURITY.md).
+        如果你认为发现了安全漏洞，请改为私密报告（见 SECURITY.md）。
+  - type: textarea
+    id: question
+    attributes:
+      label: Question / 问题
+      description: Link the file and line if it is about code. / 如果和代码有关，请附上文件和行号的链接。
+    validations:
+      required: true

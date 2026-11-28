@@ -1,0 +1,19 @@
+From: Newsletter <news@example.invalid>
+To: user@example.invalid
+Subject: =?utf-8?Q?Caf=C3=A9_update?=
+Message-ID: <alt@example.invalid>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary=b1
+
+--b1
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Caf=C3=A9 update: 50% off.=
+Use code SAVE50.
+--b1
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<table><tr><td style=3D"color:#333">Caf=C3=A9 update</td></tr></table>
+--b1--

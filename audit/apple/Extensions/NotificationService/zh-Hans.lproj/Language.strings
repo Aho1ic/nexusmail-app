@@ -1,0 +1,3 @@
+/* Declares zh-Hans as one of this bundle's localizations. The string catalogs' source language never gets a compiled
+   table, so without an lproj here a Chinese system would resolve to the English tables. The table itself is never
+   read; it is not named InfoPlist or Localizable because those names belong to the .xcstrings catalogs. */

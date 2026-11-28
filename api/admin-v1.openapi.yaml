@@ -1,0 +1,353 @@
+openapi: 3.1.0
+info:
+  title: NexusMail Admin API v1
+  version: 1.0.0
+  description: >-
+    Independent administration and operations API.
+    Complies with spec_ios_tempmail_subscription_platform.md §12.4, §14.
+servers:
+  - url: /api/admin/v1
+paths:
+  /auth/challenge:
+    post:
+      summary: Request admin authentication challenge
+      responses:
+        '201':
+          description: Challenge issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [challenge_id, nonce, expires_at_ms]
+                properties:
+                  challenge_id: { type: string }
+                  nonce: { type: string }
+                  expires_at_ms: { type: integer, format: int64 }
+
+  /auth/login:
+    post:
+      summary: Admin login with MFA verification
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, challenge_id]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                challenge_id: { type: string }
+                mfa_code: { type: string }
+      responses:
+        '200':
+          description: Admin session established
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [admin_id, role, expires_at_ms]
+                properties:
+                  admin_id: { type: string }
+                  role: { type: string, enum: [owner, security_admin, support] }
+                  expires_at_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '429':
+          description: >-
+            Too many failed sign-ins from this source (five in fifteen minutes); honor Retry-After. A rejected
+            password, a rejected code and a replayed code all answer 401 credential_rejected, so the response
+            does not reveal which factor was wrong. Each attempt reserves its failure before it is checked, so
+            concurrent attempts cannot exceed the budget.
+        '503':
+          description: >-
+            authentication_busy — too many password checks are in progress; retry after Retry-After. It does
+            not count against the source's failure budget. Reauthentication and recovery answer the same way.
+
+  /plans/versions/{id}/preview:
+    get:
+      summary: Preview what publishing a plan version changes (requires plans.write and a fresh second factor)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The preview, and the token a publication of this version needs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version_id, shortened, existing_resource_policy, notes, publishable]
+                properties:
+                  version_id: { type: string }
+                  shortened: { type: array, items: { type: string } }
+                  existing_resource_policy: { type: string }
+                  notes: { type: string }
+                  publishable: { type: boolean }
+                  preview_token:
+                    type: string
+                    description: Present when publishable; binds a publication to this preview, session and version.
+                  preview_expires_at_ms: { type: integer, format: int64 }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /plans/versions/{id}/publish:
+    post:
+      summary: Publish a plan version (requires plans.write, a fresh second factor and the preview's token)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [preview_token]
+              properties:
+                preview_token: { type: string }
+      responses:
+        '200': { description: Published }
+        '403': { $ref: '#/components/responses/Error' }
+        '409':
+          description: preview_required — the preview token is missing, expired or for another version
+
+  /auth/logout:
+    post:
+      summary: Terminate admin session
+      responses:
+        '204': { description: Session terminated }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /overview:
+    get:
+      summary: Get platform aggregate status and operational health
+      responses:
+        '200':
+          description: Operational overview
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [active_mailboxes, active_users, subscriber_count, server_time_ms]
+                properties:
+                  active_mailboxes: { type: integer }
+                  active_users: { type: integer }
+                  subscriber_count: { type: integer }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /metrics:
+    get:
+      summary: Retrieve time-series metrics
+      parameters:
+        - name: metric
+          in: query
+          required: true
+          schema: { type: string }
+        - name: from_ms
+          in: query
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: to_ms
+          in: query
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Metric points
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [metric, points]
+                properties:
+                  metric: { type: string }
+                  points:
+                    type: array
+                    items:
+                      type: object
+                      required: [timestamp_ms, value]
+                      properties:
+                        timestamp_ms: { type: integer, format: int64 }
+                        value: { type: number }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /users:
+    get:
+      summary: List registered users
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 100 }
+      responses:
+        '200':
+          description: User list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/AdminUserSummary' }
+                  next_cursor: { type: string }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /users/{id}:
+    get:
+      summary: Get user details and administrative state
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: User detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminUserDetail'
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /users/{id}/grants:
+    post:
+      summary: Issue manual quota grant
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [units, duration_days, reason]
+              properties:
+                units: { type: integer, minimum: 1 }
+                duration_days: { type: integer, minimum: 1 }
+                reason: { type: string }
+      responses:
+        '201':
+          description: Grant issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, remaining, expires_at_ms]
+                properties:
+                  grant_id: { type: string }
+                  remaining: { type: integer }
+                  expires_at_ms: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /users/{id}/restrictions:
+    post:
+      summary: Restrict or suspend a user account
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action, reason]
+              properties:
+                action: { type: string, enum: [restrict, suspend, clear] }
+                reason: { type: string }
+      responses:
+        '200': { description: Restriction updated }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /audit:
+    get:
+      summary: Query admin audit log
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 100 }
+      responses:
+        '200':
+          description: Audit log entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditEntry' }
+                  next_cursor: { type: string }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+components:
+  schemas:
+    AdminUserSummary:
+      type: object
+      required: [id, status, tier, created_at_ms]
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [active, restricted, suspended] }
+        tier: { type: string, enum: [free, subscriber] }
+        created_at_ms: { type: integer, format: int64 }
+
+    AdminUserDetail:
+      type: object
+      required: [id, status, tier, created_at_ms, device_count]
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [active, restricted, suspended] }
+        tier: { type: string, enum: [free, subscriber] }
+        device_count: { type: integer }
+        created_at_ms: { type: integer, format: int64 }
+        active_grant_units: { type: integer }
+
+    AuditEntry:
+      type: object
+      required: [id, admin_id, action, target_type, timestamp_ms]
+      properties:
+        id: { type: string }
+        admin_id: { type: string }
+        action: { type: string }
+        target_type: { type: string }
+        target_id: { type: string }
+        timestamp_ms: { type: integer, format: int64 }
+
+    ErrorPayload:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details: { type: object }
+
+  responses:
+    Error:
+      description: Error response structure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'

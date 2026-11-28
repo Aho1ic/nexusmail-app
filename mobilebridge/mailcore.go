@@ -1,0 +1,1447 @@
+// Package mobilebridge is the narrow Go façade compiled into the Apple app by
+// gomobile. It exists so the SwiftUI client can reuse this repository's IMAP,
+// MIME and OTP handling without embedding the HTTP server, Gin, GORM, SQLite or
+// any storage layer.
+//
+// Boundaries this package must keep:
+//   - No Gin, GORM, database/sql, go-sqlite3, HTTP server or background daemon.
+//     The dependency test in mailcore_test.go enforces it.
+//   - Every exported signature must survive gobind. gomobile silently DROPS
+//     anything it cannot translate, so an unsupported signature does not fail
+//     the build — it produces a framework missing that function. The exported
+//     surface is therefore restricted to what gobind supports:
+//     scalars, string, []byte, error, *Struct returns/parameters with
+//     scalar-only fields, and methods on opaque structs.
+//     Collections cross the bridge as JSON strings, because neither slices nor
+//     slice-typed struct fields are supported.
+//     TestExportedSurfaceSurvivesGobind fails if a future change reintroduces
+//     an unsupported signature.
+//   - Blocking operations take a CancelHandle rather than a context.Context,
+//     because gomobile skips functions with a context parameter. Cancelling a
+//     handle must unblock the call and release the connection.
+//
+// The package is the prototype surface for ADR-002: deliberately small so the
+// ABI, cancellation and memory behaviour can be measured before the real
+// MailEngine protocol is committed to.
+package mobilebridge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime"
+	"net"
+	"net/textproto"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"nexusmail/internal/mail"
+	"nexusmail/internal/provider/auth"
+
+	goimap "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
+)
+
+// Error codes surfaced to Swift. They are stable strings so the client can map
+// them to localized copy without parsing messages.
+const (
+	CodeInvalidArgument = "invalid_argument"
+	CodeCanceled        = "canceled"
+	CodeTimeout         = "timeout"
+	CodeAuthFailed      = "auth_failed"
+	CodeNetwork         = "network"
+	CodeProtocol        = "protocol"
+	CodeTooLarge        = "too_large"
+	CodeInternal        = "internal"
+)
+
+// BridgeError is the only error shape crossing the bridge.
+type BridgeError struct {
+	Code    string
+	Message string
+}
+
+func (e *BridgeError) Error() string { return e.Code + ": " + e.Message }
+
+func newError(code, message string) error { return &BridgeError{Code: code, Message: message} }
+
+// ConnectConfig is the account endpoint. Credentials are passed separately so a
+// token never has to be stored in a struct that outlives the call.
+//
+// Every field is a scalar: gobind drops slice-typed fields without failing the
+// build.
+type ConnectConfig struct {
+	Host     string
+	Port     int
+	Username string
+	// TLSMode is "implicit" (IMAPS) or "starttls".
+	TLSMode string
+	// StallSeconds bounds tolerated silence on the connection. Zero uses the
+	// package default. It is a seconds value rather than a duration because
+	// gomobile does not export time.Duration.
+	StallSeconds int
+	// RootCAPEM is an extra trust anchor in PEM form, for a self-hosted node
+	// whose server certificate is issued by a private CA. It is additive: the
+	// system roots still apply, the chain must still verify and the hostname
+	// must still match. There is deliberately no "skip verification" switch —
+	// such a knob would let an intercepted connection look like a success.
+	RootCAPEM string
+	// AuthType is "oauth2" when the secret passed beside the config is an OAuth access token, sent with SASL
+	// XOAUTH2; empty or "password" logs in with a password. A token is never tried as a password or the reverse.
+	AuthType string
+}
+
+// usesOAuth reports whether the secret beside cfg is an OAuth access token.
+func (cfg ConnectConfig) usesOAuth() bool { return cfg.AuthType == "oauth2" }
+
+func validAuthType(authType string) bool {
+	return authType == "" || authType == "password" || authType == "oauth2"
+}
+
+// CancelHandle cancels one in-flight operation. Cancelling an already finished
+// or already cancelled handle is a no-op, so Swift can cancel defensively from
+// a deinit.
+//
+// The fields are unexported: an exported context.Context field would make
+// gobind drop every function that mentions the type.
+type CancelHandle struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   atomic.Bool
+}
+
+// NewCancelHandle creates a cancellation token for one operation.
+func NewCancelHandle() *CancelHandle {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &CancelHandle{ctx: ctx, cancel: cancel}
+}
+
+// Cancel stops the operation. Safe to call more than once and from any thread.
+func (h *CancelHandle) Cancel() {
+	if h == nil || h.done.Swap(true) {
+		return
+	}
+	h.cancel()
+}
+
+// Session is one IMAP connection. It is not safe for concurrent use: the native
+// layer serializes calls on a single actor, which is also what keeps the
+// gomobile callbacks off multiple threads.
+//
+// Close is the exception: it may be called from any thread while a command is
+// in flight, and it interrupts that command rather than waiting behind it.
+type Session struct {
+	mu     sync.Mutex
+	client *imapclient.Client
+	// guard is the stall/cancel wrapper around the socket. imapclient has no
+	// context support, so cancellation reaches an in-flight command through
+	// here; nil when the connection was built without one.
+	guard  *stallGuard
+	closed bool
+	// lifetime is the parent of every command's context. Close cancels it
+	// before taking mu, which is what interrupts a command that holds mu while
+	// it waits on a quiet server. Set once at Dial and never reassigned.
+	lifetime context.Context
+	shutdown context.CancelFunc
+	// timeout is commandTimeout as it was when the session was dialled.
+	timeout time.Duration
+	// config and password are retained so the IDLE connection can be dialled on
+	// demand. They never cross the bridge; the credential lives only here and in
+	// the caller's own storage.
+	config   ConnectConfig
+	password string
+	// idle is the second connection while IDLE is running, and nil otherwise.
+	// It is created by StartIdle and torn down by StopIdle, Close, or the IDLE
+	// loop itself when the connection dies.
+	idle *idleConnection
+	// idleExit is why the last watch ended on its own, kept until the next
+	// StartIdle or StopIdle so a WaitIdle that arrives after the loop has
+	// unregistered still learns the reason instead of "not running".
+	idleExit error
+}
+
+// idleConnection is the dedicated monitoring connection. It carries no
+// commands: the command connection stays free for SEARCH/FETCH/STORE while this
+// one only reports that something changed.
+type idleConnection struct {
+	client *imapclient.Client
+	guard  *stallGuard
+	// ctx lives as long as the watch: the caller's handle and the session's
+	// lifetime both cancel it.
+	ctx    context.Context
+	cancel context.CancelFunc
+	// done is closed by the IDLE loop when the connection is fully released.
+	done chan struct{}
+	// exit is why the loop ended: nil when the owner stopped it, a network
+	// error when the connection died. Written before done is closed and read
+	// only after, so the channel close orders the two.
+	exit error
+	// stop asks the loop to finish the current IDLE cycle and exit.
+	stop chan struct{}
+	// events carries "the mailbox changed" signals. It is buffered to one: a
+	// change already waiting covers every further change until the caller looks.
+	events chan struct{}
+}
+
+// ProbeResult is the connection report. CapabilitiesJSON is a JSON array of
+// strings rather than a []string field, which gobind would silently drop.
+type ProbeResult struct {
+	CapabilitiesJSON string
+	Mailboxes        int
+	ElapsedMs        int64
+}
+
+// MessageInfo is the metadata subset the native list needs. Collections are
+// returned from ListMessagesJSON as a JSON array of these objects.
+type MessageInfo struct {
+	UID       int64  `json:"uid"`
+	MessageID string `json:"messageId"`
+	Subject   string `json:"subject"`
+	From      string `json:"from"`
+	DateMs    int64  `json:"dateMs"`
+	SizeBytes int64  `json:"sizeBytes"`
+	IsRead    bool   `json:"isRead"`
+	IsStarred bool   `json:"isStarred"`
+	// HasAttachments is a guess from the top-level Content-Type (multipart/mixed). The parsed body is the exact
+	// answer; the client replaces this guess with it once the body is fetched.
+	HasAttachments bool `json:"hasAttachments"`
+}
+
+// ParsedMessage is the MIME parse result for one message. Address headers are
+// rendered strings because the client only displays them; the raw address
+// objects stay on the Go side.
+type ParsedMessage struct {
+	// UID is the mailbox UID the body was fetched from. It is not part of the
+	// MIME document, so ParseMIMEJSON leaves it zero; the native detail view
+	// uses it to correlate the body with the header it came from.
+	UID            int64
+	Subject        string
+	From           string
+	ReplyTo        string
+	To             string
+	Cc             string
+	MessageID      string
+	InReplyTo      string
+	ReferencesJSON string
+	Text           string
+	HTML           string
+	Snippet        string
+	OTPCode        string
+	HasOTP         bool
+	AttachmentNo   int
+	// AttachmentsJSON is the JSON array of AttachmentInfo for the same
+	// attachments AttachmentNo counts; SaveAttachment takes their Index.
+	AttachmentsJSON  string
+	RemoteImagesHTML string
+	InlineImagesJSON string
+}
+
+// AttachmentInfo mirrors mail.AttachmentHeader. ListAttachmentsJSON returns a
+// JSON array of these.
+type AttachmentInfo struct {
+	Index       int
+	Filename    string
+	ContentType string
+	SizeBytes   int64
+	ContentID   string
+}
+
+const (
+	// dialTimeout bounds connect + TLS + greeting + login. On a phone a server
+	// that has not finished all of that in 25 seconds is not reachable on this
+	// path (typically a blocked route or a proxy that is not forwarding); waiting
+	// longer only holds the sync and the person refreshing.
+	dialTimeout = 25 * time.Second
+	// handshakeStall bounds each read during that phase.
+	handshakeStall = 15 * time.Second
+	// tcpConnectTimeout bounds the TCP connect alone.
+	tcpConnectTimeout = 10 * time.Second
+	defaultStall      = 90 * time.Second
+	maxFetchBytes     = 48 << 20
+	// maxListLimit bounds the convenience "newest N" listing. It is a page size,
+	// not a mailbox size: incremental sync uses FetchHeadersJSON, which is not
+	// capped this way.
+	maxListLimit = 500
+	// maxFetchUIDs bounds one explicit UID request. A mailbox-wide fetch of
+	// every UID is a sync job, not one bridge call; the caller pages.
+	maxFetchUIDs = 2000
+	// idleRestart bounds one IDLE command. RFC 2177 servers may drop an IDLE
+	// connection after 30 minutes of silence, but a NAT or a phone's proxy can
+	// drop the path silently much sooner, and a socket that died without an RST
+	// is only noticed when DONE goes unanswered. Re-issuing every few minutes
+	// bounds that blind spot and keeps the path warm.
+	idleRestart = 8 * time.Minute
+	// idleJitterWindow is the spread subtracted from idleRestart. A fixed
+	// interval would have every device re-issuing IDLE on the same second after
+	// a provider restart.
+	idleJitterWindow = 2 * time.Minute
+	// idleQuietStall is the stall window while IDLE waits. Silence is the normal
+	// state there; under the command window a quiet mailbox tore the watch down
+	// every few minutes (measured on a device: every ~6 minutes at 90s).
+	idleQuietStall = idleRestart + time.Minute
+	// idleCommandStall bounds IDLE and DONE themselves, so a dead path is found
+	// at the next restart instead of waiting out the quiet window.
+	idleCommandStall = 20 * time.Second
+)
+
+// commandTimeout bounds one command on the command connection, from the moment
+// it is issued. A variable rather than a constant only so tests can shorten it;
+// each session reads it once, when it is dialled.
+var commandTimeout = 60 * time.Second
+
+// Dial connects and authenticates. On failure it returns a non-nil error and a
+// nil session; no partial connection is left behind.
+//
+// cfg is a pointer because gobind skips functions taking a struct by value.
+func Dial(cfg *ConnectConfig, password string, handle *CancelHandle) (*Session, error) {
+	if cfg == nil {
+		return nil, newError(CodeInvalidArgument, "config is required")
+	}
+	if cfg.Host == "" {
+		return nil, newError(CodeInvalidArgument, "host is required")
+	}
+	if cfg.Port <= 0 || cfg.Port > 65535 {
+		return nil, newError(CodeInvalidArgument, "port is out of range")
+	}
+	if cfg.Username == "" {
+		return nil, newError(CodeInvalidArgument, "username is required")
+	}
+	switch cfg.TLSMode {
+	case "implicit", "starttls":
+	default:
+		return nil, newError(CodeInvalidArgument, "tls mode must be implicit or starttls")
+	}
+	if !validAuthType(cfg.AuthType) {
+		return nil, newError(CodeInvalidArgument, "auth type must be password or oauth2")
+	}
+	ctx := context.Background()
+	if handle != nil {
+		ctx = handle.ctx
+	}
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	client, guard, err := dialIMAP(ctx, *cfg, password, nil)
+	if err != nil {
+		return nil, classify(err, ctx)
+	}
+	// The account details are kept for the IDLE connection. go-imap cannot send
+	// a command on a client that is idling, so IDLE is a second, dedicated
+	// connection (§5.2's dual-connection model); opening it later needs the same
+	// endpoint and credential, and holding them here is what keeps them out of
+	// Swift.
+	lifetime, shutdown := context.WithCancel(context.Background())
+	return &Session{
+		client: client, guard: guard, lifetime: lifetime, shutdown: shutdown, timeout: commandTimeout,
+		config: *cfg, password: password,
+	}, nil
+}
+
+func dialIMAP(
+	ctx context.Context,
+	cfg ConnectConfig,
+	password string,
+	handler *imapclient.UnilateralDataHandler,
+) (*imapclient.Client, *stallGuard, error) {
+	stall := defaultStall
+	if cfg.StallSeconds > 0 {
+		stall = time.Duration(cfg.StallSeconds) * time.Second
+	}
+	options := &imapclient.Options{
+		TLSConfig:             tlsConfigFor(cfg.Host),
+		Dialer:                &net.Dialer{Timeout: tcpConnectTimeout},
+		UnilateralDataHandler: handler,
+	}
+	if cfg.RootCAPEM != "" {
+		pool, err := appendRootCA(options.TLSConfig.RootCAs, cfg.RootCAPEM)
+		if err != nil {
+			return nil, nil, err
+		}
+		options.TLSConfig.RootCAs = pool
+	}
+	address := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
+	if cfg.TLSMode == "starttls" {
+		conn, err := mailDial(ctx, address, tcpConnectTimeout)
+		if err != nil {
+			return nil, nil, err
+		}
+		guard := newStallGuard(conn, min(stall, handshakeStall))
+		// The greeting, STARTTLS and authentication all happen inside go-imap,
+		// which takes no context; the guard is what lets the dial's deadline and
+		// the caller's handle reach them.
+		guard.watch(ctx)
+		client, err := imapclient.NewStartTLS(guard, options)
+		if err != nil {
+			_ = conn.Close()
+			return nil, nil, err
+		}
+		if err := authenticate(client, cfg, password); err != nil {
+			_ = client.Close()
+			return nil, nil, err
+		}
+		guard.releaseWatch()
+		if err := ctx.Err(); err != nil {
+			_ = client.Close()
+			return nil, nil, err
+		}
+		guard.setWindow(stall)
+		return client, guard, nil
+	}
+	conn, err := mailDial(ctx, address, tcpConnectTimeout)
+	if err != nil {
+		return nil, nil, err
+	}
+	guard := newStallGuard(conn, min(stall, handshakeStall))
+	secure := tlsClient(guard, options.TLSConfig)
+	if err := secure.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	guard.watch(ctx)
+	client := imapclient.New(secure, options)
+	if err := authenticate(client, cfg, password); err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
+	guard.releaseWatch()
+	// A cancellation that landed between the last read and releaseWatch has
+	// already poisoned the guard; such a connection is not handed out.
+	if err := ctx.Err(); err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
+	guard.setWindow(stall)
+	return client, guard, nil
+}
+
+func authenticate(client *imapclient.Client, cfg ConnectConfig, password string) error {
+	username := cfg.Username
+	if cfg.usesOAuth() {
+		return client.Authenticate(&auth.XOAUTH2{Username: username, AccessToken: password})
+	}
+	if client.Caps().Has(goimap.AuthCap("PLAIN")) {
+		return client.Authenticate(plainAuth(username, password))
+	}
+	return client.Login(username, password).Wait()
+}
+
+// Close releases the connection. It is idempotent and safe to call from any
+// thread while a command is in flight.
+func (s *Session) Close() error {
+	if s == nil {
+		return nil
+	}
+	// Interrupt first, then lock. A command holds mu for its whole round trip,
+	// so taking the lock first would wait out a quiet server's stall window
+	// before Close could do anything.
+	if s.shutdown != nil {
+		s.shutdown()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	if s.idle != nil {
+		s.stopIdleLocked()
+	}
+	if s.guard != nil {
+		s.guard.releaseWatch()
+	}
+	if s.client == nil {
+		return nil
+	}
+	// An interrupted connection is closed without its TLS close_notify, because
+	// the guard now fails every write; that is the intended outcome of the
+	// interruption, not a failure to report.
+	interrupted := s.guard != nil && s.guard.cancelled.Load()
+	err := s.client.Close()
+	s.client = nil
+	if err != nil && !interrupted {
+		return newError(CodeNetwork, err.Error())
+	}
+	return nil
+}
+
+// Probe lists mailboxes and reports capabilities, so the client can validate a
+// connection before persisting an account.
+func (s *Session) Probe(handle *CancelHandle) (*ProbeResult, error) {
+	started := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := s.operationContext(handle)
+	defer cancel()
+
+	mailboxes, err := s.client.List("", "*", listAllOptions(s.client)).Collect()
+	if err != nil {
+		return nil, classify(err, ctx)
+	}
+	capabilities := make([]string, 0, 16)
+	for capability := range s.client.Caps() {
+		capabilities = append(capabilities, string(capability))
+	}
+	encoded, err := json.Marshal(capabilities)
+	if err != nil {
+		return nil, newError(CodeInternal, err.Error())
+	}
+	return &ProbeResult{
+		CapabilitiesJSON: string(encoded),
+		Mailboxes:        len(mailboxes),
+		ElapsedMs:        time.Since(started).Milliseconds(),
+	}, nil
+}
+
+// folderInfo is the JSON shape of one mailbox. It is unexported on purpose:
+// Attributes is a slice, and gobind silently drops any exported type that
+// carries one, so only JSON strings cross the bridge.
+type folderInfo struct {
+	Name       string   `json:"name"`
+	Delimiter  string   `json:"delimiter"`
+	Attributes []string `json:"attributes"`
+}
+
+// ListFoldersJSON returns every mailbox as a JSON array of folderInfo.
+func (s *Session) ListFoldersJSON() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return "", err
+	}
+	// Armed on the socket: the deadline, the session's Close and nothing else
+	// can interrupt a command that imapclient is waiting on.
+	ctx, cancel := s.operationContext(nil)
+	defer cancel()
+
+	listed, err := s.client.List("", "*", listAllOptions(s.client)).Collect()
+	if err != nil {
+		return "", classify(err, ctx)
+	}
+	folders := make([]folderInfo, 0, len(listed))
+	for _, mailbox := range listed {
+		attributes := make([]string, 0, len(mailbox.Attrs))
+		for _, attribute := range mailbox.Attrs {
+			attributes = append(attributes, string(attribute))
+		}
+		folders = append(folders, folderInfo{
+			Name:       mailbox.Mailbox,
+			Delimiter:  string(mailbox.Delim),
+			Attributes: attributes,
+		})
+	}
+	encoded, err := json.Marshal(folders)
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(encoded), nil
+}
+
+// SelectFolderJSON selects one mailbox and returns {"uidvalidity","uidnext"}.
+// The client compares UIDVALIDITY across launches to detect a rebuilt mailbox,
+// so the value must come from the server, never a constant.
+func (s *Session) SelectFolderJSON(mailbox string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return "", err
+	}
+	if mailbox == "" {
+		return "", newError(CodeInvalidArgument, "mailbox is required")
+	}
+	// Armed on the socket: the deadline, the session's Close and nothing else
+	// can interrupt a command that imapclient is waiting on.
+	ctx, cancel := s.operationContext(nil)
+	defer cancel()
+
+	selected, err := s.client.Select(mailbox, nil).Wait()
+	if err != nil {
+		return "", classify(err, ctx)
+	}
+	encoded, err := json.Marshal(struct {
+		UIDValidity uint32 `json:"uidvalidity"`
+		UIDNext     uint32 `json:"uidnext"`
+	}{
+		UIDValidity: selected.UIDValidity,
+		UIDNext:     uint32(selected.UIDNext),
+	})
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(encoded), nil
+}
+
+// ListMessagesJSON returns the newest limit headers from one mailbox as a JSON
+// array of MessageInfo, newest first. A JSON string is used because gobind does
+// not export slices.
+//
+// It is a convenience for a first screen only. Anything that must return a
+// specific message — incremental sync by UID, or reopening one the user tapped —
+// uses FetchHeadersJSON, because "the newest N" cannot answer for a UID that is
+// older than the newest N, and silently returning fewer rows than requested
+// would look like an empty mailbox rather than a bug.
+func (s *Session) ListMessagesJSON(mailbox string, limit int) (string, error) {
+	if limit <= 0 || limit > maxListLimit {
+		return "", newError(CodeInvalidArgument, "limit must be between 1 and 500")
+	}
+	uids, err := s.newestUIDs(mailbox, uint32(limit))
+	if err != nil {
+		return "", err
+	}
+	return s.fetchHeadersJSON(mailbox, uids)
+}
+
+// ListMessagesBeforeJSON returns up to limit headers whose UIDs are below beforeUID: the next page back from the
+// oldest message a client holds. The mailbox epoch must match, so a page from a rebuilt mailbox is never mixed with
+// the old one. An empty array means there is nothing older.
+func (s *Session) ListMessagesBeforeJSON(mailbox string, uidValidity int64, beforeUID int64, limit int) (string, error) {
+	if limit <= 0 || limit > maxListLimit {
+		return "", newError(CodeInvalidArgument, "limit must be between 1 and 500")
+	}
+	if beforeUID <= 0 || beforeUID > math.MaxUint32 {
+		return "", newError(CodeInvalidArgument, "beforeUID must be a positive 32-bit integer")
+	}
+	uids, err := s.uidsBefore(mailbox, uidValidity, goimap.UID(beforeUID), limit)
+	if err != nil {
+		return "", err
+	}
+	return s.fetchHeadersJSON(mailbox, uids)
+}
+
+func (s *Session) uidsBefore(mailbox string, uidValidity int64, before goimap.UID, limit int) ([]goimap.UID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := s.operationContext(nil)
+	defer cancel()
+	if err := s.selectActionMailbox(ctx, mailbox, uidValidity); err != nil {
+		return nil, err
+	}
+	if before <= 1 {
+		return nil, nil
+	}
+	set := goimap.UIDSet{}
+	set.AddRange(1, before-1)
+	found, err := s.client.UIDSearch(&goimap.SearchCriteria{UID: []goimap.UIDSet{set}}, nil).Wait()
+	if err != nil {
+		return nil, classify(err, ctx)
+	}
+	var uids []goimap.UID
+	for _, uid := range found.AllUIDs() {
+		if uid < before {
+			uids = append(uids, uid)
+		}
+	}
+	slices.Sort(uids)
+	if len(uids) > limit {
+		uids = uids[len(uids)-limit:]
+	}
+	return uids, nil
+}
+
+// FetchHeadersJSON returns exactly the headers for the given UIDs, in the order
+// the server reports them. A UID that is not in the mailbox — expunged between
+// the search and the fetch, or never present — is absent from the result rather
+// than invented, so a caller can tell "gone" from "empty header".
+func (s *Session) FetchHeadersJSON(mailbox string, uidsJSON string) (string, error) {
+	uids, err := decodeUIDs(uidsJSON)
+	if err != nil {
+		return "", err
+	}
+	if len(uids) == 0 {
+		return "[]", nil
+	}
+	return s.fetchHeadersJSON(mailbox, uids)
+}
+
+func decodeUIDs(uidsJSON string) ([]goimap.UID, error) {
+	if strings.TrimSpace(uidsJSON) == "" {
+		return nil, nil
+	}
+	var raw []int64
+	if err := json.Unmarshal([]byte(uidsJSON), &raw); err != nil {
+		return nil, newError(CodeInvalidArgument, "uids must be a JSON array of integers")
+	}
+	if len(raw) > maxFetchUIDs {
+		return nil, newError(CodeInvalidArgument, "too many uids in one request")
+	}
+	uids := make([]goimap.UID, 0, len(raw))
+	for _, uid := range raw {
+		if uid <= 0 {
+			return nil, newError(CodeInvalidArgument, "uids must be positive")
+		}
+		uids = append(uids, goimap.UID(uid))
+	}
+	return uids, nil
+}
+
+// newestUIDs finds the highest UIDs in a mailbox without downloading any header.
+// The previous implementation fetched the newest N sequence numbers and then
+// filtered them in Swift, which could not answer for an old UID at all.
+func (s *Session) newestUIDs(mailbox string, limit uint32) ([]goimap.UID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return nil, err
+	}
+	if mailbox == "" {
+		return nil, newError(CodeInvalidArgument, "mailbox is required")
+	}
+	// Armed on the socket: the deadline, the session's Close and nothing else
+	// can interrupt a command that imapclient is waiting on.
+	ctx, cancel := s.operationContext(nil)
+	defer cancel()
+
+	selected, err := s.client.Select(mailbox, nil).Wait()
+	if err != nil {
+		return nil, classify(err, ctx)
+	}
+	if selected.NumMessages == 0 {
+		return nil, nil
+	}
+	from := uint32(1)
+	if selected.NumMessages > limit {
+		from = selected.NumMessages - limit + 1
+	}
+	// UID SEARCH over the sequence range, not FETCH (UID): QQ answers a
+	// UID-only FETCH as "* 5 FETCH (UID 123 )", which go-imap rejects as
+	// malformed and drops the connection, so every QQ sync would fail here.
+	sequence := goimap.SeqSet{}
+	sequence.AddRange(from, selected.NumMessages)
+	found, err := s.client.UIDSearch(&goimap.SearchCriteria{SeqNum: []goimap.SeqSet{sequence}}, nil).Wait()
+	if err != nil {
+		return nil, classify(err, ctx)
+	}
+	uids := found.AllUIDs()
+	slices.Sort(uids)
+	return uids, nil
+}
+
+// fetchHeadersJSON runs the one and only header fetch. Both public entry points
+// funnel through it so the envelope-to-JSON mapping, including the Message-ID
+// the DTO used to leave empty, exists once.
+func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return "", err
+	}
+	if mailbox == "" {
+		return "", newError(CodeInvalidArgument, "mailbox is required")
+	}
+	if len(uids) == 0 {
+		return "[]", nil
+	}
+	// Armed on the socket: the deadline, the session's Close and nothing else
+	// can interrupt a command that imapclient is waiting on.
+	ctx, cancel := s.operationContext(nil)
+	defer cancel()
+
+	if _, err := s.client.Select(mailbox, nil).Wait(); err != nil {
+		return "", classify(err, ctx)
+	}
+	// The whole header stands in for ENVELOPE and also carries Content-Type
+	// for the attachment hint; see mail.Header for why neither ENVELOPE nor
+	// HEADER.FIELDS works against QQ.
+	headerSection := &goimap.FetchItemBodySection{Specifier: goimap.PartSpecifierHeader, Peek: true}
+	items, err := s.client.Fetch(goimap.UIDSetNum(uids...), &goimap.FetchOptions{
+		UID:          true,
+		RFC822Size:   true,
+		InternalDate: true,
+		Flags:        true,
+		BodySection:  []*goimap.FetchItemBodySection{headerSection},
+	}).Collect()
+	if err != nil {
+		return "", classify(err, ctx)
+	}
+	messages := make([]MessageInfo, 0, len(items))
+	for _, item := range items {
+		raw := item.FindBodySection(headerSection)
+		info := MessageInfo{UID: int64(item.UID), SizeBytes: item.RFC822Size, HasAttachments: attachmentHint(raw)}
+		for _, flag := range item.Flags {
+			if flag == goimap.FlagSeen {
+				info.IsRead = true
+			}
+			if flag == goimap.FlagFlagged {
+				info.IsStarred = true
+			}
+		}
+		if raw != nil {
+			header := mail.ParseHeader(raw)
+			info.Subject = header.Subject
+			// The header carries the bare Message-ID; the angle brackets are
+			// part of the wire syntax and every other Message-ID in this
+			// repository (mail.Parsed.MessageID) keeps them, so the header list
+			// and the detail view agree on the same string.
+			if header.MessageID != "" {
+				info.MessageID = "<" + header.MessageID + ">"
+			}
+			if len(header.From) > 0 {
+				// Rendered here rather than with net/mail's String, which would
+				// RFC 2047-encode a non-ASCII name; the JSON shape matches the
+				// parsed-message shape.
+				from := header.From[0]
+				if from.Name != "" {
+					info.From = fmt.Sprintf("%s <%s>", from.Name, from.Address)
+				} else {
+					info.From = from.Address
+				}
+			}
+			if !header.Date.IsZero() {
+				info.DateMs = header.Date.UnixMilli()
+			}
+		}
+		if !item.InternalDate.IsZero() {
+			info.DateMs = item.InternalDate.UnixMilli()
+		}
+		messages = append(messages, info)
+	}
+	encoded, err := json.Marshal(messages)
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(encoded), nil
+}
+
+// attachmentHint reads a header block holding the Content-Type field: multipart/mixed is how mail with attachments is
+// sent. It is a guess, and only ever a hint in the list.
+func attachmentHint(header []byte) bool {
+	if len(header) == 0 {
+		return false
+	}
+	fields, _ := textproto.NewReader(bufio.NewReader(bytes.NewReader(header))).ReadMIMEHeader()
+	media, _, err := mime.ParseMediaType(fields.Get("Content-Type"))
+	return err == nil && media == "multipart/mixed"
+}
+
+// FetchParseJSON retrieves one message by UID and parses it, including OTP
+// detection. The raw body never crosses the bridge.
+func (s *Session) FetchParseJSON(mailbox string, uid int64) (string, error) {
+	return s.fetchReaderJSON(mailbox, uid, 0)
+}
+
+// FetchReaderJSON binds a reader fetch to the cached mailbox epoch. A reset
+// cannot silently return another message with the same UID.
+func (s *Session) FetchReaderJSON(mailbox string, uid int64, uidvalidity int64) (string, error) {
+	if uid <= 0 || uid > 1<<32-1 {
+		return "", newError(CodeInvalidArgument, "invalid message UID")
+	}
+	if uidvalidity <= 0 || uidvalidity > 1<<32-1 {
+		return "", newError(CodeInvalidArgument, "invalid mailbox epoch")
+	}
+	return s.fetchReaderJSON(mailbox, uid, uidvalidity)
+}
+
+func (s *Session) fetchReaderJSON(mailbox string, uid int64, uidvalidity int64) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, fetchedUID, err := s.fetchRawLocked(mailbox, uid, uidvalidity)
+	if err != nil {
+		return "", err
+	}
+	encoded, err := parseToJSON(raw)
+	if err != nil {
+		return "", err
+	}
+	// The UID is not part of the MIME document, so it is attached after parsing
+	// rather than threaded through parseToJSON: ParseMIMEJSON (raw bytes with no
+	// mailbox) legitimately has none to report.
+	var parsed ParsedMessage
+	if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	parsed.UID = int64(fetchedUID)
+	spliced, err := json.Marshal(parsed)
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(spliced), nil
+}
+
+// SaveAttachment fetches one message and writes its index-th attachment (the
+// Index of ParsedMessage.AttachmentsJSON) to destPath, an absolute path the app
+// chose inside its own container. The bytes go to a file rather than across the
+// bridge: an attachment can be tens of megabytes, and a JSON string would hold
+// it twice in memory. The file is written to a temporary name and renamed, so a
+// reader never sees half of it; it is readable only by the app (0600).
+func (s *Session) SaveAttachment(mailbox string, uid int64, uidvalidity int64, index int64, destPath string) (string, error) {
+	if uid <= 0 || uid > 1<<32-1 || uidvalidity <= 0 || uidvalidity > 1<<32-1 {
+		return "", newError(CodeInvalidArgument, "invalid message identity")
+	}
+	if index < 0 || index > 1<<20 {
+		return "", newError(CodeInvalidArgument, "invalid attachment index")
+	}
+	if destPath == "" || !filepath.IsAbs(destPath) || filepath.Clean(destPath) != destPath {
+		return "", newError(CodeInvalidArgument, "destination must be a clean absolute path")
+	}
+	s.mu.Lock()
+	raw, _, err := s.fetchRawLocked(mailbox, uid, uidvalidity)
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	header, data, err := mail.OpenAttachment(bytes.NewReader(raw), int(index))
+	if err != nil {
+		return "", newError(CodeProtocol, "attachment not found")
+	}
+	if err := writeFileAtomically(destPath, data); err != nil {
+		return "", newError(CodeInternal, "could not write the attachment")
+	}
+	encoded, err := json.Marshal(attachmentInfos([]mail.AttachmentHeader{header})[0])
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(encoded), nil
+}
+
+func writeFileAtomically(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".part-*")
+	if err != nil {
+		return err
+	}
+	temp := file.Name()
+	defer os.Remove(temp) // a no-op once renamed
+	if _, err := file.Write(data); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Chmod(0o600); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp, path)
+}
+
+func attachmentInfos(headers []mail.AttachmentHeader) []AttachmentInfo {
+	result := make([]AttachmentInfo, 0, len(headers))
+	for _, header := range headers {
+		result = append(result, AttachmentInfo{
+			Index:       header.Index,
+			Filename:    header.Filename,
+			ContentType: header.ContentType,
+			SizeBytes:   header.SizeBytes,
+			ContentID:   header.ContentID,
+		})
+	}
+	return result
+}
+
+// fetchRawLocked returns one message's raw MIME bytes and its UID. The caller
+// holds s.mu.
+func (s *Session) fetchRawLocked(mailbox string, uid int64, uidvalidity int64) ([]byte, goimap.UID, error) {
+	if err := s.usable(); err != nil {
+		return nil, 0, err
+	}
+	if mailbox == "" {
+		return nil, 0, newError(CodeInvalidArgument, "mailbox is required")
+	}
+	if uid <= 0 {
+		return nil, 0, newError(CodeInvalidArgument, "uid must be positive")
+	}
+	// Armed on the socket: the deadline, the session's Close and nothing else
+	// can interrupt a command that imapclient is waiting on.
+	ctx, cancel := s.operationContext(nil)
+	defer cancel()
+
+	selected, err := s.client.Select(mailbox, nil).Wait()
+	if err != nil {
+		return nil, 0, classify(err, ctx)
+	}
+	if uidvalidity != 0 && int64(selected.UIDValidity) != uidvalidity {
+		return nil, 0, newError(CodeProtocol, "mailbox epoch changed; refresh the inbox")
+	}
+	section := &goimap.FetchItemBodySection{Peek: true}
+	// UIDSetNum, not SeqSet.AddNum: AddNum would emit a plain sequence number,
+	// so after any expunge the bridge would return a different message than the
+	// one the user opened — including a different OTP. The rest of the
+	// repository fetches bodies the same way (internal/provider/imap/body.go:143).
+	items, err := s.client.Fetch(goimap.UIDSetNum(goimap.UID(uid)), &goimap.FetchOptions{
+		UID:          true,
+		BodySection:  []*goimap.FetchItemBodySection{section},
+		RFC822Size:   true,
+		InternalDate: true,
+	}).Collect()
+	if err != nil {
+		return nil, 0, classify(err, ctx)
+	}
+	if len(items) == 0 {
+		return nil, 0, newError(CodeProtocol, "message not found")
+	}
+	raw := items[0].FindBodySection(section)
+	if len(raw) > maxFetchBytes {
+		return nil, 0, newError(CodeTooLarge, "message exceeds the parse limit")
+	}
+	return raw, items[0].UID, nil
+}
+
+// StartIdle begins watching a mailbox over a second, dedicated connection and
+// returns as soon as IDLE is established, so the caller learns immediately
+// whether the server supports it. A server without the capability fails with
+// CodeProtocol and the caller falls back to polling — RFC 2177 makes IDLE an
+// extension rather than a base command, so that fallback is part of the
+// contract rather than a degraded mode.
+//
+// Changes are delivered through WaitIdle rather than a callback: gobind cannot
+// export a function parameter, so a callback signature would be silently
+// dropped from the framework instead of failing the build.
+//
+// The handle bounds the watch itself: cancelling it, or closing the session,
+// stops the monitoring connection, so a caller that abandons the session is not
+// left with a goroutine holding a socket. Calling StartIdle while a watch is
+// running is rejected rather than opening a second connection; a watch whose
+// connection has died is replaced.
+func (s *Session) StartIdle(mailbox string, handle *CancelHandle) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	if mailbox == "" {
+		return newError(CodeInvalidArgument, "mailbox is required")
+	}
+	if s.idle != nil {
+		select {
+		case <-s.idle.done:
+			// The loop has already released that connection; its unregistering
+			// is only waiting for this lock.
+			s.idle = nil
+		default:
+			return newError(CodeInvalidArgument, "idle is already running")
+		}
+	}
+	s.idleExit = nil
+
+	base := s.lifetime
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancelWatch := context.WithCancel(base)
+	stopHandle := func() bool { return false }
+	if handle != nil {
+		stopHandle = context.AfterFunc(handle.ctx, cancelWatch)
+	}
+	cancel := func() {
+		stopHandle()
+		cancelWatch()
+	}
+	// Establishing the watch is bounded like a dial; the watch itself lives as
+	// long as ctx.
+	setup, setupCancel := context.WithTimeout(ctx, dialTimeout)
+	defer setupCancel()
+
+	// Unilateral data is delivered on the client's own read loop, which blocks
+	// while the handler runs, so the handler only records "something changed";
+	// the caller re-syncs over the command connection.
+	events := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case events <- struct{}{}:
+		default: // a pending signal already covers this change
+		}
+	}
+	handler := &imapclient.UnilateralDataHandler{
+		Mailbox: func(*imapclient.UnilateralDataMailbox) { signal() },
+		Expunge: func(uint32) { signal() },
+		Fetch:   func(*imapclient.FetchMessageData) { signal() },
+	}
+	client, guard, err := dialIMAP(setup, s.config, s.password, handler)
+	if err != nil {
+		cancel()
+		return classify(err, setup)
+	}
+	if !client.Caps().Has(goimap.CapIdle) {
+		_ = client.Close()
+		cancel()
+		return newError(CodeProtocol, "server does not advertise IDLE")
+	}
+	guard.watch(setup)
+	_, err = client.Select(mailbox, nil).Wait()
+	guard.releaseWatch()
+	if err == nil {
+		err = setup.Err()
+	}
+	if err != nil {
+		_ = client.Close()
+		cancel()
+		return classify(err, setup)
+	}
+
+	connection := &idleConnection{
+		client: client,
+		guard:  guard,
+		ctx:    ctx,
+		cancel: cancel,
+		done:   make(chan struct{}),
+		stop:   make(chan struct{}),
+		events: events,
+	}
+	s.idle = connection
+	go s.runIdle(connection, signal)
+	return nil
+}
+
+// WaitIdle blocks until the watched mailbox changes or timeoutSeconds elapses,
+// and reports whether a change was seen. A zero or negative timeout waits
+// indefinitely, which is what a caller that has nothing else to do should use.
+//
+// A change is a signal to re-sync, not the message itself: the caller fetches
+// headers over the command connection, which is free because the monitoring
+// connection never carries one.
+//
+// When the monitoring connection dies, the waiter is woken with CodeNetwork
+// (or CodeCanceled when its handle or the session ended it) rather than left
+// waiting for a change that can no longer be reported; the caller restarts
+// IDLE or falls back to polling.
+func (s *Session) WaitIdle(timeoutSeconds int, handle *CancelHandle) (bool, error) {
+	s.mu.Lock()
+	connection := s.idle
+	exit := s.idleExit
+	s.mu.Unlock()
+	if connection == nil {
+		if exit != nil {
+			return false, exit
+		}
+		return false, newError(CodeInvalidArgument, "idle is not running")
+	}
+	// A change signalled before the connection ended is still a change: the
+	// caller re-syncs, and the re-sync is what then finds the watch gone.
+	select {
+	case <-connection.events:
+		return true, nil
+	default:
+	}
+
+	var timeout <-chan time.Time
+	if timeoutSeconds > 0 {
+		timer := time.NewTimer(time.Duration(timeoutSeconds) * time.Second)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	ctx := context.Background()
+	if handle != nil {
+		ctx = handle.ctx
+	}
+	select {
+	case <-connection.events:
+		return true, nil
+	case <-timeout:
+		return false, nil
+	case <-connection.stop:
+		return false, newError(CodeCanceled, "idle stopped")
+	case <-connection.done:
+		if connection.exit != nil {
+			return false, connection.exit
+		}
+		return false, newError(CodeCanceled, "idle stopped")
+	case <-ctx.Done():
+		return false, newError(CodeCanceled, "operation cancelled")
+	}
+}
+
+// StopIdle ends the watch and releases the connection. It is idempotent and
+// blocks until the connection is gone, so a caller that returns from StopIdle
+// knows no further change will be reported.
+func (s *Session) StopIdle() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idleExit = nil
+	if s.idle == nil {
+		return nil
+	}
+	s.stopIdleLocked()
+	return nil
+}
+
+// stopIdleLocked tears the watch down. The caller holds s.mu.
+func (s *Session) stopIdleLocked() {
+	connection := s.idle
+	s.idle = nil
+	close(connection.stop)
+	// Cancelling before closing is what unblocks a read that is already waiting
+	// on the socket: the guard fails it immediately, whereas client.Close alone
+	// can leave the IDLE goroutine parked until the stall window expires.
+	connection.cancel()
+	if connection.guard != nil {
+		connection.guard.releaseWatch()
+	}
+	_ = connection.client.Close()
+	<-connection.done
+}
+
+// runIdle keeps one IDLE command running at a time, re-issuing it before the
+// server's inactivity timeout closes the connection. RFC 2177 leaves the
+// interval to the server; §5.2 asks for 20–25 minutes with jitter, which is what
+// this loop uses rather than trusting any particular provider's patience.
+//
+// When the loop ends on its own — the connection dropped, or its handle or the
+// session was cancelled — it releases the connection, records why, wakes every
+// waiter and unregisters itself, so the next StartIdle can build a new watch.
+func (s *Session) runIdle(connection *idleConnection, signal func()) {
+	exit := idleLoop(connection, signal)
+	if exit != nil {
+		// No StopIdle is coming to release this connection, so it is released here.
+		connection.cancel()
+		_ = connection.client.Close()
+	}
+	connection.exit = exit
+	// done is closed before mu is taken: stopIdleLocked holds mu while it waits
+	// for done, and the opposite order would deadlock the two.
+	close(connection.done)
+	if exit == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.idle == connection {
+		s.idle = nil
+		s.idleExit = exit
+	}
+	s.mu.Unlock()
+}
+
+// idleLoop runs the IDLE cycles and reports why they ended: nil when the owner
+// stopped the watch, an error otherwise.
+func idleLoop(connection *idleConnection, signal func()) error {
+	ended := func() error {
+		select {
+		case <-connection.stop:
+			return nil // the owner is tearing the watch down; nothing failed
+		default:
+		}
+		if connection.ctx.Err() != nil {
+			return newError(CodeCanceled, "idle cancelled")
+		}
+		return newError(CodeNetwork, "idle connection lost")
+	}
+	for {
+		connection.guard.setWindow(idleCommandStall)
+		watch, err := connection.client.Idle()
+		if err != nil {
+			return ended()
+		}
+		connection.guard.setWindow(idleQuietStall)
+		timer := time.NewTimer(idleRestart - idleJitter())
+		select {
+		case <-connection.stop:
+			timer.Stop()
+			_ = watch.Close()
+			return nil
+		case <-connection.ctx.Done():
+			timer.Stop()
+			_ = watch.Close()
+			return ended()
+		case <-connection.client.Closed():
+			// The read loop has ended: the server or the network dropped the
+			// connection. Waiting for the restart timer would leave the drop
+			// unnoticed for up to 25 minutes.
+			timer.Stop()
+			_ = watch.Close()
+			return ended()
+		case <-timer.C:
+		}
+		// Close sends DONE and ends this IDLE cycle; the loop re-issues it. The
+		// mailbox state is re-checked after every restart, so a change that
+		// arrived while IDLE was being re-established is not missed.
+		connection.guard.setWindow(idleCommandStall)
+		if err := watch.Close(); err != nil {
+			return ended()
+		}
+		signal()
+	}
+}
+
+// idleJitter spreads reconnects across clients so a provider that restarts does
+// not receive every device's IDLE at the same instant.
+func idleJitter() time.Duration {
+	return time.Duration(time.Now().UnixNano() % int64(idleJitterWindow))
+}
+
+// ParseMIMEJSON parses raw RFC 822 bytes supplied by the caller. It is used by
+// the prototype to prove the parser works from Swift without a live server.
+func ParseMIMEJSON(raw []byte) (string, error) {
+	if len(raw) == 0 {
+		return "", newError(CodeInvalidArgument, "raw message is empty")
+	}
+	if len(raw) > maxFetchBytes {
+		return "", newError(CodeTooLarge, "message exceeds the parse limit")
+	}
+	return parseToJSON(raw)
+}
+
+func parseToJSON(raw []byte) (string, error) {
+	parsed, err := mail.Parse(bytes.NewReader(raw))
+	if err != nil {
+		return "", newError(CodeProtocol, err.Error())
+	}
+	references := parsed.References
+	if references == nil {
+		references = []string{}
+	}
+	referencesJSON, _ := json.Marshal(references)
+	result := ParsedMessage{
+		Subject:        parsed.Subject,
+		From:           addressList(parsed.From),
+		ReplyTo:        addressList(parsed.ReplyTo),
+		To:             addressList(parsed.To),
+		Cc:             addressList(parsed.CC),
+		MessageID:      parsed.MessageID,
+		InReplyTo:      parsed.InReplyTo,
+		ReferencesJSON: string(referencesJSON),
+		Text:           parsed.Text,
+		HTML:           parsed.HTML,
+		Snippet:        parsed.Snippet,
+	}
+	if code, ok := mail.DetectOTP(parsed.Subject, parsed.Text, parsed.HTML); ok {
+		result.OTPCode = code
+		result.HasOTP = true
+	}
+	if attachments, listErr := mail.ListAttachments(bytes.NewReader(raw)); listErr == nil {
+		result.AttachmentNo = len(attachments)
+		if data, encodeErr := json.Marshal(attachmentInfos(attachments)); encodeErr == nil {
+			result.AttachmentsJSON = string(data)
+		}
+	}
+	result.RemoteImagesHTML = mail.ReaderHTML(parsed.HTML, true)
+	if images, imageErr := mail.ReaderInlineImages(bytes.NewReader(raw)); imageErr == nil {
+		if data, encodeErr := json.Marshal(images); encodeErr == nil {
+			result.InlineImagesJSON = string(data)
+		}
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(encoded), nil
+}
+
+// ListAttachmentsJSON reports attachment metadata for raw bytes as a JSON array
+// of AttachmentInfo.
+func ListAttachmentsJSON(raw []byte) (string, error) {
+	if len(raw) == 0 {
+		return "", newError(CodeInvalidArgument, "raw message is empty")
+	}
+	headers, err := mail.ListAttachments(bytes.NewReader(raw))
+	if err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return "", newError(CodeProtocol, "truncated message")
+		}
+		return "", newError(CodeProtocol, err.Error())
+	}
+	encoded, err := json.Marshal(attachmentInfos(headers))
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(encoded), nil
+}
+
+// DetectOTPIn finds a verification code without parsing headers, for the OTP
+// extension's own content checks. An empty string means no code was found.
+func DetectOTPIn(subject, text, html string) string {
+	if code, ok := mail.DetectOTP(subject, text, html); ok {
+		return code
+	}
+	return ""
+}
+
+// OTPScanText is the text the Apple OTP pipeline extracts from: its extractor
+// reads plain text only, and an HTML-only message's raw markup or glued
+// fallback text yields no code or the wrong one.
+func OTPScanText(subject, text, html string) string {
+	return mail.OTPScanText(subject, text, html)
+}
+
+func (s *Session) usable() error {
+	if s.closed || s.client == nil {
+		return newError(CodeCanceled, "session is closed")
+	}
+	// An interrupted command leaves the IMAP conversation at an unknown point,
+	// and the guard fails every later read on purpose. Saying so is better than
+	// letting each further command fail with a misleading timeout.
+	if s.guard != nil && s.guard.cancelled.Load() {
+		return newError(CodeNetwork, "the connection was interrupted; reconnect")
+	}
+	return nil
+}
+
+// operationContext derives the per-call context and arms the socket watcher
+// with it, so an interruption actually stops the in-flight command instead of
+// merely relabelling its error afterwards. The returned function must be
+// deferred: it disarms the watcher.
+//
+// Every command derives from the session's lifetime, so Close interrupts it;
+// from the command timeout, so a server that never answers cannot hold it
+// longer; and from the handle when the method takes one.
+func (s *Session) operationContext(handle *CancelHandle) (context.Context, context.CancelFunc) {
+	base := s.lifetime
+	if base == nil {
+		base = context.Background()
+	}
+	timeout := s.timeout
+	if timeout <= 0 {
+		timeout = commandTimeout
+	}
+	ctx, cancel := context.WithTimeout(base, timeout)
+	stopHandle := func() bool { return false }
+	if handle != nil {
+		stopHandle = context.AfterFunc(handle.ctx, cancel)
+	}
+	if s.guard != nil {
+		s.guard.watch(ctx)
+	}
+	return ctx, func() {
+		// Disarm before cancelling: cancel() can start the AfterFunc callback in
+		// its own goroutine, and a stop() that loses that race leaves the forced
+		// deadline armed. The next write (Close's closeNotify) would then fail
+		// with an i/o timeout instead of closing the connection cleanly.
+		if s.guard != nil {
+			s.guard.releaseWatch()
+		}
+		stopHandle()
+		cancel()
+	}
+}
+
+// addressList renders the address headers the way the native list shows them.
+// mail.Address.String quotes a display name unconditionally, which would put
+// visible quotes around every sender in the app; the name is only quoted here
+// when it actually contains a character that requires it.
+func addressList(addresses []*mailAddress) string {
+	parts := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		if address == nil {
+			continue
+		}
+		switch {
+		case address.Name == "":
+			parts = append(parts, address.Address)
+		case strings.ContainsAny(address.Name, `!"(),:;<>@[\]`):
+			parts = append(parts, fmt.Sprintf("%q <%s>", address.Name, address.Address))
+		default:
+			parts = append(parts, fmt.Sprintf("%s <%s>", address.Name, address.Address))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, ", ")
+}

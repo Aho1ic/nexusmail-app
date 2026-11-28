@@ -1,0 +1,9 @@
+name: Idea / 功能建议
+description: Something the app could do. / 希望 App 能做的事。
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like, and why / 你希望有什么，为什么
+    validations:
+      required: true

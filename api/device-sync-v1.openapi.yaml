@@ -1,0 +1,195 @@
+openapi: 3.1.0
+info:
+  title: NexusMail Device Sync API v1
+  version: 1.0.0
+  description: >-
+    End-to-end encrypted device pairing and record synchronization API
+    for self-hosted Docker and Apple native clients.
+    Complies with spec_ios_tempmail_subscription_platform.md §7, §12.3.
+servers:
+  - url: /api/device/v1
+paths:
+  /pair/invites:
+    post:
+      summary: Generate an encrypted device pairing invitation
+      responses:
+        '201':
+          description: Invitation created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invite_id, pairing_code, qr_payload, expires_at_ms]
+                properties:
+                  invite_id: { type: string }
+                  pairing_code: { type: string }
+                  qr_payload: { type: string }
+                  expires_at_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /pair/redeem:
+    post:
+      summary: Redeem pairing invitation and establish device credentials
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pairing_code, device_name, device_public_key]
+              properties:
+                pairing_code: { type: string }
+                device_name: { type: string }
+                device_public_key: { type: string }
+      responses:
+        '200':
+          description: Pairing established
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [device_id, access_token, refresh_token, server_identity_key]
+                properties:
+                  device_id: { type: string }
+                  access_token: { type: string }
+                  refresh_token: { type: string }
+                  server_identity_key: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /devices:
+    get:
+      summary: List paired devices for self-hosted node
+      responses:
+        '200':
+          description: Devices list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/PairedDevice' }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /devices/{id}:
+    delete:
+      summary: Revoke paired device
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Device revoked }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /records:
+    get:
+      summary: Fetch incremental encrypted records
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 100 }
+      responses:
+        '200':
+          description: Encrypted record batch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/EncryptedRecord' }
+                  next_cursor: { type: string }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Push encrypted records from client
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [records]
+              properties:
+                records:
+                  type: array
+                  items: { $ref: '#/components/schemas/EncryptedRecordInput' }
+      responses:
+        '200':
+          description: Records accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted_count, cursor, server_time_ms]
+                properties:
+                  accepted_count: { type: integer }
+                  cursor: { type: string }
+                  server_time_ms: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+
+components:
+  schemas:
+    PairedDevice:
+      type: object
+      required: [id, device_name, created_at_ms, last_seen_at_ms]
+      properties:
+        id: { type: string }
+        device_name: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        last_seen_at_ms: { type: integer, format: int64 }
+
+    EncryptedRecord:
+      type: object
+      required: [id, record_type, ciphertext_base64, nonce_base64, version, updated_at_ms]
+      properties:
+        id: { type: string }
+        record_type: { type: string }
+        ciphertext_base64: { type: string }
+        nonce_base64: { type: string }
+        version: { type: integer }
+        updated_at_ms: { type: integer, format: int64 }
+
+    EncryptedRecordInput:
+      type: object
+      required: [id, record_type, ciphertext_base64, nonce_base64, version]
+      properties:
+        id: { type: string }
+        record_type: { type: string }
+        ciphertext_base64: { type: string }
+        nonce_base64: { type: string }
+        version: { type: integer }
+
+    ErrorPayload:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details: { type: object }
+
+  responses:
+    Error:
+      description: Error response structure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'

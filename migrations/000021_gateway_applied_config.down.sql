@@ -1,0 +1,1 @@
+DROP TABLE IF EXISTS gw_applied_config;

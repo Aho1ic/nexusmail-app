@@ -1,0 +1,13 @@
+-- Record the decoded size of each accepted message (§9.1, T57).
+--
+-- The paid tier's value is bytes (DEC-27/DEC-32), and the platform already *reserves* a fixed
+-- budget per mailbox at creation. What was missing is the other half of the measurement: what
+-- a mailbox actually holds. `InboundDelivery.ContentBytes` existed but was written by nobody,
+-- so nothing anywhere knew the real occupancy — an operator could not see a mailbox filling
+-- up, and the reservation could not be compared against reality.
+--
+-- This is deliberately an observation, not a gate. The receive path enforces the per-message
+-- ceiling it already had (maxMessageBytes); making the stored size drive enforcement is a
+-- separate change, and pretending this column does that would be the kind of "column exists so
+-- the feature exists" claim this project has been careful to avoid.
+ALTER TABLE gw_messages ADD COLUMN content_bytes INTEGER NOT NULL DEFAULT 0;

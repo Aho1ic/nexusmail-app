@@ -1,0 +1,19 @@
+From: Sender <s@example.invalid>
+To: user@example.invalid
+Subject: With inline image
+Message-ID: <cid@example.invalid>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary=r1
+
+--r1
+Content-Type: text/html; charset=utf-8
+
+<p>Logo:</p><img src="cid:logo@example.invalid">
+--r1
+Content-Type: image/png; name=logo.png
+Content-ID: <logo@example.invalid>
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; filename=logo.png
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAACAAEA//8DAAAGAAVXv6vUAAAAAElFTkSuQmCC
+--r1--

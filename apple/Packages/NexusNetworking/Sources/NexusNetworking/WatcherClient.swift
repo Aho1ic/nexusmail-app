@@ -1,0 +1,130 @@
+import Foundation
+import NexusCore
+
+/// One mailbox the official watcher holds, as the watcher reports it. It carries no address and no secret.
+public struct WatchedMailbox: Sendable, Equatable, Decodable {
+    /// The app's local account id; the same opaque value the wake push carries as `nx.account`.
+    public let accountRef: String
+    public let provider: String
+    /// `active`, or `auth_failed` after the provider refused the login three times in a row.
+    public let state: String
+
+    public init(accountRef: String, provider: String, state: String) {
+        self.accountRef = accountRef
+        self.provider = provider
+        self.state = state
+    }
+}
+
+/// The IMAP server of a mailbox that is not a preset, which the watcher cannot look up itself. The watcher only
+/// accepts port 993 with TLS or 143 with STARTTLS on a public address.
+public struct WatchedServer: Sendable, Equatable, Encodable {
+    public let host: String
+    public let port: Int
+    /// "tls" (implicit) or "starttls".
+    public let tls: String
+
+    public init(host: String, port: Int, tls: String) {
+        self.host = host
+        self.port = port
+        self.tls = tls
+    }
+}
+
+/// The official watcher (`/api/watcher/v1`, served on the control plane's origin).
+///
+/// `watch` is the one call in the app that sends a personal (A) mailbox's login to an official service, and it is
+/// only made after the user turned the per-account switch on and accepted the explanation. The watcher seals the
+/// login under a KMS key, keeps an IMAP IDLE on INBOX, and never reads a header or a body; the wake push it causes
+/// carries only `accountRef`. Every call presents the control plane's access token.
+public actor WatcherClient {
+    private let base: URL
+    private let loader: HTTPDataLoading
+    private let decoder: JSONDecoder
+
+    public init(origin: URL, loader: HTTPDataLoading) {
+        var root = origin.absoluteString
+        while root.hasSuffix("/") { root.removeLast() }
+        self.base = URL(string: root + "/api/watcher/v1") ?? origin
+        self.loader = loader
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        self.decoder = decoder
+    }
+
+    /// `GET /accounts`.
+    public func list(_ tokens: AuthTokens) async throws -> [WatchedMailbox] {
+        struct Reply: Decodable { let accounts: [WatchedMailbox] }
+        let data = try await raw("GET", "/accounts", body: nil, bearer: tokens.accessToken)
+        guard let reply = try? decoder.decode(Reply.self, from: data) else {
+            throw PlatformError(code: .unknown, message: "The watcher answered outside its contract", httpStatus: 502)
+        }
+        return reply.accounts
+    }
+
+    /// `PUT /accounts/{ref}` with the provider preset name and the app password, plus the IMAP server for a mailbox
+    /// that is not a preset. The watcher logs in once before storing anything, so a wrong password fails here (422
+    /// `auth_failed`).
+    public func watch(
+        _ tokens: AuthTokens, accountRef: String, provider: String, username: String, secret: String,
+        server: WatchedServer? = nil, auth: String? = nil
+    ) async throws -> WatchedMailbox {
+        // Nil fields are left out of the JSON: a password preset's request is the same as before. `auth` is
+        // "oauth2" when `secret` is the refresh token of an OAuth mailbox.
+        struct Body: Encodable {
+            let provider: String; let username: String; let secret: String; let server: WatchedServer?; let auth: String?
+        }
+        let body = try JSONEncoder().encode(Body(provider: provider, username: username, secret: secret, server: server, auth: auth))
+        let data = try await raw("PUT", "/accounts/\(try Self.path(accountRef))", body: body, bearer: tokens.accessToken)
+        guard let reply = try? decoder.decode(WatchedMailbox.self, from: data) else {
+            throw PlatformError(code: .unknown, message: "The watcher answered outside its contract", httpStatus: 502)
+        }
+        return reply
+    }
+
+    /// `DELETE /accounts/{ref}`: stops watching and deletes the sealed login. Succeeds when it was not watched.
+    public func unwatch(_ tokens: AuthTokens, accountRef: String) async throws {
+        _ = try await raw("DELETE", "/accounts/\(try Self.path(accountRef))", body: nil, bearer: tokens.accessToken)
+    }
+
+    /// `DELETE /accounts`: every mailbox of the signed-in account.
+    public func unwatchAll(_ tokens: AuthTokens) async throws {
+        _ = try await raw("DELETE", "/accounts", body: nil, bearer: tokens.accessToken)
+    }
+
+    /// The ref goes into the path, so it is held to the watcher's own rule rather than percent-encoded.
+    private static func path(_ ref: String) throws -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-")
+        guard !ref.isEmpty, ref.count <= 64, ref.unicodeScalars.allSatisfy(allowed.contains) else {
+            throw PlatformError(code: .invalidRequest, message: "Invalid account reference")
+        }
+        return ref
+    }
+
+    private func raw(_ method: String, _ path: String, body: Data?, bearer: String) async throws -> Data {
+        guard let url = URL(string: base.absoluteString + path) else {
+            throw PlatformError(code: .invalidRequest, message: "Invalid watcher URL")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        if let body {
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await loader.data(for: request)
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw PlatformError(code: .capacityUnavailable, message: "Network request failed", httpStatus: 503)
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw PlatformError(code: .unknown, message: "Invalid non-HTTP response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw APIClient.platformError(data: data, statusCode: http.statusCode)
+        }
+        return data
+    }
+}

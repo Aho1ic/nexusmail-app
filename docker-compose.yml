@@ -1,0 +1,71 @@
+services:
+  nexusmail:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-0.8.0}
+    image: nexusmail:local
+    restart: unless-stopped
+    init: true
+    ports:
+      - "13737:8080"
+    environment:
+      NEXUSMAIL_LISTEN_ADDR: ":8080"
+      NEXUSMAIL_DATA_DIR: /data
+      NEXUSMAIL_DATABASE_PATH: /data/mail.db
+      NEXUSMAIL_PUBLIC_URL: ${NEXUSMAIL_PUBLIC_URL:-http://localhost:13737}
+      NEXUSMAIL_API_KEY: ${NEXUSMAIL_API_KEY:?set NEXUSMAIL_API_KEY in .env}
+      NEXUSMAIL_MASTER_KEY: ${NEXUSMAIL_MASTER_KEY:?set NEXUSMAIL_MASTER_KEY in .env}
+      NEXUSMAIL_GOOGLE_CLIENT_ID: ${NEXUSMAIL_GOOGLE_CLIENT_ID:-}
+      NEXUSMAIL_GOOGLE_CLIENT_SECRET: ${NEXUSMAIL_GOOGLE_CLIENT_SECRET:-}
+      NEXUSMAIL_MICROSOFT_CLIENT_ID: ${NEXUSMAIL_MICROSOFT_CLIENT_ID:-}
+      NEXUSMAIL_MICROSOFT_CLIENT_SECRET: ${NEXUSMAIL_MICROSOFT_CLIENT_SECRET:-}
+      NEXUSMAIL_TRUSTED_PROXIES: ${NEXUSMAIL_TRUSTED_PROXIES:-}
+      NEXUSMAIL_BLOB_CACHE_BYTES: ${NEXUSMAIL_BLOB_CACHE_BYTES:-2147483648}
+      NEXUSMAIL_MAX_OUTBOUND_BYTES: ${NEXUSMAIL_MAX_OUTBOUND_BYTES:-20971520}
+      NEXUSMAIL_LOG_LEVEL: ${NEXUSMAIL_LOG_LEVEL:-info}
+      # TempMail Gateway: inbound HMAC secret (empty disables /api/v1/inbound/*),
+      # lifecycle tuning, and optional embedded LMTP. See .env.example.
+      NEXUSMAIL_INBOUND_SECRET: ${NEXUSMAIL_INBOUND_SECRET:-}
+      NEXUSMAIL_INBOUND_MAX_BYTES: ${NEXUSMAIL_INBOUND_MAX_BYTES:-10485760}
+      NEXUSMAIL_GATEWAY_MX_HOST: ${NEXUSMAIL_GATEWAY_MX_HOST:-}
+      NEXUSMAIL_GATEWAY_SERVER_IPS: ${NEXUSMAIL_GATEWAY_SERVER_IPS:-}
+      NEXUSMAIL_TEMPMAIL_DEFAULT_TTL: ${NEXUSMAIL_TEMPMAIL_DEFAULT_TTL:-30m}
+      NEXUSMAIL_TEMPMAIL_EXTEND_STEP: ${NEXUSMAIL_TEMPMAIL_EXTEND_STEP:-30m}
+      NEXUSMAIL_TEMPMAIL_MAX_LIFETIME: ${NEXUSMAIL_TEMPMAIL_MAX_LIFETIME:-24h}
+      NEXUSMAIL_TEMPMAIL_RETENTION: ${NEXUSMAIL_TEMPMAIL_RETENTION:-720h}
+      NEXUSMAIL_LMTP_ADDR: ${NEXUSMAIL_LMTP_ADDR:-}
+      NEXUSMAIL_POLICY_ALLOW_PRIVATE_TARGETS: ${NEXUSMAIL_POLICY_ALLOW_PRIVATE_TARGETS:-false}
+      NEXUSMAIL_DNS_RESOLVER: ${NEXUSMAIL_DNS_RESOLVER:-}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - nexusmail-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 20s
+
+volumes:
+  nexusmail-data:
+
+# Optional direct-delivery ingress for the temp gateway (pick one, then point the
+# domain's MX at this host). Both stay off until you set NEXUSMAIL_LMTP_ADDR or
+# publish port 25:
+#
+# 1) Embedded LMTP, no extra software: set NEXUSMAIL_LMTP_ADDR=0.0.0.0:2400, add
+#    "- 2400:2400" to ports, and publish an MX record pointing at this host.
+#    LMTP is unauthenticated by design, so restrict 2400 to your MTA/network via
+#    the firewall - anyone who can talk to it can deliver mail.
+# 2) Postfix in front: publish port 25 ("- 25:25"), let Postfix terminate SMTP on
+#    the MX host, and have it proxy the temp domains to the embedded LMTP
+#    (transport_maps + `proxy:inet:nexusmail:2400`), or pipe each message to
+#    `POST /api/v1/inbound/deliver` with the envelope headers documented in
+#    internal/transport/http/handlers_inbound.go. Wildcard subdomains resolve via
+#    a `*.domain` MX; exact domains need catch-all enabled on the domain row.
+#
+# Cloudflare users can skip ports 25/2400 entirely: deploy
+# deploy/cloudflare/email-worker.js (see deploy/cloudflare/README.md) and mail
+# arrives signed through /api/v1/inbound/webhook.

@@ -1,0 +1,412 @@
+package mobilebridge
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	stdmail "net/mail"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"nexusmail/internal/mail"
+	"nexusmail/internal/mailcore/smtpclient"
+
+	goimap "github.com/emersion/go-imap/v2"
+)
+
+const (
+	maxSubmissionRecipients  = 100
+	maxSubmissionTextBytes   = 8 << 20
+	maxSubmissionJSONBytes   = maxSubmissionTextBytes*6 + (128 << 10)
+	maxSubmissionHeaderBytes = 16 << 10
+	submissionTimeout        = 5 * time.Minute
+	// Attachments travel as file paths, not bytes. 18 MiB of raw files grows to
+	// about 24.6 MiB once base64-encoded, inside the 25 MB that Gmail and most
+	// providers accept per message.
+	maxSubmissionAttachments     = 20
+	maxSubmissionAttachmentBytes = 18 << 20
+)
+
+type outgoingSubmission struct {
+	MessageID string `json:"messageId"`
+	// FromName is the account's display name; empty sends the bare address.
+	FromName string `json:"fromName,omitempty"`
+	// FromAddress is the account's address when the SMTP login is something else (a login name without the
+	// domain); empty uses the login, which for every preset is the address.
+	FromAddress string `json:"fromAddress,omitempty"`
+	To       string `json:"to"`
+	CC       string `json:"cc"`
+	BCC      string `json:"bcc"`
+	Subject  string `json:"subject"`
+	Text     string `json:"text"`
+	// HTML is the formatted rendition of Text; empty sends plain text only.
+	HTML       string   `json:"html,omitempty"`
+	InReplyTo  string   `json:"inReplyTo"`
+	References []string `json:"references"`
+	// Attachments are files the app wrote into its own container; Submit reads
+	// them once while composing and never writes or deletes them.
+	Attachments []outgoingAttachment `json:"attachments,omitempty"`
+}
+
+type outgoingAttachment struct {
+	Path        string `json:"path"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"contentType"`
+	// ContentID is set only for an image the HTML shows inline through "cid:".
+	ContentID string `json:"contentId,omitempty"`
+}
+
+type submissionResult struct {
+	Outcome           string `json:"outcome"`
+	MessageID         string `json:"messageId"`
+	SentArchiveFailed bool   `json:"sentArchiveFailed"`
+	Stage             string `json:"stage"`
+	SMTPCode          int    `json:"smtpCode"`
+}
+
+// Submit performs one SMTP submission and, when required, appends the exact
+// accepted MIME document to a Sent mailbox returned by IMAP LIST. Credentials
+// remain separate from JSON and are retained only for the duration of this call.
+//
+// Only invalid arguments return an error. Once network work begins the JSON
+// verdict is authoritative, including cancellation: discarding an "unknown" or
+// "sent" result would let the caller accidentally send the message twice.
+func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectConfig, imapSecret string, serverSavesSent bool, messageJSON string, handle *CancelHandle) (string, error) {
+	if err := validateSubmissionConfig(smtpConfig, smtpSecret); err != nil {
+		return "", err
+	}
+	if !serverSavesSent {
+		if err := validateSubmissionConfig(imapConfig, imapSecret); err != nil {
+			return "", err
+		}
+	}
+	if len(messageJSON) > maxSubmissionJSONBytes {
+		return "", newError(CodeTooLarge, "message is too large")
+	}
+	var message outgoingSubmission
+	decoder := json.NewDecoder(strings.NewReader(messageJSON))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&message); err != nil {
+		return "", newError(CodeInvalidArgument, "invalid outgoing message")
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return "", newError(CodeInvalidArgument, "invalid outgoing message")
+	}
+	sender := smtpConfig.Username
+	if message.FromAddress != "" {
+		sender = message.FromAddress
+	}
+	mime, from, recipients, err := composeSubmission(sender, message)
+	if err != nil {
+		return "", err
+	}
+	roots, err := submissionRoots(smtpConfig.RootCAPEM)
+	if err != nil {
+		return "", err
+	}
+	// Validate both trust anchors before crossing SMTP's commit point.
+	if !serverSavesSent {
+		if _, err := submissionRoots(imapConfig.RootCAPEM); err != nil {
+			return "", err
+		}
+	}
+	base := context.Background()
+	if handle != nil {
+		base = handle.ctx
+	}
+	ctx, cancel := context.WithTimeout(base, submissionTimeout)
+	defer cancel()
+	result := submissionResult{Outcome: "sent", MessageID: message.MessageID}
+	var options []smtpclient.Option
+	if mailProxied() {
+		// Through the app's mail proxy (SetMailProxy); without one the library dials directly, as before.
+		options = append(options, smtpclient.WithDialContext(func(ctx context.Context, _, address string) (net.Conn, error) {
+			return mailDial(ctx, address, 0)
+		}))
+	}
+	client := smtpclient.NewWithRoots(30*time.Second, roots, options...)
+	err = client.Send(ctx, smtpclient.Config{
+		Host: smtpConfig.Host, Port: smtpConfig.Port, TLSMode: smtpConfig.TLSMode, Username: smtpConfig.Username,
+		AuthType: smtpConfig.AuthType,
+	}, submissionCredential(smtpConfig, smtpSecret), from, recipients, int64(len(mime)), bytes.NewReader(mime))
+	if err != nil {
+		result.Outcome = "retryable"
+		var delivery *smtpclient.DeliveryError
+		if errors.As(err, &delivery) {
+			result.Stage, result.SMTPCode = delivery.Stage, delivery.Code
+			switch {
+			case delivery.Unknown:
+				result.Outcome = "unknown"
+			case !delivery.Temporary:
+				result.Outcome = "permanent"
+			}
+		}
+	} else if !serverSavesSent {
+		result.SentArchiveFailed = appendSubmissionSent(ctx, *imapConfig, imapSecret, mime) != nil
+		if result.SentArchiveFailed {
+			result.Stage = "sent-archive"
+		}
+	}
+	encoded, _ := json.Marshal(result)
+	return string(encoded), nil
+}
+
+// submissionCredential carries the secret as an access token for an OAuth account and as a password otherwise.
+func submissionCredential(config *ConnectConfig, secret string) smtpclient.Credential {
+	if config.usesOAuth() {
+		return smtpclient.Credential{AccessToken: secret}
+	}
+	return smtpclient.Credential{Password: secret}
+}
+
+func validateSubmissionConfig(config *ConnectConfig, secret string) error {
+	if config == nil || config.Host == "" || len(config.Host) > 253 || strings.ContainsAny(config.Host, "\r\n\x00 /\\") ||
+		config.Port <= 0 || config.Port > 65535 || config.Username == "" || len(config.Username) > 1024 ||
+		strings.ContainsAny(config.Username, "\r\n\x00") || secret == "" || len(secret) > 65536 || len(config.RootCAPEM) > 1<<20 ||
+		(config.TLSMode != "implicit" && config.TLSMode != "starttls") || !validAuthType(config.AuthType) {
+		return newError(CodeInvalidArgument, "invalid submission account configuration")
+	}
+	return nil
+}
+
+func submissionRoots(pem string) (*x509.CertPool, error) {
+	if pem == "" {
+		return nil, nil
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		pool = x509.NewCertPool()
+	}
+	return appendRootCA(pool, pem)
+}
+
+func composeSubmission(sender string, input outgoingSubmission) ([]byte, string, []string, error) {
+	bad := func() ([]byte, string, []string, error) {
+		return nil, "", nil, newError(CodeInvalidArgument, "invalid outgoing message")
+	}
+	if len(input.Text) > maxSubmissionTextBytes || len(input.HTML) > maxSubmissionTextBytes || len(input.Subject) > 4096 || len(input.References) > 100 || !validSubmissionMessageID(input.MessageID) {
+		return bad()
+	}
+	contentIDs := map[string]bool{}
+	for _, attachment := range input.Attachments {
+		if attachment.ContentID == "" {
+			continue
+		}
+		mediaType, _, err := mime.ParseMediaType(attachment.ContentType)
+		if input.HTML == "" || err != nil || !strings.HasPrefix(mediaType, "image/") ||
+			!validContentID(attachment.ContentID) || contentIDs[attachment.ContentID] {
+			return bad()
+		}
+		contentIDs[attachment.ContentID] = true
+	}
+	for _, header := range []string{sender, input.To, input.CC, input.BCC, input.Subject, input.InReplyTo} {
+		if len(header) > maxSubmissionHeaderBytes || strings.ContainsFunc(header, unicode.IsControl) {
+			return bad()
+		}
+	}
+	if input.InReplyTo != "" && !validSubmissionMessageID(input.InReplyTo) {
+		return bad()
+	}
+	for _, id := range input.References {
+		if !validSubmissionMessageID(id) {
+			return bad()
+		}
+	}
+	from, err := stdmail.ParseAddress(sender)
+	if err != nil || !strings.Contains(from.Address, "@") || len(from.Address) > 254 {
+		return bad()
+	}
+	if input.FromName != "" {
+		if len(input.FromName) > 256 || !utf8.ValidString(input.FromName) || strings.ContainsFunc(input.FromName, unicode.IsControl) {
+			return bad()
+		}
+		// mail.Address.String quotes or RFC 2047-encodes the name, so it cannot add a second address.
+		from.Name = input.FromName
+	}
+	parsed := make([][]stdmail.Address, 3)
+	var recipients []string
+	for i, header := range []string{input.To, input.CC, input.BCC} {
+		if strings.TrimSpace(header) == "" {
+			continue
+		}
+		addresses, err := stdmail.ParseAddressList(header)
+		if err != nil {
+			return bad()
+		}
+		for _, address := range addresses {
+			if !strings.Contains(address.Address, "@") || len(address.Address) > 254 {
+				return bad()
+			}
+			parsed[i] = append(parsed[i], *address)
+			recipients = append(recipients, address.Address)
+		}
+		if len(recipients) > maxSubmissionRecipients {
+			return bad()
+		}
+	}
+	if len(recipients) == 0 {
+		return bad()
+	}
+	attachments, closeAttachments, err := openSubmissionAttachments(input.Attachments)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	defer closeAttachments()
+	mime, err := mail.Compose(mail.Outgoing{
+		MessageID: input.MessageID, From: *from, To: parsed[0], CC: parsed[1], BCC: parsed[2],
+		Subject: input.Subject, BodyText: input.Text, BodyHTML: input.HTML, InReplyTo: input.InReplyTo, References: input.References,
+		Attachments: attachments,
+	})
+	if err != nil {
+		return bad()
+	}
+	// SMTP's dot writer terminates the final line with CRLF. Make that part of
+	// the canonical document so the IMAP copy contains exactly the same bytes.
+	if !bytes.HasSuffix(mime, []byte("\r\n")) {
+		mime = append(mime, '\r', '\n')
+	}
+	return mime, from.Address, recipients, nil
+}
+
+// openSubmissionAttachments checks every attachment before any is read: each
+// path is a clean absolute path to a regular file, names carry no control
+// characters, and the files together stay within maxSubmissionAttachmentBytes.
+// A file that changed size between the check and the read is rejected rather
+// than sent truncated or enlarged.
+func openSubmissionAttachments(input []outgoingAttachment) ([]mail.OutgoingAttachment, func(), error) {
+	bad := func(reason string) ([]mail.OutgoingAttachment, func(), error) {
+		return nil, func() {}, newError(CodeInvalidArgument, reason)
+	}
+	if len(input) > maxSubmissionAttachments {
+		return bad("too many attachments")
+	}
+	var total int64
+	files := make([]*os.File, 0, len(input))
+	closeAll := func() {
+		for _, file := range files {
+			_ = file.Close()
+		}
+	}
+	result := make([]mail.OutgoingAttachment, 0, len(input))
+	for _, item := range input {
+		if item.Path == "" || !filepath.IsAbs(item.Path) || filepath.Clean(item.Path) != item.Path ||
+			item.Filename == "" || len(item.Filename) > 255 || strings.ContainsFunc(item.Filename, unicode.IsControl) {
+			closeAll()
+			return bad("invalid attachment")
+		}
+		contentType := "application/octet-stream"
+		if mediaType, _, err := mime.ParseMediaType(item.ContentType); err == nil && strings.Count(mediaType, "/") == 1 {
+			contentType = mediaType
+		}
+		file, err := os.Open(item.Path)
+		if err != nil {
+			closeAll()
+			return bad("attachment file is unavailable")
+		}
+		files = append(files, file)
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			closeAll()
+			return bad("attachment is not a regular file")
+		}
+		total += info.Size()
+		if total > maxSubmissionAttachmentBytes {
+			closeAll()
+			return nil, func() {}, newError(CodeTooLarge, "attachments are too large")
+		}
+		result = append(result, mail.OutgoingAttachment{
+			Filename: item.Filename, ContentType: contentType, ContentID: item.ContentID,
+			Data: &exactReader{reader: file, remaining: info.Size()},
+		})
+	}
+	return result, closeAll, nil
+}
+
+// exactReader yields exactly the size the file had when it was checked, and
+// fails if the file has since shrunk or grown.
+type exactReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (r *exactReader) Read(p []byte) (int, error) {
+	if r.remaining == 0 {
+		var probe [1]byte
+		if n, _ := r.reader.Read(probe[:]); n > 0 {
+			return 0, errors.New("attachment changed while sending")
+		}
+		return 0, io.EOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.reader.Read(p)
+	r.remaining -= int64(n)
+	if err == io.EOF && r.remaining > 0 {
+		return n, errors.New("attachment changed while sending")
+	}
+	if err == io.EOF {
+		err = nil
+	}
+	return n, err
+}
+
+// validContentID admits the "local@domain" ids the app generates, without the
+// angle brackets the header adds; nothing in it can end or split a header.
+func validContentID(id string) bool {
+	if len(id) > 128 || strings.Count(id, "@") != 1 || strings.HasPrefix(id, "@") || strings.HasSuffix(id, "@") {
+		return false
+	}
+	return !strings.ContainsFunc(id, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_' || r == '@')
+	})
+}
+
+func validSubmissionMessageID(id string) bool {
+	if len(id) < 5 || len(id) > 254 || id[0] != '<' || id[len(id)-1] != '>' {
+		return false
+	}
+	inner := id[1 : len(id)-1]
+	return strings.Count(inner, "@") == 1 && !strings.HasPrefix(inner, "@") && !strings.HasSuffix(inner, "@") &&
+		!strings.ContainsFunc(inner, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) || r == '<' || r == '>' })
+}
+
+func appendSubmissionSent(ctx context.Context, config ConnectConfig, secret string, mime []byte) error {
+	// Use a short independent command bound within the submission's lifetime.
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	config.StallSeconds = 30
+	client, guard, err := dialIMAP(ctx, config, secret, nil)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	guard.watch(ctx)
+	defer guard.releaseWatch()
+	listed, err := client.List("", "*", listAllOptions(client)).Collect()
+	if err != nil {
+		return err
+	}
+	destination := roleMailbox(listed, goimap.MailboxAttrSent, "sent")
+	if destination == "" {
+		return errors.New("sent mailbox is unavailable")
+	}
+	command := client.Append(destination, int64(len(mime)), &goimap.AppendOptions{Flags: []goimap.Flag{goimap.FlagSeen}, Time: time.Now()})
+	if _, err := command.Write(mime); err != nil {
+		return err
+	}
+	if err := command.Close(); err != nil {
+		return err
+	}
+	_, err = command.Wait()
+	return err
+}

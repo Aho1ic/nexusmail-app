@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "purpose": "Synthetic corpus for the native reader. Every file is generated; none contains real mail, real addresses or credentials.",
+  "generated_by": "tests/fixtures/mail/native-reader (T04)",
+  "cases": [
+    {
+      "file": "01-plain-otp.eml",
+      "expect": {
+        "otp": "482913",
+        "has_html": false,
+        "remote_resources": false
+      }
+    },
+    {
+      "file": "02-gb2312.eml",
+      "expect": {
+        "otp": "731942",
+        "charset": "gb2312",
+        "has_html": false,
+        "remote_resources": false
+      }
+    },
+    {
+      "file": "03-qp-alternative.eml",
+      "expect": {
+        "charset": "utf-8",
+        "has_html": true,
+        "remote_resources": false
+      }
+    },
+    {
+      "file": "04-malicious-script.eml",
+      "expect": {
+        "has_html": true,
+        "remote_resources": true,
+        "must_remove": [
+          "script",
+          "iframe",
+          "object",
+          "form"
+        ],
+        "must_not_contain": [
+          "javascript:",
+          "onerror",
+          "@import"
+        ]
+      }
+    },
+    {
+      "file": "05-remote-resources.eml",
+      "expect": {
+        "has_html": true,
+        "remote_resources": true,
+        "must_defer": [
+          "https://track.invalid/pixel.gif",
+          "https://track.invalid/bg.png"
+        ]
+      }
+    },
+    {
+      "file": "06-cid-and-attachment.eml",
+      "expect": {
+        "has_html": true,
+        "attachment_count": 1,
+        "cid_present": true,
+        "remote_resources": false
+      }
+    },
+    {
+      "file": "07-layout-table.eml",
+      "expect": {
+        "has_html": true,
+        "must_keep": [
+          "<table",
+          "cellpadding",
+          "border-collapse"
+        ]
+      }
+    },
+    {
+      "file": "08-deep-nesting.eml",
+      "expect": {
+        "parse_must_not_panic": true,
+        "depth_limit": 16
+      }
+    },
+    {
+      "file": "09-traversal-filename.eml",
+      "expect": {
+        "attachment_count": 2,
+        "filename_must_not_contain": [
+          "..",
+          "/"
+        ]
+      }
+    },
+    {
+      "file": "10-duplicate-cid.eml",
+      "expect": {
+        "has_html": true,
+        "duplicate_cid_count": 2,
+        "remote_resources": false
+      }
+    }
+  ]
+}

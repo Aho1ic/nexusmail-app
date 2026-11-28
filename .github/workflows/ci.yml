@@ -1,0 +1,100 @@
+# Builds and tests pull requests. It holds no secrets and deploys nothing: this repository only receives synced
+# source, and nothing here can reach the apps' release or the official services.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The SQLite store needs the FTS5 build tag; without it the server compiles but fails at start.
+      - run: go vet -tags sqlite_fts5 ./...
+      - run: go test -tags sqlite_fts5 -race -count=1 ./...
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - run: npx vitest run
+      - run: npm run build
+
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test deploy/cloudflare/ingress-v2.test.mjs
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build --build-arg VERSION=ci -t nexusmail:ci .
+      - name: Start the image and wait until it is ready
+        run: |
+          docker run -d --name nexusmail -p 127.0.0.1:13737:8080 \
+            -e NEXUSMAIL_API_KEY="$(openssl rand -hex 24)" \
+            -e NEXUSMAIL_MASTER_KEY="$(openssl rand -base64 32)" \
+            -e NEXUSMAIL_PUBLIC_URL=http://localhost:13737 nexusmail:ci
+          for i in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:13737/readyz && exit 0
+            sleep 1
+          done
+          docker logs nexusmail
+          exit 1
+
+  swift:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build the mail engine framework
+        run: TARGETS=macos bash scripts/build-apple-mailcore.sh
+      - name: Test each package
+        run: |
+          for package in apple/Packages/*/; do
+            echo "::group::${package}"
+            swift test --package-path "${package}"
+            echo "::endgroup::"
+          done

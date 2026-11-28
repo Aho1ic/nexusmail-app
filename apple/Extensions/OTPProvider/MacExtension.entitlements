@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The extension is sandboxed, as extensions are required to be on macOS. -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+
+	<!-- What makes the extension appear as an AutoFill provider. Without it the extension is inert: the system will not
+	     offer it, and there is no way for the extension to ask to be offered. -->
+	<key>com.apple.developer.authentication-services.autofill-credential-provider</key>
+	<true/>
+
+	<!-- The same App Group the app writes to. If this differed, the extension would read an empty container and the
+	     symptom would be "the provider shows nothing", not a build error — which is why the static check asserts both
+	     entitlements reference the project setting rather than a literal. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>$(NEXUS_OTP_APP_GROUP)</string>
+	</array>
+
+	<!-- The shared keychain group, again prefix-qualified. The extension reads the code store through the same group the
+	     app used, and it does not get a group of its own. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+		<string>$(AppIdentifierPrefix)$(NEXUS_OTP_KEYCHAIN_SUFFIX)</string>
+	</array>
+
+	<!-- Deliberately absent, and worth stating because its absence is the point:
+	     - com.apple.security.network.* : the extension reads the local container; it makes no network calls, so it asks
+	       for no network access.
+	     - any accessibility or automation entitlement : the extension returns a code to the system, which places it.
+	       It never types into another app's field, which is both what the platform allows and what §6.1 promises. -->
+</dict>
+</plist>

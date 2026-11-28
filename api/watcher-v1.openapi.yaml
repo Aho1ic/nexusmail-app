@@ -1,0 +1,152 @@
+openapi: 3.1.0
+info:
+  title: NexusMail Watcher API v1
+  version: 1.0.0
+  description: >-
+    The official mail watcher (opt-in). A signed-in user hands over a mailbox's app password so the watcher can keep an
+    IMAP IDLE on INBOX (or poll it with NOOP where the server has no IDLE, as 163 and 126) and have the control plane
+    push a content-free "new mail" notification. The watcher never fetches a header or a body; it fetches UIDs only. The login is sealed with a per-account data key under a KMS master key and is never
+    returned by any route. The server is chosen from the provider presets; a request cannot name a host.
+servers:
+  - url: /api/watcher/v1
+# The control plane's access token, verified with its public key.
+security:
+  - bearerAuth: []
+paths:
+  /accounts:
+    get:
+      summary: List the caller's watched mailboxes
+      responses:
+        '200':
+          description: Watched mailboxes (no address, no secret)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accounts]
+                properties:
+                  accounts:
+                    type: array
+                    items: { $ref: '#/components/schemas/WatchedAccount' }
+        '401': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Stop watching every mailbox of the caller and delete the sealed logins
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /accounts/{ref}:
+    parameters:
+      - name: ref
+        in: path
+        required: true
+        description: The app's opaque account id (letters, digits and hyphens, at most 64). It is what the push carries.
+        schema: { type: string, maxLength: 64, pattern: '^[A-Za-z0-9-]+$' }
+    put:
+      summary: Opt a mailbox in (or replace its app password)
+      description: >-
+        Makes one test login before storing anything, so a wrong password is reported now. At most 10 mailboxes per
+        account. Replacing an account in auth_failed state resumes it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider, username, secret]
+              properties:
+                provider:
+                  type: string
+                  description: >-
+                    A provider preset name (e.g. qq, 163, 126, gmail, icloud, yahoo, aol), or imap for a mailbox on
+                    its own server, which then names it in server.
+                username: { type: string, maxLength: 320 }
+                secret:
+                  type: string
+                  maxLength: 12288
+                  description: >-
+                    The app password (at most 1024 bytes), or with auth oauth2 the refresh token the app signed in
+                    with. Never returned.
+                auth:
+                  type: string
+                  enum: [password, oauth2]
+                  description: >-
+                    password (the default), or oauth2 for a preset that offers OAuth (outlook) when this watcher has
+                    the apps' client registration. The watcher redeems the refresh token for IMAP access only, keeps
+                    access tokens in memory, and seals the refresh token the provider rotates in place of the old one.
+                    A refused grant is 422 auth_failed.
+                server:
+                  type: object
+                  description: >-
+                    Required for provider imap and ignored otherwise. Port 993 with tls or 143 with starttls. The
+                    host must be a dotted name or a public address; every connection is refused when the name
+                    resolves to a loopback, private, link-local or reserved address (400 server_forbidden).
+                  required: [host, port, tls]
+                  properties:
+                    host: { type: string, maxLength: 253 }
+                    port: { type: integer, enum: [993, 143] }
+                    tls: { type: string, enum: [tls, starttls] }
+      responses:
+        '200':
+          description: Watched
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WatchedAccount' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503':
+          description: >-
+            vault_unavailable, or watcher_busy when the mail server's login slots are booked beyond 10 seconds (a
+            reconnect after a restart); retry in a few minutes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+    delete:
+      summary: Stop watching a mailbox and delete its sealed login
+      responses:
+        '204': { description: Deleted (also when it was not watched) }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    WatchedAccount:
+      type: object
+      required: [account_ref, provider, state]
+      properties:
+        account_ref: { type: string }
+        provider: { type: string }
+        state:
+          type: string
+          enum: [active, auth_failed]
+          description: auth_failed after three refused logins in a row; PUT the account again to resume.
+    ErrorPayload:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id, details]
+          properties:
+            code:
+              type: string
+              description: >-
+                unauthenticated | token_expired | invalid_request | provider_unsupported | server_forbidden |
+                account_limit | auth_failed | mail_unreachable | vault_unavailable | watcher_busy | internal_error
+            message: { type: string }
+            request_id: { type: string }
+            details: { type: object }
+  responses:
+    Error:
+      description: Error response structure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'

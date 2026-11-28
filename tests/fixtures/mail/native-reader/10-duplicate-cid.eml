@@ -1,0 +1,26 @@
+From: Dup <d@example.invalid>
+To: user@example.invalid
+Subject: dup cid
+Message-ID: <dup@example.invalid>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary=d1
+
+--d1
+Content-Type: text/html; charset=utf-8
+
+<img src="cid:same@example.invalid">
+--d1
+Content-Type: image/png; name=first.png
+Content-ID: <same@example.invalid>
+Content-Disposition: inline; filename=first.png
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAACAAEA//8DAAAGAAVXv6vUAAAAAElFTkSuQmCC
+--d1
+Content-Type: image/png; name=second.png
+Content-ID: <same@example.invalid>
+Content-Disposition: inline; filename=second.png
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAACAAEA//8DAAAGAAVXv6vUAAAAAElFTkSuQmCC
+--d1--

@@ -1,0 +1,10 @@
+From: Tracker <track@example.invalid>
+To: user@example.invalid
+Subject: Your receipt
+Message-ID: <track@example.invalid>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+
+<img src="https://track.invalid/pixel.gif" width="1" height="1">
+<div style="background-image:url('https://track.invalid/bg.png')">content</div>
+<link rel="stylesheet" href="https://track.invalid/s.css">

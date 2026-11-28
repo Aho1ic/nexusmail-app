@@ -1,0 +1,64 @@
+{
+  "scenario": "gateway_ingress_signature_v2",
+  "description": "Shared golden vectors binding the Cloudflare Worker and Go gateway to identical canonical bytes (spec §9.5). Generated with an obviously fake secret.",
+  "secret": "nexusmail-shared-fixture-secret-32bytes!",
+  "raw_body": "Subject: Fixture\r\n\r\nYour code is 424242\r\n",
+  "cases": [
+    {
+      "name": "ascii",
+      "key_id": "k1",
+      "timestamp_ms": "1791590400000",
+      "nonce": "bm9uY2UtMTYtYnl0ZXMtLQ",
+      "delivery_id": "11111111-2222-4333-8444-555555555555",
+      "envelope_from": "sender@example.invalid",
+      "envelope_to": "box@temp.example",
+      "envelope_from_encoded": "sender%40example.invalid",
+      "envelope_to_encoded": "box%40temp.example",
+      "body_hash": "c01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "canonical": "v2\nPOST\n/api/gateway/v2/ingress/deliver\nk1\n1791590400000\nbm9uY2UtMTYtYnl0ZXMtLQ\n11111111-2222-4333-8444-555555555555\nsender%40example.invalid\nbox%40temp.example\nc01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "signature": "v2=1l92XLQlHWCIXTGxb3xmQxb1wpq1SVno6fhvmBpFggk"
+    },
+    {
+      "name": "empty_envelope_sender",
+      "key_id": "k1",
+      "timestamp_ms": "1791590400000",
+      "nonce": "bm9uY2UtMTYtYnl0ZXMtMg",
+      "delivery_id": "22222222-3333-4444-8555-666666666666",
+      "envelope_from": "",
+      "envelope_to": "box@temp.example",
+      "envelope_from_encoded": "",
+      "envelope_to_encoded": "box%40temp.example",
+      "body_hash": "c01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "canonical": "v2\nPOST\n/api/gateway/v2/ingress/deliver\nk1\n1791590400000\nbm9uY2UtMTYtYnl0ZXMtMg\n22222222-3333-4444-8555-666666666666\n\nbox%40temp.example\nc01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "signature": "v2=u-TTFdUHMkbvSgZyx117NuPK2-bqnqPJaibBCF6xOdI"
+    },
+    {
+      "name": "idn_and_non_ascii",
+      "key_id": "k2",
+      "timestamp_ms": "1791590460000",
+      "nonce": "bm9uY2UtMTYtYnl0ZXMtMw",
+      "delivery_id": "33333333-4444-4555-8666-777777777777",
+      "envelope_from": "测试@example.invalid",
+      "envelope_to": "код@temp.example",
+      "envelope_from_encoded": "%E6%B5%8B%E8%AF%95%40example.invalid",
+      "envelope_to_encoded": "%D0%BA%D0%BE%D0%B4%40temp.example",
+      "body_hash": "c01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "canonical": "v2\nPOST\n/api/gateway/v2/ingress/deliver\nk2\n1791590460000\nbm9uY2UtMTYtYnl0ZXMtMw\n33333333-4444-4555-8666-777777777777\n%E6%B5%8B%E8%AF%95%40example.invalid\n%D0%BA%D0%BE%D0%B4%40temp.example\nc01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "signature": "v2=RiInZ6oq3y-FT7WPUmGnDKpbe8aSDSpzJLTbniVi6WI"
+    },
+    {
+      "name": "awkward_local_part",
+      "key_id": "k1",
+      "timestamp_ms": "1791590520000",
+      "nonce": "bm9uY2UtMTYtYnl0ZXMtNA",
+      "delivery_id": "44444444-5555-4666-8777-888888888888",
+      "envelope_from": "user+tag@example.invalid",
+      "envelope_to": "a+b@temp.example",
+      "envelope_from_encoded": "user%2Btag%40example.invalid",
+      "envelope_to_encoded": "a%2Bb%40temp.example",
+      "body_hash": "c01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "canonical": "v2\nPOST\n/api/gateway/v2/ingress/deliver\nk1\n1791590520000\nbm9uY2UtMTYtYnl0ZXMtNA\n44444444-5555-4666-8777-888888888888\nuser%2Btag%40example.invalid\na%2Bb%40temp.example\nc01cd383522bed61c08efa6e7fe884f138e5c3ce2d4f2e7df4d35569427fc941",
+      "signature": "v2=oT-yFaILIt2CKrCo8A8LGe3pxaDOimsklzMxOVuWUqo"
+    }
+  ]
+}

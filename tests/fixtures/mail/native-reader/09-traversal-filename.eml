@@ -1,0 +1,23 @@
+From: Sender <s@example.invalid>
+To: user@example.invalid
+Subject: Files
+Message-ID: <files@example.invalid>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=m1
+
+--m1
+Content-Type: text/plain
+
+see attached
+--m1
+Content-Type: application/octet-stream; name="../../../../etc/passwd"
+Content-Disposition: attachment; filename="../../../../etc/passwd"
+Content-Transfer-Encoding: base64
+
+cm9vdDp4OjA6MDpyb290Oi9yb290Oi9iaW4vc2gK
+--m1
+Content-Type: text/html; name="payload.html"
+Content-Disposition: attachment; filename="payload.html"
+
+<script>alert('attachment')</script>
+--m1--

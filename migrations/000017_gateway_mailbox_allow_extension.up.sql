@@ -1,0 +1,17 @@
+-- Whether a mailbox may be extended, frozen at creation (§11.7, DEC-24, T57).
+--
+-- Before this column the extend handler decided by inspecting the entitlement source and
+-- refusing only `free_daily`. That was wrong in two directions at once: it let a
+-- subscription mailbox be extended an unbounded number of times, which is a capability the
+-- owner never approved (DEC-24: "每箱收信 30 分钟...只增加次数,不提供更长时效"), and it
+-- decided a policy question by string-comparing a source label rather than by consulting
+-- the plan that granted the mailbox.
+--
+-- The value is stored on the mailbox rather than looked up at extend time because §11.7
+-- makes the mailbox's promise a snapshot: a later plan change must not rewrite what an
+-- already-created mailbox was promised. A future plan-terms change therefore affects new
+-- mailboxes only, and this column is where that snapshot lives.
+--
+-- Defaults to 0 (cannot extend), so the failure mode of an incomplete write is a refused
+-- extension rather than an unapproved one.
+ALTER TABLE gw_mailboxes ADD COLUMN allow_extension INTEGER NOT NULL DEFAULT 0;

@@ -1,0 +1,174 @@
+/* No webfont import here on purpose. A self-hosted mail client should not call a
+   third party on every load, and the app's own CSP would refuse it anyway: style-src
+   names no remote origin and there is no font-src, so it falls back to default-src
+   'self' and both the stylesheet and its woff2 files are blocked in production. The
+   real faces are the local stacks in tailwind.config.ts. */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * { box-sizing: border-box; }
+  html { color-scheme: light; }
+  /* The app is a fixed three-pane shell: scrolling belongs to the panes, never to
+     the document. With a scrollable root, three things nudged the whole stage by a
+     few pixels — sub-pixel overflow at fractional zoom made the root scrollable at
+     all, wheel scrolling chained off the end of every pane onto it, and
+     scrollIntoView centred rows against the viewport as well as the list. Clipping
+     the root removes all three at once; overscroll-behaviour also stops the
+     elastic bounce that reach the stage on trackpad overshoot. */
+  html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+  /* The body colour is the middle stop of .app-stage, not the old flat paper:
+     overscroll and the area behind a short viewport would otherwise show a seam
+     where the gradient ends. */
+  body { margin: 0; min-width: 320px; background: #f4f1e8; }
+  button, input, textarea, select { font: inherit; }
+  button { -webkit-tap-highlight-color: transparent; }
+  kbd { @apply rounded border border-black/10 bg-white px-1.5 py-0.5 font-sans shadow-sm; }
+  ::selection { background: #dce7dc; color: #13201b; }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-thumb { background: rgba(33,79,59,.15); border-radius: 999px; }
+}
+
+@layer components {
+  /* The gutter around the shell. Two radial pools give the light a direction —
+     cool sage from the top left, warm coral from the bottom right — over a
+     diagonal base ramp, so the margin reads as lit depth rather than dead space.
+     Percent-positioned stops keep the pools in the corners at any window size. */
+  .app-stage {
+    background-color: #f4f1e8;
+    background-image:
+      radial-gradient(78% 62% at 6% -4%, rgba(220,231,220,.85) 0%, rgba(220,231,220,0) 62%),
+      radial-gradient(64% 56% at 104% 102%, rgba(220,107,75,.16) 0%, rgba(220,107,75,0) 58%),
+      linear-gradient(160deg, #fbfaf4 0%, #f5f2e9 46%, #ebe8dc 100%);
+  }
+
+  /* A pane that floats above the shell. Applied from lg up only: below that the
+     three panes stay flush, because the padding and gaps that make them read as
+     separate cards come out of the reading pane's width, which is already tight
+     at md. */
+  .pane-light { @apply lg:rounded-panel lg:shadow-glass; }
+  .pane-dark { @apply lg:rounded-panel lg:shadow-glass-dark; }
+
+  /* Rows lift toward the pointer instead of only changing colour, which is what
+     ties them to the elevation of the panes around them. Two variants because the
+     hover shadow has to be one step above wherever the element rests: row-lift for
+     rows that rest flat, card-lift for surfaces that already carry lift-1. */
+  .row-lift { @apply transition duration-150 hover:-translate-y-px hover:shadow-lift-1; }
+  .card-lift { @apply shadow-lift-1 transition duration-150 hover:-translate-y-px hover:shadow-lift-2; }
+
+  .input { @apply w-full rounded-2xl border border-black/10 bg-white px-3.5 py-3 text-sm outline-none transition placeholder:text-black/25 focus:border-pine/30 focus:ring-2 focus:ring-pine/10; }
+  .field-label { @apply mb-2 mt-5 block text-[10px] font-bold uppercase tracking-[.18em] text-black/40; }
+  .button-primary { @apply inline-flex min-h-11 items-center justify-center gap-2 rounded-2xl bg-pine px-5 py-2.5 text-sm font-semibold text-white shadow-lift-2 transition hover:-translate-y-0.5 hover:bg-[#183e2e] hover:shadow-lift-3 disabled:pointer-events-none disabled:opacity-40 disabled:shadow-none; }
+  .button-secondary { @apply inline-flex items-center gap-2 rounded-2xl border border-black/10 bg-white px-4 py-2 text-xs font-semibold shadow-lift-1 transition hover:-translate-y-px hover:bg-paper hover:shadow-lift-2; }
+  .icon-button { @apply inline-grid h-9 w-9 place-items-center rounded-2xl text-black/45 transition hover:bg-sage hover:text-pine; }
+  .modal-backdrop { @apply fixed inset-0 z-50 grid place-items-center bg-pine/25 p-3 backdrop-blur-md; }
+
+  /* Floating menu / popover: frosted white over the reading pane. No vertical
+     padding — items sit edge-to-edge so hover fills the rounded card corners
+     (overflow-hidden clips the first/last highlight into the radius). */
+  .menu-pop { @apply overflow-hidden rounded-card border border-white/70 bg-white/85 shadow-glass-high backdrop-blur-xl; }
+  .menu-item { @apply flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-left text-sm text-black/75 transition-colors hover:bg-sage/70 hover:text-pine; }
+  .menu-item-danger { @apply flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-left text-sm font-semibold text-red-600 transition-colors hover:bg-red-50; }
+
+  /* Sender-stack list: fade + settle instead of a vertical jump when the
+     server page replaces the local subset. Stagger is tiny so the pane never
+     feels slow — it only kills the "rows slid down" smear. */
+  .sender-thread-list { animation: thread-settle 220ms ease-out both; }
+  .sender-thread-item { animation: thread-row 260ms ease-out both; }
+  .sender-thread-item:nth-child(1) { animation-delay: 0ms; }
+  .sender-thread-item:nth-child(2) { animation-delay: 20ms; }
+  .sender-thread-item:nth-child(3) { animation-delay: 40ms; }
+  .sender-thread-item:nth-child(4) { animation-delay: 60ms; }
+  .sender-thread-item:nth-child(5) { animation-delay: 80ms; }
+  .sender-thread-item:nth-child(n+6) { animation-delay: 100ms; }
+
+  @keyframes thread-settle {
+    from { opacity: 0.72; }
+    to { opacity: 1; }
+  }
+  @keyframes thread-row {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sender-thread-list, .sender-thread-item { animation: none; }
+  }
+
+  /* The global 8px scrollbar is right for panes and wrong for a 40px-tall chip
+     row, where it parks a permanent bar under the labels. */
+  .no-scrollbar { scrollbar-width: none; }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
+}
+  /* --- Track B: 3D Flip Workspace styles --- */
+  .flip-viewport {
+    perspective: 1400px;
+    perspective-origin: 50% 50%;
+  }
+  .flip-card {
+    position: absolute;
+    inset: 0;
+    transform-style: preserve-3d;
+  }
+  .flip-face {
+    position: absolute;
+    inset: 0;
+    backface-visibility: hidden;
+    -webkit-backface-visibility: hidden;
+  }
+  .flip-face--front {
+    transform: none;
+  }
+  .flip-face--back {
+    transform: rotateX(180deg);
+  }
+
+  .flip-card[data-state="to-gateway"] {
+    animation: flip-forward 720ms cubic-bezier(.2,.75,.25,1) both;
+    will-change: transform;
+    pointer-events: none;
+  }
+  .flip-card[data-state="to-mail"] {
+    animation: flip-back 720ms cubic-bezier(.2,.75,.25,1) both;
+    will-change: transform;
+    pointer-events: none;
+  }
+  .flip-card[data-state="gateway"],
+  .flip-card[data-state="gateway"] .flip-face--back {
+    transform: none;
+  }
+
+  @keyframes flip-forward {
+    0% { transform: rotateX(0); }
+    50% { transform: rotateX(90deg) scale(.965); }
+    100% { transform: rotateX(180deg); }
+  }
+  @keyframes flip-back {
+    0% { transform: rotateX(180deg); }
+    50% { transform: rotateX(90deg) scale(.965); }
+    100% { transform: rotateX(0); }
+  }
+
+  .is-flipping .backdrop-blur-2xl,
+  .is-flipping .backdrop-blur-xl,
+  .is-flipping .backdrop-blur-md,
+  .is-flipping .backdrop-blur-sm {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background-color: rgba(255, 255, 255, 0.85) !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .flip-card[data-state^="to-"] {
+      animation: none;
+    }
+    .flip-face {
+      transition: opacity 150ms ease;
+    }
+  }
+
+/* Colour and shadow still carry every state above; only the travel is dropped. */
+@media (prefers-reduced-motion: reduce) {
+  .row-lift:hover, .card-lift:hover, .button-primary:hover, .button-secondary:hover { transform: none; }
+}

@@ -1,0 +1,28 @@
+name: Bug / 问题
+description: Something does not work as it should. / 某个功能不正常。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not paste mail content, mail addresses, passwords, authorization codes or tokens.** Replace them with placeholders.
+        **不要贴邮件内容、邮箱地址、密码、授权码或令牌**，请用占位符代替。
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected / 发生了什么，你期望的是什么
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+  - type: input
+    id: version
+    attributes:
+      label: App version and device / App 版本和设备
+      placeholder: 1.0.1 (iPhone 16, iOS 26.1)
+  - type: input
+    id: provider
+    attributes:
+      label: Mail provider, if it matters / 邮箱服务商（如有关）
+      placeholder: Gmail, QQ, 163, self-hosted IMAP…

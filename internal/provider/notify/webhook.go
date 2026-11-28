@@ -1,0 +1,115 @@
+package notify
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+type WebhookHeader struct {
+	Key    string `json:"key"`
+	Value  string `json:"value"`
+	Secret bool   `json:"secret"`
+}
+
+type WebhookActionConfig struct {
+	URL       string          `json:"url"`
+	Method    string          `json:"method"` // GET | POST
+	Headers   []WebhookHeader `json:"headers"`
+	BodyType  string          `json:"body_type"` // none | json | form | text
+	Body      string          `json:"body"`
+	TimeoutMS int             `json:"timeout_ms"`
+	Sign      bool            `json:"sign"`
+}
+
+type WebhookSender struct {
+	client       *http.Client
+	allowPrivate bool
+}
+
+func NewWebhookSender(allowPrivate bool) *WebhookSender {
+	transport := &http.Transport{
+		DialContext: SafeDialer(allowPrivate).DialContext,
+	}
+	return &WebhookSender{
+		client: &http.Client{
+			Transport: transport,
+		},
+		allowPrivate: allowPrivate,
+	}
+}
+
+func (w *WebhookSender) Send(ctx context.Context, cfg WebhookActionConfig, secret string) (int, error) {
+	timeout := 8 * time.Second
+	if cfg.TimeoutMS > 0 {
+		timeout = time.Duration(cfg.TimeoutMS) * time.Millisecond
+		if timeout > 15*time.Second {
+			timeout = 15 * time.Second
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	parsedURL, err := url.Parse(cfg.URL)
+	if err != nil {
+		return 0, err
+	}
+	if err := ValidateTargetHost(ctx, parsedURL.Hostname(), w.allowPrivate); err != nil {
+		return 0, err
+	}
+
+	method := cfg.Method
+	if method == "" {
+		method = http.MethodPost
+	}
+
+	var bodyReader io.Reader
+	bodyBytes := []byte(cfg.Body)
+	if method != http.MethodGet && len(bodyBytes) > 0 {
+		bodyReader = bytes.NewReader(bodyBytes)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, cfg.URL, bodyReader)
+	if err != nil {
+		return 0, Redact(err)
+	}
+
+	switch cfg.BodyType {
+	case "json":
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	case "form":
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	case "text":
+		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	}
+
+	for _, h := range cfg.Headers {
+		req.Header.Set(h.Key, h.Value)
+	}
+
+	if cfg.Sign && secret != "" {
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		base := fmt.Sprintf("%s\n%s", ts, cfg.Body)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte(base))
+		sig := hex.EncodeToString(mac.Sum(nil))
+
+		req.Header.Set("X-Nexus-Timestamp", ts)
+		req.Header.Set("X-Nexus-Signature", "v1="+sig)
+	}
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return 0, Redact(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, nil
+}
