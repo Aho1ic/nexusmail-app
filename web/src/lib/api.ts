@@ -2,11 +2,17 @@ import type {
   Account, Attachment, Draft, DraftInput, Mailbox, MarkReadResult, Message, MessageDetails,
   MessagePage, OAuthClientStatus, TempDomain, TempMailbox, TempMailboxesResponse,
   TempMessage, TempMessagePage, GatewayConfig, MailPolicy, PublicShare, PublicShareView, GatewayLog, DomainDNSInfo,
+  TranslateDisclosure,
 } from '../types'
 const csrfKey = 'nexusmail.csrf'
 const expiryKey = 'nexusmail.session-expires'
 const sessionPath = '/api/v1/auth/session'
 const sessionInvalidatedEvent = 'nexusmail:session-invalidated'
+// Set when logout could not reach the server, or the server could not revoke the
+// session: this browser is signed out (locked locally), but the server-side
+// session and its cookie still exist. The CSRF token is kept so the revocation
+// can be retried; finishPendingLogout() completes it.
+const pendingRevokeKey = 'nexusmail.pending-revoke'
 
 // The session cookie carries a fixed 12-hour Expires and is never renewed, so the
 // browser drops it at a deadline the server told us at login. The CSRF token has no
@@ -29,7 +35,15 @@ function csrfToken() {
   return localStorage.getItem(csrfKey) ?? sessionStorage.getItem(csrfKey) ?? ''
 }
 
+function revokePending() { return localStorage.getItem(pendingRevokeKey) === '1' }
+
+function lockLocally() {
+  localStorage.setItem(pendingRevokeKey, '1')
+  window.dispatchEvent(new Event(sessionInvalidatedEvent))
+}
+
 function clearSession() {
+  localStorage.removeItem(pendingRevokeKey)
   sessionStorage.removeItem(csrfKey)
   sessionStorage.removeItem(expiryKey)
   localStorage.removeItem(expiryKey)
@@ -46,9 +60,9 @@ function clearSession() {
 // makes the signal impossible to miss, whenever it happened to fire.
 export function onSessionInvalidated(listener: () => void) {
   const onStorage = (event: StorageEvent) => {
-    if (event.storageArea !== localStorage || (event.key !== csrfKey && event.key !== null)) return
-    sessionStorage.removeItem(csrfKey)
-    if (!localStorage.getItem(csrfKey)) listener()
+    if (event.storageArea !== localStorage || (event.key !== csrfKey && event.key !== pendingRevokeKey && event.key !== null)) return
+    if (event.key !== pendingRevokeKey) sessionStorage.removeItem(csrfKey)
+    if (!isAuthenticated()) listener()
   }
   window.addEventListener(sessionInvalidatedEvent, listener)
   window.addEventListener('storage', onStorage)
@@ -88,6 +102,7 @@ export const api = {
   async login(apiKey: string) {
     const result = await request<{ csrf_token: string; expires_at: number }>(sessionPath, { method: 'POST', body: JSON.stringify({ api_key: apiKey }) })
     localStorage.setItem(csrfKey, result.csrf_token)
+    localStorage.removeItem(pendingRevokeKey)
     // The server already reports when the cookie it just set stops being sent.
     // Keeping it is what lets a returning tab tell a live session from a lapsed one
     // before it makes a request that cannot succeed.
@@ -96,11 +111,21 @@ export const api = {
     sessionStorage.removeItem(csrfKey)
     sessionStorage.removeItem(expiryKey)
   },
-  async logout() {
-    const csrf = csrfToken()
-    try { await request(sessionPath, { method: 'DELETE' }) }
-    finally { if (csrf === csrfToken()) clearSession() }
+  // logout ends the session on the server and reports which of two things is
+  // now true: 'revoked' (the server deleted it, or it was already gone) or
+  // 'locked' (this browser is signed out, but the server-side session survived
+  // because the request failed; finishPendingLogout retries it). Either way the
+  // app shows the login screen.
+  async logout(): Promise<LogoutOutcome> {
+    return revokeSession()
   },
+  // finishPendingLogout retries a revocation an earlier logout could not
+  // complete. 'none' means nothing was pending.
+  async finishPendingLogout(): Promise<LogoutOutcome | 'none'> {
+    if (!revokePending()) return 'none'
+    return revokeSession()
+  },
+  logoutPending: () => revokePending(),
   accounts: () => request<{ items: Account[] }>('/api/v1/accounts'),
   addAccount: (input: unknown) => request<Account | { authorization_url: string }>('/api/v1/accounts', { method: 'POST', body: JSON.stringify(input) }),
   deleteAccount: (id: number) => request(`/api/v1/accounts/${id}`, { method: 'DELETE' }),
@@ -109,7 +134,12 @@ export const api = {
   markAllRead: (params: URLSearchParams) => request<MarkReadResult>(`/api/v1/messages/mark-read?${params}`, { method: 'POST' }),
   message: (id: number) => request<MessageDetails>(`/api/v1/messages/${id}`),
   patchMessage: (id: number, patch: object) => request<Message>(`/api/v1/messages/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
-  translateMessage: (id: number, targetLang: string) => request<{ text: string; detected_source_lang?: string }>(`/api/v1/messages/${id}/translate`, { method: 'POST', body: JSON.stringify({ target_lang: targetLang }) }),
+  translateDisclosure: () => request<TranslateDisclosure>('/api/v1/translate/disclosure'),
+  // endpointID is the disclosure the user agreed to; the server refuses with
+  // 409 translate_consent_required, sending nothing, when it is not the current
+  // endpoint's. signal lets the reader cancel when the user leaves the message.
+  translateMessage: (id: number, targetLang: string, endpointID: string, signal?: AbortSignal) =>
+    request<{ text: string; detected_source_lang?: string }>(`/api/v1/messages/${id}/translate`, { method: 'POST', body: JSON.stringify({ target_lang: targetLang, endpoint_id: endpointID }), signal }),
   drafts: (status = '') => request<{ items: Draft[] }>(`/api/v1/drafts${status ? `?status=${status}` : ''}`),
   draft: (id: number) => request<{ draft: Draft; attachments: Attachment[] }>(`/api/v1/drafts/${id}`),
   createDraft: (input: DraftInput) => request<Draft>('/api/v1/drafts', { method: 'POST', body: JSON.stringify(input) }),
@@ -175,4 +205,24 @@ export const api = {
   publicShareMessage: (token: string, id: number) => request<TempMessage>(`/api/v1/public/shares/${token}/messages/${id}`),
 }
 
-export function isAuthenticated() { return Boolean(csrfToken()) && !sessionExpired() }
+export function isAuthenticated() { return Boolean(csrfToken()) && !sessionExpired() && !revokePending() }
+
+export type LogoutOutcome = 'revoked' | 'locked'
+
+async function revokeSession(): Promise<LogoutOutcome> {
+  const csrf = csrfToken()
+  if (!csrf) { clearSession(); return 'revoked' }
+  try {
+    await request(sessionPath, { method: 'DELETE' })
+  } catch (error) {
+    // 401: the server has no such session any more, which is what logout wants.
+    if (error instanceof APIError && error.status === 401) {
+      if (csrf === csrfToken()) clearSession()
+      return 'revoked'
+    }
+    if (csrf === csrfToken()) lockLocally()
+    return 'locked'
+  }
+  if (csrf === csrfToken()) clearSession()
+  return 'revoked'
+}

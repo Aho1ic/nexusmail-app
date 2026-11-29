@@ -39,16 +39,52 @@ public struct AccountDeletionReceipt: Sendable, Equatable {
     public let purgeAfterMs: Int64
     /// The control plane's statement that deleting the account does not cancel an Apple subscription.
     public let subscriptionNotice: String
+    /// What happened to the app's Sign in with Apple authorization (`apple_revocation`); nil when the control plane
+    /// did not say (an older server). The deletion stands whatever this is.
+    public let appleRevocation: AppleRevocation?
 
     public init(
-        userId: String, status: String, accessRevokedAtMs: Int64, purgeAfterMs: Int64, subscriptionNotice: String
+        userId: String, status: String, accessRevokedAtMs: Int64, purgeAfterMs: Int64, subscriptionNotice: String,
+        appleRevocation: AppleRevocation? = nil
     ) {
         self.userId = userId
         self.status = status
         self.accessRevokedAtMs = accessRevokedAtMs
         self.purgeAfterMs = purgeAfterMs
         self.subscriptionNotice = subscriptionNotice
+        self.appleRevocation = appleRevocation
     }
+}
+
+/// The control plane's `apple_revocation`: whether Apple confirmed that the app's Sign in with Apple authorization was
+/// revoked when the account was deleted. Only `revoked` means it was; every other value means the person has to stop
+/// the app using their Apple Account themselves.
+public enum AppleRevocation: Sendable, Equatable {
+    /// Apple confirmed the revocation.
+    case revoked
+    /// Apple refused the authorization code (expired, used, or not this app's).
+    case codeRefused
+    /// Apple could not be reached or answered with an error.
+    case failed
+    /// The app sent no authorization code.
+    case noCode
+    /// The control plane has no Sign in with Apple key configured.
+    case notConfigured
+    /// A value this build does not know: treated as not confirmed.
+    case unknown(String)
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "revoked": self = .revoked
+        case "code_refused": self = .codeRefused
+        case "failed": self = .failed
+        case "no_code": self = .noCode
+        case "not_configured": self = .notConfigured
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var isConfirmed: Bool { self == .revoked }
 }
 
 /// The official control plane's account endpoints: authentication (`/api/control/v1/auth/*`) and deleting the
@@ -160,6 +196,7 @@ public actor ControlAuthClient {
             let accessRevokedAtMs: Int64
             let purgeAfterMs: Int64
             let subscriptionNotice: String
+            let appleRevocation: String?
         }
         struct Body: Encodable { let appleAuthorizationCode: String }
         let code = appleAuthorizationCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -167,7 +204,8 @@ public actor ControlAuthClient {
         let reply: Reply = try await call("DELETE", "/me", body: body, bearer: tokens.accessToken)
         return AccountDeletionReceipt(
             userId: reply.userId, status: reply.status, accessRevokedAtMs: reply.accessRevokedAtMs,
-            purgeAfterMs: reply.purgeAfterMs, subscriptionNotice: reply.subscriptionNotice
+            purgeAfterMs: reply.purgeAfterMs, subscriptionNotice: reply.subscriptionNotice,
+            appleRevocation: reply.appleRevocation.map(AppleRevocation.init(rawValue:))
         )
     }
 

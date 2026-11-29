@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -25,12 +26,23 @@ type Store interface {
 type Service struct {
 	repo       Store
 	apiKeyHash [32]byte
+	// generation keys every stored token and CSRF hash to the API key the
+	// session was created under. Rotating NEXUSMAIL_API_KEY therefore changes
+	// what a cookie hashes to, and no earlier session can be found again: a
+	// stolen cookie stops working with the key that minted it, without a
+	// revocation list. The rows themselves age out through DeleteExpiredSessions.
+	generation []byte
 	idleTTL    time.Duration
 	maxTTL     time.Duration
 }
 
+// generationLabel separates the session-hash key from every other use of the API
+// key; changing it would end every session once, like a key rotation.
+const generationLabel = "nexusmail web session generation v1\x00"
+
 func New(repo Store, apiKey string, idleTTL, maxTTL time.Duration) *Service {
-	return &Service{repo: repo, apiKeyHash: sha256.Sum256([]byte(apiKey)), idleTTL: idleTTL, maxTTL: maxTTL}
+	generation := sha256.Sum256([]byte(generationLabel + apiKey))
+	return &Service{repo: repo, apiKeyHash: sha256.Sum256([]byte(apiKey)), generation: generation[:], idleTTL: idleTTL, maxTTL: maxTTL}
 }
 
 func (s *Service) CheckAPIKey(value string) bool {
@@ -62,7 +74,7 @@ func (s *Service) Create(ctx context.Context, apiKey string) (token, csrf string
 	if expires.After(absolute) {
 		expires = absolute
 	}
-	if err := s.repo.CreateSession(ctx, hash(token), hash(csrf), expires.UnixMilli(), absolute.UnixMilli()); err != nil {
+	if err := s.repo.CreateSession(ctx, s.hash(token), s.hash(csrf), expires.UnixMilli(), absolute.UnixMilli()); err != nil {
 		return "", "", 0, err
 	}
 	return token, csrf, absolute.UnixMilli(), nil
@@ -73,7 +85,7 @@ func (s *Service) Create(ctx context.Context, apiKey string) (token, csrf string
 // on what "still valid" means — the only difference between them is whether the
 // check counts as activity.
 func (s *Service) lookup(ctx context.Context, token string) (csrfHash []byte, valid bool, err error) {
-	return s.repo.ValidateSession(ctx, hash(token), time.Now().UnixMilli())
+	return s.repo.ValidateSession(ctx, s.hash(token), time.Now().UnixMilli())
 }
 
 // Validate authenticates a real request, so it slides the idle deadline: without
@@ -87,14 +99,14 @@ func (s *Service) Validate(ctx context.Context, token, csrf string, requireCSRF 
 	if err != nil || !valid {
 		return false, err
 	}
-	if requireCSRF && subtle.ConstantTimeCompare(csrfHash, hash(csrf)) != 1 {
+	if requireCSRF && subtle.ConstantTimeCompare(csrfHash, s.hash(csrf)) != 1 {
 		return false, nil
 	}
 	// The repo clamps the new deadline to the absolute cap, so sliding can never
 	// extend a session past it. A failed slide is logged rather than returned: the
 	// session is valid and the request should proceed; the cost is that this one
 	// request did not count as activity.
-	if err := s.repo.TouchSession(ctx, hash(token), time.Now().Add(s.idleTTL).UnixMilli()); err != nil {
+	if err := s.repo.TouchSession(ctx, s.hash(token), time.Now().Add(s.idleTTL).UnixMilli()); err != nil {
 		slog.Warn("slide session idle deadline", "error", err)
 	}
 	return true, nil
@@ -112,7 +124,7 @@ func (s *Service) Alive(ctx context.Context, token string) (bool, error) {
 }
 
 func (s *Service) Delete(ctx context.Context, token string) error {
-	return s.repo.DeleteSession(ctx, hash(token))
+	return s.repo.DeleteSession(ctx, s.hash(token))
 }
 
 func random(size int) (string, error) {
@@ -122,4 +134,11 @@ func random(size int) (string, error) {
 	}
 	return base64.RawURLEncoding.EncodeToString(value), nil
 }
-func hash(value string) []byte { digest := sha256.Sum256([]byte(value)); return digest[:] }
+
+// hash is what the store keeps for a token or CSRF value: HMAC-SHA256 under the
+// key generation, so the same cookie maps to a different row under another key.
+func (s *Service) hash(value string) []byte {
+	mac := hmac.New(sha256.New, s.generation)
+	mac.Write([]byte(value))
+	return mac.Sum(nil)
+}

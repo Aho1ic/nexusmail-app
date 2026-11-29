@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Plus, Trash2, Play, Shield, X, Pencil } from 'lucide-react'
 import { LoadError } from './LoadError'
-import type { Account, MailPolicy, MailPolicyInput, PolicyAction, PolicyCondition, TempMessage } from '../../types'
+import type { Account, MailPolicy, MailPolicyInput, PolicyAction, PolicyActionSecrets, PolicyCondition, TempMessage } from '../../types'
 
 interface PolicyEditorProps {
   policies: MailPolicy[]
@@ -204,7 +204,7 @@ export function PolicyEditor({
 
       // Secret inputs are never backfilled; an empty field means "keep the
       // stored secret", so the payload omits the secrets map entirely.
-      const secrets: Record<string, Record<string, string>> = {}
+      const secrets: Record<string, PolicyActionSecrets> = {}
       for (const a of editor.actions) {
         if (a.type === 'webhook' && a.webhookSecret.trim()) {
           secrets[a.id] = { ...(secrets[a.id] ?? {}), webhook_secret: a.webhookSecret.trim() }

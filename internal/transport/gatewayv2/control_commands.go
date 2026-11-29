@@ -45,6 +45,9 @@ type ControlCommandClient struct {
 	applier  ports.CommandApplier
 	client   *http.Client
 	now      func() time.Time
+	// ender ends what a Control session registered here (session.end, and owner.purge after a purge). Nil when
+	// the deployment holds no per-session state; a session.end is then acknowledged with nothing to end.
+	ender SessionEnder
 	// batch bounds one poll. It is smaller than any reasonable deployment's backlog, so a gateway that has
 	// been down for a week drains in several passes instead of allocating the whole queue at once.
 	batch int
@@ -109,6 +112,12 @@ func NewControlCommandClient(
 		now:      now,
 		batch:    batch,
 	}, nil
+}
+
+// WithSessionEnder makes session.end and owner.purge end what the sessions registered here, and returns the client.
+func (c *ControlCommandClient) WithSessionEnder(ender SessionEnder) *ControlCommandClient {
+	c.ender = ender
+	return c
 }
 
 // RunOnce polls the pending commands and applies each, reporting a receipt for every one.
@@ -199,6 +208,8 @@ func (c *ControlCommandClient) perform(ctx context.Context, command internalapi.
 		return c.applyGrant(ctx, command)
 	case domain.CommandKindPurgeOwner:
 		return c.applyPurge(ctx, command)
+	case domain.CommandKindEndSessions:
+		return c.applyEndSessions(command)
 	default:
 		return internalapi.CommandStatusFailed, nil,
 			fmt.Sprintf("this gateway build does not apply the command kind %q", command.Kind)
@@ -280,10 +291,46 @@ func (c *ControlCommandClient) applyPurge(ctx context.Context, command internala
 		slog.Error("applying a purge command failed; it stays pending", "command_id", command.ID, "err", err)
 		return statusRetryLater, nil, ""
 	}
+	if c.ender != nil {
+		// The account is gone: its Live Activities get a neutral end and its sockets close.
+		c.ender.EndOwner(ownerID)
+	}
 	body, err := json.Marshal(map[string]any{
 		"owner_id":          ownerID,
 		"mailboxes_removed": result.Mailboxes,
 		"applied_at_ms":     result.AppliedAtMs,
+	})
+	if err != nil {
+		return internalapi.CommandStatusApplied, nil, ""
+	}
+	return internalapi.CommandStatusApplied, body, ""
+}
+
+// applyEndSessions ends what sessions Control ended had registered here (review round 2, S02/S05). It holds no
+// store state, so it cannot fail and a redelivery ends nothing twice.
+func (c *ControlCommandClient) applyEndSessions(command internalapi.PendingCommand) (string, json.RawMessage, string) {
+	var payload internalapi.EndSessionsPayload
+	if err := json.Unmarshal(command.Payload, &payload); err != nil {
+		return internalapi.CommandStatusFailed, nil, "the session end payload is not decodable"
+	}
+	ownerID := command.TargetUserID
+	if ownerID == "" || (payload.UserID != "" && payload.UserID != ownerID) {
+		return internalapi.CommandStatusFailed, nil, "the session end command does not name one owner"
+	}
+	sessions := make([]string, 0, len(payload.SessionIDs))
+	for _, session := range payload.SessionIDs {
+		if session = strings.TrimSpace(session); session != "" {
+			sessions = append(sessions, session)
+		}
+	}
+	if len(sessions) == 0 {
+		return internalapi.CommandStatusFailed, nil, "the session end command names no session"
+	}
+	if c.ender != nil {
+		c.ender.EndSessions(ownerID, sessions)
+	}
+	body, err := json.Marshal(map[string]any{
+		"owner_id": ownerID, "sessions_ended": len(sessions), "applied_at_ms": c.now().UnixMilli(),
 	})
 	if err != nil {
 		return internalapi.CommandStatusApplied, nil, ""

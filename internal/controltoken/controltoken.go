@@ -60,6 +60,11 @@ type Claims struct {
 	// minutes), which bounds how long a locally-verified token can outlive a revoked account:
 	// see the note on Verify.
 	ExpiresAt int64 `json:"exp"`
+	// Session is the refresh lineage the token was minted for, or "" for a token minted before sessions were
+	// named. It identifies, it does not authorize: Control still decides whether the session is live, and the
+	// Gateway uses it only to end what a revoked session registered (its Live Activities and sockets) and to
+	// refuse a session Control has told it was revoked.
+	Session string `json:"sid,omitempty"`
 }
 
 // issuer is the value Control writes into the iss claim.
@@ -69,6 +74,12 @@ const issuer = "nexusmail-control"
 // credential, and by tests that need a token the Gateway will accept. Only the holder of the
 // private key can call it, which is Control alone.
 func Sign(key ed25519.PrivateKey, subject string, now time.Time, ttl time.Duration) (string, error) {
+	return SignSession(key, subject, "", now, ttl)
+}
+
+// SignSession produces a token for a subject's session (its refresh lineage). Control mints every access token
+// this way, so a token can be tied back to the device that holds it and refused once that device is revoked.
+func SignSession(key ed25519.PrivateKey, subject, session string, now time.Time, ttl time.Duration) (string, error) {
 	if len(key) != ed25519.PrivateKeySize {
 		return "", ErrInvalidKey
 	}
@@ -79,6 +90,7 @@ func Sign(key ed25519.PrivateKey, subject string, now time.Time, ttl time.Durati
 		Subject:   subject,
 		Issuer:    issuer,
 		ExpiresAt: now.Add(ttl).Unix(),
+		Session:   session,
 	})
 	if err != nil {
 		return "", err

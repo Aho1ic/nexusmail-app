@@ -72,7 +72,6 @@ func startTestRelay(t *testing.T, names map[string][]string, backend string) *te
 		}
 		return out, nil
 	}
-	relay.server.proxied = func() bool { return false }
 	relay.server.dial = func(ctx context.Context, address string) (net.Conn, error) {
 		relay.dialled.Add(1)
 		relay.mu.Lock()
@@ -260,19 +259,31 @@ func TestRelayRefusesPrivateAndReservedAddresses(t *testing.T) {
 	}
 }
 
-func TestRelayHandsNamesToTheMacsProxy(t *testing.T) {
-	relay := startTestRelay(t, map[string][]string{"inside.example.com": {"10.1.2.3"}}, startGreetingServer(t))
-	relay.server.proxied = func() bool { return true }
-	// Through a proxy the name is passed on, even one the Mac cannot resolve itself...
+// TestRelayPinsTheCheckedAddressThroughTheProxy is S14 of review round 2. Through the in-app proxy the relay used to
+// pass the name on, so the proxy resolved it a second time and could land on an address the Mac never checked; a name
+// the Mac could not resolve at all was forwarded too. Now the proxy gets the checked address, and an unresolvable name
+// is never connected.
+func TestRelayPinsTheCheckedAddressThroughTheProxy(t *testing.T) {
+	relay := startTestRelay(t, map[string][]string{
+		"imap.gmail.com":     {"142.250.0.108"},
+		"inside.example.com": {"10.1.2.3"},
+	}, startGreetingServer(t))
+	// The relay's dial is the Mac's mail path; with the in-app proxy set, whatever it is handed goes to the proxy.
 	if err := relay.rawRequest(t, relay.key, "imap.gmail.com", 993); err != nil {
 		t.Fatalf("proxied name: %v", err)
 	}
-	if relay.targets[0] != "imap.gmail.com:993" {
-		t.Fatalf("proxied target = %q", relay.targets[0])
+	if relay.targets[0] != "142.250.0.108:993" {
+		t.Fatalf("the proxy was handed %q, want the checked address", relay.targets[0])
 	}
-	// ...but not one that resolves inside the network.
 	if err := relay.rawRequest(t, relay.key, "inside.example.com", 993); !errors.Is(err, errRelayNotAllowed) {
 		t.Fatalf("proxied private name = %v", err)
+	}
+	// A name the Mac cannot resolve is not handed to the proxy to resolve instead.
+	if err := relay.rawRequest(t, relay.key, "imap.unresolvable.example", 993); !errors.Is(err, errRelayUnreachable) {
+		t.Fatalf("unresolvable proxied name = %v", err)
+	}
+	if relay.dialled.Load() != 1 {
+		t.Fatalf("dialled %d times, want only the checked address: %v", relay.dialled.Load(), relay.targets)
 	}
 }
 

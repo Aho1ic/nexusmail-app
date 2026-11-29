@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"nexusmail/internal/domain"
 	"nexusmail/internal/platform/cryptobox"
@@ -30,6 +31,7 @@ type policyResponseJSON struct {
 }
 
 func formatPolicyResponse(p domain.MailPolicy) policyResponseJSON {
+	actions, _, _ := tempmail.SplitWebhookHeaderSecrets(p.ActionsJSON)
 	return policyResponseJSON{
 		ID:               p.ID,
 		Name:             p.Name,
@@ -37,7 +39,7 @@ func formatPolicyResponse(p domain.MailPolicy) policyResponseJSON {
 		Position:         p.Position,
 		ConditionMode:    p.ConditionMode,
 		ConditionsJSON:   json.RawMessage(p.ConditionsJSON),
-		ActionsJSON:      json.RawMessage(p.ActionsJSON),
+		ActionsJSON:      json.RawMessage(actions),
 		SecretConfigured: len(p.SecretsCiphertext) > 0,
 		StopOnMatch:      p.StopOnMatch,
 		Revision:         p.Revision,
@@ -114,17 +116,6 @@ func (s *Server) createGatewayPolicy(c *gin.Context) {
 		return
 	}
 
-	var sealedSecrets []byte
-	if len(req.Secrets) > 0 && s.gateway.Box != nil {
-		plain, _ := json.Marshal(req.Secrets)
-		var err error
-		sealedSecrets, err = s.gateway.Box.Seal(plain)
-		if err != nil {
-			writeError(c, err)
-			return
-		}
-	}
-
 	conds := "[]"
 	if len(req.ConditionsJSON) > 0 {
 		conds = string(req.ConditionsJSON)
@@ -132,6 +123,10 @@ func (s *Server) createGatewayPolicy(c *gin.Context) {
 	acts := "[]"
 	if len(req.ActionsJSON) > 0 {
 		acts = string(req.ActionsJSON)
+	}
+	acts, sealedSecrets, ok := s.sealPolicySecrets(c, nil, acts, req.Secrets)
+	if !ok {
+		return
 	}
 
 	policy := domain.MailPolicy{
@@ -231,14 +226,12 @@ func (s *Server) patchGatewayPolicy(c *gin.Context) {
 		existing.StopOnMatch = *req.StopOnMatch
 	}
 
-	if len(req.Secrets) > 0 && s.gateway.Box != nil {
-		sealed, sealErr := mergeSealedSecrets(s.gateway.Box, existing.SecretsCiphertext, req.Secrets)
-		if sealErr != nil {
-			writeError(c, sealErr)
-			return
-		}
-		existing.SecretsCiphertext = sealed
+	acts, sealed, ok := s.sealPolicySecrets(c, existing.SecretsCiphertext, existing.ActionsJSON, req.Secrets)
+	if !ok {
+		return
 	}
+	existing.ActionsJSON = acts
+	existing.SecretsCiphertext = sealed
 
 	if err := s.gateway.PolicyRepo.UpdateMailPolicy(c.Request.Context(), &existing, expectedRev); err != nil {
 		writeError(c, err)
@@ -334,44 +327,105 @@ func (s *Server) testGatewayPolicy(c *gin.Context) {
 	})
 }
 
+// sealPolicySecrets returns the actions JSON to store and the sealed secrets to
+// store with it. Secret header values found inline in actions are moved into the
+// sealed map (an inline value is the newest the client sent), the submitted
+// secrets are applied with PATCH semantics, and header values whose header is no
+// longer a secret header of its action are dropped. ok is false when a response
+// has been written.
+//
+// Without a box (no gateway master key) nothing can be sealed: a request that
+// carries a secret is refused rather than storing it in plaintext.
+func (s *Server) sealPolicySecrets(c *gin.Context, stored []byte, actions string, incoming map[string]any) (string, []byte, bool) {
+	sanitized, inline, changed := tempmail.SplitWebhookHeaderSecrets(actions)
+	if s.gateway.Box == nil {
+		if changed || len(incoming) > 0 {
+			writeError(c, ports.Unavailablef("policy secrets need the master key"))
+			return "", nil, false
+		}
+		return actions, stored, true
+	}
+	secrets := tempmail.OpenPolicySecrets(s.gateway.Box, stored)
+	for actionID, values := range inline {
+		if secrets[actionID] == nil {
+			secrets[actionID] = map[string]string{}
+		}
+		for key, value := range values {
+			secrets[actionID][key] = value
+		}
+	}
+	applySecretPatch(secrets, incoming)
+	tempmail.PruneHeaderSecrets(secrets, sanitized)
+	sealed, err := tempmail.SealPolicySecrets(s.gateway.Box, secrets)
+	if err != nil {
+		writeError(c, err)
+		return "", nil, false
+	}
+	return sanitized, sealed, true
+}
+
 // mergeSealedSecrets applies PATCH semantics to the sealed secrets blob: keys
 // omitted from the submission keep their stored value, an explicit empty string
 // clears that key (spec 6.6, the same contract OAuth clients use). Replacing the
 // whole map with a partial submission would permanently destroy secrets the
 // client can never read back.
 func mergeSealedSecrets(box *cryptobox.Box, stored []byte, incoming map[string]any) ([]byte, error) {
-	merged := map[string]map[string]string{}
-	if len(stored) > 0 {
-		if plain, err := box.Open(stored); err == nil {
-			_ = json.Unmarshal(plain, &merged)
-		}
+	merged := tempmail.OpenPolicySecrets(box, stored)
+	applySecretPatch(merged, incoming)
+	plain, err := json.Marshal(merged)
+	if err != nil {
+		return nil, err
 	}
+	return box.Seal(plain)
+}
+
+// applySecretPatch merges a submitted secrets map into merged. Per action:
+// webhook_secret and bot_token are strings; header_secrets is an object of
+// header name -> value, stored under tempmail.HeaderSecretKey. An empty string
+// clears that one key; omitted keys are kept. Values of any other shape are
+// ignored, as before.
+func applySecretPatch(merged map[string]map[string]string, incoming map[string]any) {
 	for actionID, raw := range incoming {
 		rawJSON, err := json.Marshal(raw)
 		if err != nil {
 			continue
 		}
-		var vals map[string]string
-		if err := json.Unmarshal(rawJSON, &vals); err != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(rawJSON, &fields); err != nil {
 			continue
+		}
+		values := map[string]string{}
+		for key, field := range fields {
+			if key == "header_secrets" {
+				var headers map[string]string
+				if err := json.Unmarshal(field, &headers); err != nil {
+					continue
+				}
+				for name, value := range headers {
+					if strings.TrimSpace(name) != "" {
+						values[tempmail.HeaderSecretKey(name)] = value
+					}
+				}
+				continue
+			}
+			var value string
+			if err := json.Unmarshal(field, &value); err != nil {
+				continue
+			}
+			values[key] = value
 		}
 		if merged[actionID] == nil {
 			merged[actionID] = map[string]string{}
 		}
-		for key, val := range vals {
-			if val == "" {
+		for key, value := range values {
+			if value == "" {
 				delete(merged[actionID], key)
 			} else {
-				merged[actionID][key] = val
+				merged[actionID][key] = value
 			}
 		}
 		if len(merged[actionID]) == 0 {
 			delete(merged, actionID)
 		}
 	}
-	plain, err := json.Marshal(merged)
-	if err != nil {
-		return nil, err
-	}
-	return box.Seal(plain)
 }

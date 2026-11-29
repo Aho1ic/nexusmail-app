@@ -226,3 +226,98 @@ func TestOwnedHubSubscriberCountTracksMembership(t *testing.T) {
 		t.Errorf("another owner's count = %d, want 0", got)
 	}
 }
+
+// serveOwnedSessions runs an owned hub where each connection names its session and expiry in the query.
+func serveOwnedSessions(t *testing.T, hub *OwnedHub, expires time.Time) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(writer, request, nil)
+		if err != nil {
+			return
+		}
+		hub.ServeOwnedSession(request.Context(), conn, "owner", request.URL.Query().Get("session"), expires)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func dialSession(t *testing.T, ctx context.Context, server *httptest.Server, session string) *websocket.Conn {
+	t.Helper()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/?session="+session, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func waitForOwnedCount(t *testing.T, hub *OwnedHub, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for hub.SubscriberCount("owner") != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("subscribers = %d, want %d", hub.SubscriberCount("owner"), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Review round 2, S05: an event socket ends with the session it was opened under, and the account's other
+// sockets stay.
+func TestOwnedHubClosesTheSocketsOfAnEndedSession(t *testing.T) {
+	hub := NewOwnedHub()
+	server := serveOwnedSessions(t, hub, time.Time{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	revoked := dialSession(t, ctx, server, "session-a")
+	kept := dialSession(t, ctx, server, "session-b")
+	defer kept.CloseNow()
+	waitForOwnedCount(t, hub, 2)
+
+	hub.CloseSessions("someone-else", []string{"session-a"})
+	hub.CloseSessions("owner", []string{""})
+	if hub.SubscriberCount("owner") != 2 {
+		t.Fatal("another owner's session end, or an empty session, closed a socket")
+	}
+	hub.CloseSessions("owner", []string{"session-a"})
+	if _, _, err := revoked.Read(ctx); err == nil {
+		t.Fatal("the ended session's socket is still open")
+	}
+	waitForOwnedCount(t, hub, 1)
+	hub.PublishOwned("owner", ports.Event{Type: "mailbox.updated"})
+	if _, _, err := kept.Read(ctx); err != nil {
+		t.Fatalf("the other session's socket stopped receiving: %v", err)
+	}
+}
+
+// ... and a socket does not outlive the credential it was opened with.
+func TestOwnedHubClosesASocketWhenItsCredentialExpires(t *testing.T) {
+	hub := NewOwnedHub()
+	server := serveOwnedSessions(t, hub, time.Now().Add(300*time.Millisecond))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn := dialSession(t, ctx, server, "session-a")
+	waitForOwnedCount(t, hub, 1)
+	_, _, err := conn.Read(ctx)
+	if websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("read after expiry = %v, want a policy-violation close", err)
+	}
+	waitForOwnedCount(t, hub, 0)
+
+	expired := serveOwnedSessions(t, hub, time.Now().Add(-time.Second))
+	late := dialSession(t, ctx, expired, "session-a")
+	if _, _, err := late.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("a socket opened with an expired credential = %v", err)
+	}
+}
+
+func TestOwnedHubCloseOwnerClosesEverySocket(t *testing.T) {
+	hub := NewOwnedHub()
+	server := serveOwnedSessions(t, hub, time.Time{})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dialSession(t, ctx, server, "session-a")
+	dialSession(t, ctx, server, "")
+	waitForOwnedCount(t, hub, 2)
+	hub.CloseOwner("owner")
+	waitForOwnedCount(t, hub, 0)
+}

@@ -41,6 +41,9 @@ type OfficialPrincipalSource struct {
 	PolicyVersion string
 	// now is injectable so a test can drive expiry rather than wait for it.
 	now func() time.Time
+	// Revoked is the set of sessions Control reported as ended (the session.end command). Nil accepts every
+	// verified credential, as before.
+	Revoked *SessionRevocations
 	// Entitlement resolves the account's live entitlement snapshot. It is an interface because
 	// the Gateway must not read another service's database: the state comes from Control, and a
 	// nil resolver means "identity only", which is reported as no paid capability rather than as
@@ -91,12 +94,38 @@ func (s *OfficialPrincipalSource) PrincipalForRequest(c *gin.Context) (string, e
 		// legitimate client nothing it can act on beyond re-authenticating.
 		return "", err
 	}
+	if s.Revoked != nil && s.Revoked.Revoked(claims.Session) {
+		// Control has said this session ended (signed out, device revoked). The token is still inside its
+		// clock, and this is what stops it acting here for the rest of it.
+		return "", ErrSessionEnded
+	}
+	c.Set(credentialKey, credential{session: claims.Session, expiresAtMs: claims.ExpiresAt * 1000})
 	return claims.Subject, nil
 }
 
+// ErrSessionEnded is a credential whose session Control reported as ended.
+var ErrSessionEnded = errors.New("the credential's session has ended")
+
+// credentialKey holds what PrincipalForRequest read from the credential, for ResolvePrincipal.
+const credentialKey = "gateway_credential"
+
+type credential struct {
+	session     string
+	expiresAtMs int64
+}
+
 // ResolvePrincipal builds the principal for a verified subject.
-func (s *OfficialPrincipalSource) ResolvePrincipal(_ *gin.Context, ownerID string) (domain.GatewayPrincipal, error) {
-	return s.ResolveForOwner(context.Background(), ownerID, s.now().UnixMilli())
+func (s *OfficialPrincipalSource) ResolvePrincipal(c *gin.Context, ownerID string) (domain.GatewayPrincipal, error) {
+	principal, err := s.ResolveForOwner(context.Background(), ownerID, s.now().UnixMilli())
+	if err != nil || c == nil {
+		return principal, err
+	}
+	if value, ok := c.Get(credentialKey); ok {
+		if read, ok := value.(credential); ok {
+			principal.SessionID, principal.CredentialExpiresAtMs = read.session, read.expiresAtMs
+		}
+	}
+	return principal, nil
 }
 
 // officialCapabilities is the capability set an official account is granted, and the decision it

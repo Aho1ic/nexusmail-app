@@ -1,6 +1,7 @@
 package http
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -13,11 +14,27 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// loginBodyLimit bounds the anonymous login request. The body is one API key
+// in a small JSON object; the limit is applied before decoding, to a declared
+// Content-Length and to a chunked body alike, because this endpoint runs before
+// authentication and before the failed-attempt throttle.
+const loginBodyLimit = 4 << 10
+
 func (s *Server) createSession(c *gin.Context) {
+	if c.Request.ContentLength > loginBodyLimit {
+		fail(c, http.StatusRequestEntityTooLarge, "payload_too_large", "login request is too large", nil)
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, loginBodyLimit)
 	var input struct {
 		APIKey string `json:"api_key" binding:"required"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			fail(c, http.StatusRequestEntityTooLarge, "payload_too_large", "login request is too large", nil)
+			return
+		}
 		fail(c, 400, "invalid_request", "api_key is required", nil)
 		return
 	}
@@ -47,9 +64,18 @@ func (s *Server) createSession(c *gin.Context) {
 	c.JSON(http.StatusCreated, gin.H{"csrf_token": csrf, "expires_at": expires})
 }
 
+// deleteSession revokes the calling session on the server. When the delete
+// fails the cookie is left in place and the client gets 503
+// session_revoke_failed: clearing it would tell the browser it is signed out
+// while the session stays valid for anyone holding a copy of the cookie, and
+// would take away the cookie the client needs to retry the revocation.
 func (s *Server) deleteSession(c *gin.Context) {
 	if token, err := c.Cookie(sessionservice.CookieName); err == nil {
-		_ = s.sessions.Delete(c.Request.Context(), token)
+		if err := s.sessions.Delete(c.Request.Context(), token); err != nil {
+			slog.Warn("revoke web session", "request_id", c.GetString("request_id"), "error", err)
+			fail(c, http.StatusServiceUnavailable, "session_revoke_failed", "the session could not be revoked on the server; retry", nil)
+			return
+		}
 	}
 	secure := strings.HasPrefix(s.cfg.PublicURL, "https://")
 	http.SetCookie(c.Writer, &http.Cookie{Name: sessionservice.CookieName, Value: "", Path: "/", HttpOnly: true, Secure: secure, MaxAge: -1, SameSite: http.SameSiteStrictMode})

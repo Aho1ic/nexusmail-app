@@ -1,16 +1,41 @@
-import { FormEvent, useState } from 'react'
+import { FormEvent, useEffect, useState } from 'react'
 import { LoaderCircle } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, type LogoutOutcome } from '../lib/api'
 import { messageOf } from '../lib/format'
 import { Brand } from './shared'
 
-export function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
+// What the last sign-out achieved. "Locked" means only this browser is signed
+// out: the server could not be reached or could not delete the session, so the
+// session (and its cookie) still exist until the revocation is retried.
+const logoutNotices: Record<LogoutOutcome, string> = {
+  revoked: '已退出，服务器上的会话已撤销。',
+  locked: '已在本机锁定，但服务器上的会话尚未撤销。恢复连接后会自动重试；在此之前，该会话的 Cookie 仍然有效。',
+}
+
+export function Login({ onAuthenticated, logoutOutcome = null }: { onAuthenticated: () => void; logoutOutcome?: LogoutOutcome | null }) {
   const [key, setKey] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [logout, setLogout] = useState<LogoutOutcome | null>(() => (api.logoutPending() ? 'locked' : logoutOutcome))
+  // A pending revocation is retried when the page opens and whenever the browser
+  // comes back online, so an offline sign-out still ends the server session.
+  useEffect(() => {
+    let cancelled = false
+    async function retry() {
+      const outcome = await api.finishPendingLogout()
+      if (!cancelled && outcome !== 'none') setLogout(outcome)
+    }
+    void retry()
+    window.addEventListener('online', retry)
+    return () => { cancelled = true; window.removeEventListener('online', retry) }
+  }, [])
   async function submit(event: FormEvent) {
     event.preventDefault(); setBusy(true); setError('')
     try {
+      // A new login replaces the cookie, after which the old session can no
+      // longer be revoked from here; finish any pending revocation first.
+      const pending = await api.finishPendingLogout()
+      if (pending !== 'none') setLogout(pending)
       await api.login(key)
       if ('Notification' in window && Notification.permission === 'default') void Notification.requestPermission()
       onAuthenticated()
@@ -27,6 +52,7 @@ export function Login({ onAuthenticated }: { onAuthenticated: () => void }) {
       <input id="api-key" autoFocus type="password" value={key} onChange={event => setKey(event.target.value)} className="input mt-2" placeholder="至少 32 个字符" />
       {/* role="alert" so the reason a sign-in was refused is announced, matching
           MailboxNav, SettingsDialog and AccountDialog. */}
+      {logout && <p role="status" data-logout={logout} className={`mt-4 text-sm leading-6 ${logout === 'locked' ? 'text-amber-700' : 'text-black/55'}`}>{logoutNotices[logout]}</p>}
       {error && <p role="alert" className="mt-3 text-sm text-red-600">{error}</p>}
       <button disabled={busy || key.length < 32} className="button-primary mt-6 w-full">{busy ? <LoaderCircle className="animate-spin" size={18} /> : '进入 NexusMail'}</button>
     </form>

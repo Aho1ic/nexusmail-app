@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FlipWorkspace, useFlipChrome } from './components/flip/FlipWorkspace'
-import { APIError, api, isAuthenticated, onSessionInvalidated } from './lib/api'
+import { APIError, api, isAuthenticated, onSessionInvalidated, type LogoutOutcome } from './lib/api'
 import { listenForCopyRequests, registerServiceWorker, showOTPNotification } from './lib/notifications'
 import { loadPreferences, savePreferences, type Preferences } from './lib/preferences'
 import { messageOf } from './lib/format'
@@ -26,11 +26,12 @@ const GatewayWorkspace = React.lazy(() => import('./components/gateway/GatewayWo
 
 export default function App() {
   const [authenticated, setAuthenticated] = useState(isAuthenticated)
+  const [logoutOutcome, setLogoutOutcome] = useState<LogoutOutcome | null>(null)
   useEffect(() => onSessionInvalidated(() => setAuthenticated(false)), [])
-  if (!authenticated) return <Login onAuthenticated={() => setAuthenticated(true)} />
+  if (!authenticated) return <Login logoutOutcome={logoutOutcome} onAuthenticated={() => { setLogoutOutcome(null); setAuthenticated(true) }} />
   return (
     <FlipWorkspace
-      front={<MailboxApp onLogout={() => setAuthenticated(false)} />}
+      front={<MailboxApp onLogout={outcome => { setLogoutOutcome(outcome); setAuthenticated(false) }} />}
       back={
         <React.Suspense fallback={<div className="h-full w-full bg-paper" />}>
           <GatewayWorkspace />
@@ -39,7 +40,7 @@ export default function App() {
     />
   )
 }
-function MailboxApp({ onLogout }: { onLogout: () => void }) {
+function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }) {
   const [accounts, setAccounts] = useState<Account[]>([])
   const [mailboxes, setMailboxes] = useState<Mailbox[]>([])
   const [selectedAccount, setSelectedAccount] = useState<number | null>(null)
@@ -480,7 +481,9 @@ function MailboxApp({ onLogout }: { onLogout: () => void }) {
   // The local session ends either way. Swallowing the failure rather than letting
   // `finally` re-throw keeps a rejected DELETE from escaping the click handler as
   // an unhandled rejection, which is all the caller would ever see of it.
-  async function logout() { try { await api.logout() } catch { /* the session is over locally regardless */ } finally { onLogout() } }
+  // api.logout never leaves this browser signed in; it reports whether the server
+  // revoked the session too, which the login screen then says.
+  async function logout() { onLogout(await api.logout()) }
 
   // The deleted account may be the one on screen, and its mailboxes and mail went
   // with it. Releasing the scope is enough to reload both: the folder effect and the

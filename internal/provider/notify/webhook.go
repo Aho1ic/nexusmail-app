@@ -6,11 +6,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -41,7 +43,8 @@ func NewWebhookSender(allowPrivate bool) *WebhookSender {
 	}
 	return &WebhookSender{
 		client: &http.Client{
-			Transport: transport,
+			Transport:     transport,
+			CheckRedirect: sameOriginRedirect,
 		},
 		allowPrivate: allowPrivate,
 	}
@@ -112,4 +115,46 @@ func (w *WebhookSender) Send(ctx context.Context, cfg WebhookActionConfig, secre
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode, nil
+}
+
+// errRedirectRefused is what a webhook gets for a redirect off its own origin.
+var errRedirectRefused = errors.New("webhook redirect to another origin refused")
+
+const maxWebhookRedirects = 3
+
+// sameOriginRedirect follows a redirect only to the origin (scheme, host, port)
+// the action was configured with. The client copies every header on a redirect
+// and Go strips only Authorization, Cookie and WWW-Authenticate when the host
+// changes, so a custom credential header (and the rendered body, on 307/308)
+// would otherwise reach whatever host the first one points at. A scheme change
+// is a different origin too, which refuses an HTTPS -> HTTP downgrade. The
+// refusal fails the action instead of returning the 3xx, so the policy log
+// says the delivery did not happen.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxWebhookRedirects {
+		return errors.New("webhook stopped after too many redirects")
+	}
+	if !sameOrigin(via[0].URL, req.URL) {
+		return errRedirectRefused
+	}
+	return nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	}
+	return ""
 }

@@ -617,6 +617,7 @@ describe('session and refresh', () => {
     expect(recorder.writes.at(-1)).toMatchObject({ method: 'DELETE', url: '/api/v1/auth/session' })
     // The stored token has to go, or a reload would land in a dead mailbox.
     expect(sessionStorage.getItem('nexusmail.csrf')).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent('服务器上的会话已撤销')
   })
 
   it('returns to the key screen even when the logout call fails', async () => {
@@ -628,6 +629,9 @@ describe('session and refresh', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /退出/ }))
     expect(await screen.findByLabelText('API Key')).toBeInTheDocument()
+    // ...but it must not claim the server revoked a session it could not reach.
+    expect(screen.getByRole('status')).toHaveTextContent('服务器上的会话尚未撤销')
+    expect(screen.getByRole('status')).not.toHaveTextContent('已撤销。')
   })
 
   it('falls back to the key screen when the session has expired server-side', async () => {

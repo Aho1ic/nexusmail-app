@@ -3,7 +3,6 @@ package session
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"testing"
 	"time"
@@ -95,13 +94,13 @@ func TestCreateStoresOnlyHashes(t *testing.T) {
 	if token == "" || csrf == "" || token == csrf {
 		t.Fatalf("token=%q csrf=%q", token, csrf)
 	}
-	tokenDigest := sha256.Sum256([]byte(token))
-	csrfDigest := sha256.Sum256([]byte(csrf))
-	if !bytes.Equal(store.tokenHash, tokenDigest[:]) {
-		t.Fatal("the stored token is not the token's SHA-256")
+	tokenDigest := keyed(token)
+	csrfDigest := keyed(csrf)
+	if !bytes.Equal(store.tokenHash, tokenDigest) {
+		t.Fatal("the stored token is not its keyed hash")
 	}
-	if !bytes.Equal(store.csrfHash, csrfDigest[:]) {
-		t.Fatal("the stored CSRF value is not its SHA-256")
+	if !bytes.Equal(store.csrfHash, csrfDigest) {
+		t.Fatal("the stored CSRF value is not its keyed hash")
 	}
 	if bytes.Contains(store.tokenHash, []byte(token)) {
 		t.Fatal("the raw token reached the store")
@@ -179,8 +178,8 @@ func TestCreatePropagatesStoreError(t *testing.T) {
 
 func TestValidateRequiresMatchingCSRFOnWrites(t *testing.T) {
 	csrf := "csrf-value"
-	digest := sha256.Sum256([]byte(csrf))
-	store := &fakeStore{validateCSRF: digest[:], validateOK: true}
+	digest := keyed(csrf)
+	store := &fakeStore{validateCSRF: digest, validateOK: true}
 	service := newService(store)
 
 	valid, err := service.Validate(context.Background(), "token", csrf, true)
@@ -188,8 +187,8 @@ func TestValidateRequiresMatchingCSRFOnWrites(t *testing.T) {
 		t.Fatalf("Validate = %v, %v", valid, err)
 	}
 	// The lookup is by hash, never by the raw token.
-	tokenDigest := sha256.Sum256([]byte("token"))
-	if !bytes.Equal(store.validateHash, tokenDigest[:]) {
+	tokenDigest := keyed("token")
+	if !bytes.Equal(store.validateHash, tokenDigest) {
 		t.Fatal("looked the session up by something other than the token hash")
 	}
 
@@ -205,8 +204,8 @@ func TestValidateRequiresMatchingCSRFOnWrites(t *testing.T) {
 
 // Reads carry no CSRF token, so the check must be skipped rather than failed.
 func TestValidateSkipsCSRFOnReads(t *testing.T) {
-	digest := sha256.Sum256([]byte("real-csrf"))
-	store := &fakeStore{validateCSRF: digest[:], validateOK: true}
+	digest := keyed("real-csrf")
+	store := &fakeStore{validateCSRF: digest, validateOK: true}
 	service := newService(store)
 	valid, err := service.Validate(context.Background(), "token", "", false)
 	if err != nil || !valid {
@@ -242,8 +241,8 @@ func TestDeleteHashesTheToken(t *testing.T) {
 	if err := service.Delete(context.Background(), "token"); err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256([]byte("token"))
-	if !bytes.Equal(store.deletedHash, digest[:]) {
+	digest := keyed("token")
+	if !bytes.Equal(store.deletedHash, digest) {
 		t.Fatal("deleted by something other than the token hash")
 	}
 
@@ -267,8 +266,8 @@ func TestValidateSlidesTheIdleDeadline(t *testing.T) {
 	if store.touchCalls != 1 {
 		t.Fatalf("TouchSession calls = %d, want 1", store.touchCalls)
 	}
-	tokenDigest := sha256.Sum256([]byte("token"))
-	if !bytes.Equal(store.touchHash, tokenDigest[:]) {
+	tokenDigest := keyed("token")
+	if !bytes.Equal(store.touchHash, tokenDigest) {
 		t.Fatal("slid the deadline for something other than the token hash")
 	}
 	// The new deadline is one idle window out. The clamp to the absolute cap is the
@@ -282,9 +281,9 @@ func TestValidateSlidesTheIdleDeadline(t *testing.T) {
 // A request that fails CSRF is not activity by the session's owner. Renewing on it
 // would let someone holding only the cookie keep the session alive indefinitely.
 func TestValidateDoesNotSlideWhenTheRequestIsRejected(t *testing.T) {
-	digest := sha256.Sum256([]byte("real-csrf"))
+	digest := keyed("real-csrf")
 	for name, store := range map[string]*fakeStore{
-		"bad csrf":        {validateCSRF: digest[:], validateOK: true},
+		"bad csrf":        {validateCSRF: digest, validateOK: true},
 		"unknown session": {validateOK: false},
 		"store failure":   {validateErr: errors.New("read failed")},
 	} {
@@ -324,8 +323,8 @@ func TestAliveChecksWithoutSliding(t *testing.T) {
 	if store.touchCalls != 0 {
 		t.Fatalf("Alive slid the deadline %d times", store.touchCalls)
 	}
-	tokenDigest := sha256.Sum256([]byte("token"))
-	if !bytes.Equal(store.validateHash, tokenDigest[:]) {
+	tokenDigest := keyed("token")
+	if !bytes.Equal(store.validateHash, tokenDigest) {
 		t.Fatal("looked the session up by something other than the token hash")
 	}
 
@@ -356,4 +355,46 @@ func TestRandomIsURLSafeAndSized(t *testing.T) {
 			t.Fatalf("value %q contains %q, which is not cookie safe", value, c)
 		}
 	}
+}
+
+// keyed is the hash the store sees for value under the test API key.
+func keyed(value string) []byte { return newService(&fakeStore{}).hash(value) }
+
+// TestRotatingTheAPIKeyEndsEarlierSessions is S13 of review round 2: a session
+// created under one API key must not validate once the server runs with another.
+// The store is the same; only the key changed.
+func TestRotatingTheAPIKeyEndsEarlierSessions(t *testing.T) {
+	store := &memoryStore{rows: map[string][]byte{}}
+	before := New(store, apiKey, time.Hour, 24*time.Hour)
+	token, csrf, _, err := before.Create(context.Background(), apiKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := before.Validate(context.Background(), token, csrf, true); err != nil || !ok {
+		t.Fatalf("fresh session = %v, %v", ok, err)
+	}
+	rotated := New(store, apiKey+"-rotated", time.Hour, 24*time.Hour)
+	if ok, err := rotated.Validate(context.Background(), token, csrf, true); err != nil || ok {
+		t.Fatalf("a session from the previous key validated after rotation: %v, %v", ok, err)
+	}
+	if ok, _ := rotated.Alive(context.Background(), token); ok {
+		t.Fatal("the realtime liveness check kept a pre-rotation session alive")
+	}
+}
+
+// memoryStore is a minimal Store keyed by token hash.
+type memoryStore struct{ rows map[string][]byte }
+
+func (m *memoryStore) CreateSession(_ context.Context, tokenHash, csrfHash []byte, _, _ int64) error {
+	m.rows[string(tokenHash)] = csrfHash
+	return nil
+}
+func (m *memoryStore) ValidateSession(_ context.Context, tokenHash []byte, _ int64) ([]byte, bool, error) {
+	csrf, ok := m.rows[string(tokenHash)]
+	return csrf, ok, nil
+}
+func (m *memoryStore) TouchSession(context.Context, []byte, int64) error { return nil }
+func (m *memoryStore) DeleteSession(_ context.Context, tokenHash []byte) error {
+	delete(m.rows, string(tokenHash))
+	return nil
 }
