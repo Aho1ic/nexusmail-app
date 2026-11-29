@@ -13,6 +13,11 @@ const CommandKindGrantMailboxCredit = "grant.mailbox_credit"
 // 内容"). It is the same string as `internalapi.CommandKindPurgeOwner`; a test pins the two together.
 const CommandKindPurgeOwner = "owner.purge"
 
+// CommandKindEndSessions tells the gateway that some of an owner's sessions ended at Control (signed out, device
+// revoked or replaced), so what they registered ends with them. It is the same string as
+// `internalapi.CommandKindEndSessions`; a test pins the two together.
+const CommandKindEndSessions = "session.end"
+
 // OwnerPurgeResult is the gateway's record of a purge.
 type OwnerPurgeResult struct {
 	// Mailboxes is how many mailboxes the purge removed; zero on a replay.

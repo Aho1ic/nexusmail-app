@@ -17,6 +17,11 @@ type WakeRequest struct {
 	AccountRef string `json:"account_ref"`
 	// Reason is WakeArrival (also when empty, as watchers before the field send it) or WakeChanged.
 	Reason string `json:"reason,omitempty"`
+	// EventID names one new-mail wake (letters, digits and hyphens, at most 64). A retry of the same event is sent
+	// only to the devices that have not accepted it yet, so a device that showed the notification is not alerted
+	// again. Watchers before the field send none, and each of their calls is a new event. It names nothing about
+	// the mail.
+	EventID string `json:"event_id,omitempty"`
 }
 
 // Why the watcher woke the devices. Like the rest of the request, a reason says nothing about the mail itself.
@@ -28,10 +33,30 @@ const (
 	WakeChanged = "changed"
 )
 
-// WakeResponse reports how many devices were sent the notification.
+// WakeResponse reports what happened to the wake.
 type WakeResponse struct {
+	// Sent is how many devices APNs accepted the push for, on this call or an earlier call of the same event.
 	Sent int `json:"sent"`
+	// Pending is how many devices may accept it on a later try of the same event.
+	Pending int `json:"pending"`
+	// Outcome is WakeAccepted, WakePartial, WakeNoDevices or WakeUndeliverable.
+	Outcome string `json:"outcome,omitempty"`
 }
+
+// Wake outcomes. "No device" is not "accepted": an account with no registered device was sent nothing.
+const (
+	// WakeAccepted: every device that can take the push took it.
+	WakeAccepted = "accepted"
+	// WakePartial: some devices took it and some may on a retry of the same event. Answered 200.
+	WakePartial = "partial"
+	// WakeNoDevices: the account has no device registered; nothing was sent and nothing will be.
+	WakeNoDevices = "no_devices"
+	// WakeUndeliverable: every device refused it for good (dead tokens). Nothing to retry.
+	WakeUndeliverable = "undeliverable"
+)
+
+// WakePushFailedCode is the error code answered (502) when no device took the push and some may on a retry.
+const WakePushFailedCode = "push_failed"
 
 // WakeUserGoneCode is the error code answered when the account no longer exists or is not active; the watcher
 // then deletes everything it holds for that account.

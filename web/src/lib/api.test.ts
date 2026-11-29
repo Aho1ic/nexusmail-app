@@ -118,16 +118,55 @@ describe('API session transport', () => {
     expect(fetch).toHaveBeenCalledTimes(2)
   })
 
-  it('clears local authentication even when logout cannot reach the server', async () => {
+  // S13 of review round 2: a failed logout used to clear everything, so the user
+  // was told they were signed out while the server session (and its cookie) lived
+  // on, with nothing left to retry the revocation with.
+  it('locks locally when logout cannot reach the server, and revokes once it can', async () => {
     sessionStorage.setItem(csrfKey, 'old-tab-csrf')
     localStorage.setItem(csrfKey, 'current-csrf')
     vi.mocked(fetch).mockRejectedValue(new TypeError('Failed to fetch'))
 
-    await expect(api.logout()).rejects.toThrow('Failed to fetch')
+    await expect(api.logout()).resolves.toBe('locked')
 
     expect(isAuthenticated()).toBe(false)
-    expect(sessionStorage.getItem(csrfKey)).toBeNull()
+    expect(api.logoutPending()).toBe(true)
+
+    vi.mocked(fetch).mockReset()
+    vi.mocked(fetch).mockResolvedValue(new Response(null, { status: 204 }))
+    await expect(api.finishPendingLogout()).resolves.toBe('revoked')
+    const [path, init] = vi.mocked(fetch).mock.calls[0]
+    expect(path).toBe('/api/v1/auth/session')
+    expect(init?.method).toBe('DELETE')
+    expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe('current-csrf')
+    expect(api.logoutPending()).toBe(false)
     expect(localStorage.getItem(csrfKey)).toBeFalsy()
+    await expect(api.finishPendingLogout()).resolves.toBe('none')
+  })
+
+  it('reports a server that could not revoke the session as locked, not revoked', async () => {
+    localStorage.setItem(csrfKey, 'current-csrf')
+    vi.mocked(fetch).mockResolvedValue(json({ error: { code: 'session_revoke_failed', message: 'retry' } }, 503))
+    await expect(api.logout()).resolves.toBe('locked')
+    expect(isAuthenticated()).toBe(false)
+    expect(api.logoutPending()).toBe(true)
+  })
+
+  it('treats a session the server no longer has as revoked', async () => {
+    localStorage.setItem(csrfKey, 'current-csrf')
+    vi.mocked(fetch).mockResolvedValue(unauthorized())
+    await expect(api.logout()).resolves.toBe('revoked')
+    expect(api.logoutPending()).toBe(false)
+    expect(isAuthenticated()).toBe(false)
+  })
+
+  it('a new login clears a pending revocation flag', async () => {
+    localStorage.setItem(csrfKey, 'current-csrf')
+    vi.mocked(fetch).mockRejectedValue(new TypeError('Failed to fetch'))
+    await api.logout()
+    vi.mocked(fetch).mockResolvedValue(json({ csrf_token: 'fresh', expires_at: Date.now() + 60_000 }, 201))
+    await api.login('x'.repeat(32))
+    expect(api.logoutPending()).toBe(false)
+    expect(isAuthenticated()).toBe(true)
   })
 
   it('does not revive a legacy tab after another tab has logged out', async () => {

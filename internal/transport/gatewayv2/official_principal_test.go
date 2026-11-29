@@ -169,3 +169,43 @@ func requestWith(t *testing.T, header string) *gin.Context {
 	c.Request = req
 	return c
 }
+
+// Review round 2, S02/S05: the principal carries the credential's session and expiry, so what the request
+// registers can be ended with the session; and a session Control reported as ended is refused while its token
+// would still verify.
+func TestOfficialPrincipalCarriesTheSessionAndRefusesAnEndedOne(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	source, err := NewOfficialPrincipalSource(officialKey, domain.DeploymentOfficial, "free_daily_v1", nil, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Revoked = NewSessionRevocations(func() time.Time { return now })
+	token, err := controltoken.SignSession(officialSigningKey, "user-42", "session-a", now, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := requestWith(t, "Bearer "+token)
+	owner, err := source.PrincipalForRequest(c)
+	if err != nil {
+		t.Fatalf("resolve owner: %v", err)
+	}
+	principal, err := source.ResolvePrincipal(c, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if principal.SessionID != "session-a" || principal.CredentialExpiresAtMs != now.Add(10*time.Minute).UnixMilli() {
+		t.Fatalf("principal session %q, expiry %d", principal.SessionID, principal.CredentialExpiresAtMs)
+	}
+
+	source.Revoked.Revoke([]string{"session-a"})
+	if _, err := source.PrincipalForRequest(requestWith(t, "Bearer "+token)); !errors.Is(err, ErrSessionEnded) {
+		t.Fatalf("an ended session's token was accepted: %v", err)
+	}
+	other, err := controltoken.SignSession(officialSigningKey, "user-42", "session-b", now, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.PrincipalForRequest(requestWith(t, "Bearer "+other)); err != nil {
+		t.Fatalf("the account's other session was refused: %v", err)
+	}
+}

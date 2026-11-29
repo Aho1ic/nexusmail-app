@@ -33,6 +33,22 @@ type PurgeOwnerPayload struct {
 	RequestedAtMs int64  `json:"requested_at_ms"`
 }
 
+// CommandKindEndSessions tells the gateway that sessions of an account ended at Control: signed out, the device
+// revoked, retired by the device ceiling, or replaced. The gateway ends what those sessions registered — their
+// Live Activities (with a neutral end push only) and their event sockets — and refuses their access tokens for the
+// rest of those tokens' lifetime. The account's other sessions are untouched (review round 2, S02/S05).
+const CommandKindEndSessions = "session.end"
+
+// EndSessionsPayload is the body of a session end. The owner is also the command's target.
+type EndSessionsPayload struct {
+	UserID string `json:"user_id"`
+	// SessionIDs are the refresh lineages that ended, the `sid` their access tokens carry.
+	SessionIDs []string `json:"session_ids"`
+	// Reason is a stable machine word (logout, device_revoked, device_replaced), for the receipt only.
+	Reason        string `json:"reason"`
+	RequestedAtMs int64  `json:"requested_at_ms"`
+}
+
 // Command statuses (§13.5). They are the stored values, not display strings.
 const (
 	CommandStatusPending = "pending"

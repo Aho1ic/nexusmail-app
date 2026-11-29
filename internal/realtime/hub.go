@@ -131,10 +131,12 @@ type OwnedHub struct {
 
 type ownedClient struct {
 	owner string
-	conn  *websocket.Conn
-	send  chan []byte
-	done  chan struct{}
-	once  sync.Once
+	// session is the credential's session, or "" when it names none. CloseSessions ends the sockets of a session.
+	session string
+	conn    *websocket.Conn
+	send    chan []byte
+	done    chan struct{}
+	once    sync.Once
 }
 
 func (c *ownedClient) stop() {
@@ -188,12 +190,33 @@ func (h *OwnedHub) PublishOwned(owner string, event ports.Event) {
 // ServeOwned registers a connection for one owner and streams that owner's events
 // until the context ends.
 func (h *OwnedHub) ServeOwned(ctx context.Context, conn *websocket.Conn, owner string) {
+	h.ServeOwnedSession(ctx, conn, owner, "", time.Time{})
+}
+
+// ServeOwnedSession is ServeOwned for a connection opened with a credential that names its session and expiry.
+//
+// The socket closes when the credential expires, so a socket outlives neither its token nor, through
+// CloseSessions, the session it was opened under: a socket that only checked its token when it opened kept
+// streaming after the token expired and after its device was revoked (review round 2, S05). The client reconnects
+// with a fresh token. A zero expiry never closes on time.
+func (h *OwnedHub) ServeOwnedSession(ctx context.Context, conn *websocket.Conn, owner, session string, expires time.Time) {
 	if owner == "" {
 		_ = conn.Close(websocket.StatusPolicyViolation, "owner required")
 		return
 	}
+	var expired <-chan time.Time
+	if !expires.IsZero() {
+		wait := time.Until(expires)
+		if wait <= 0 {
+			_ = conn.Close(websocket.StatusPolicyViolation, "credential expired")
+			return
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		expired = timer.C
+	}
 	readCtx := conn.CloseRead(ctx)
-	c := &ownedClient{owner: owner, conn: conn, send: make(chan []byte, 64), done: make(chan struct{})}
+	c := &ownedClient{owner: owner, session: session, conn: conn, send: make(chan []byte, 64), done: make(chan struct{})}
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
 	h.mu.Unlock()
@@ -212,6 +235,9 @@ func (h *OwnedHub) ServeOwned(ctx context.Context, conn *websocket.Conn, owner s
 			return
 		case <-c.done:
 			return
+		case <-expired:
+			_ = conn.Close(websocket.StatusPolicyViolation, "credential expired")
+			return
 		case <-ticker.C:
 			if err := conn.Ping(readCtx); err != nil {
 				return
@@ -224,6 +250,43 @@ func (h *OwnedHub) ServeOwned(ctx context.Context, conn *websocket.Conn, owner s
 				return
 			}
 		}
+	}
+}
+
+// CloseSessions closes the owner's sockets that were opened under one of the sessions. Sockets of the owner's
+// other sessions, and sockets that name no session, stay open.
+func (h *OwnedHub) CloseSessions(owner string, sessions []string) {
+	ended := make(map[string]bool, len(sessions))
+	for _, session := range sessions {
+		if session != "" {
+			ended[session] = true
+		}
+	}
+	if len(ended) == 0 {
+		return
+	}
+	h.closeWhere(func(c *ownedClient) bool { return c.owner == owner && ended[c.session] })
+}
+
+// CloseOwner closes every socket of an owner, for an account deleted at Control.
+func (h *OwnedHub) CloseOwner(owner string) {
+	if owner == "" {
+		return
+	}
+	h.closeWhere(func(c *ownedClient) bool { return c.owner == owner })
+}
+
+func (h *OwnedHub) closeWhere(match func(*ownedClient) bool) {
+	h.mu.RLock()
+	var closing []*ownedClient
+	for c := range h.clients {
+		if match(c) {
+			closing = append(closing, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range closing {
+		c.stop()
 	}
 }
 

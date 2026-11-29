@@ -22,15 +22,29 @@ final class NotificationService: UNNotificationServiceExtension {
         delivery.work = Task { @MainActor in
             let settings = await UNUserNotificationCenter.current().notificationSettings()
             let unlockedOnly = settings.showPreviewsSetting == .whenAuthenticated
-            // Well inside the extension's ~30 s. A provider this phone cannot reach (Gmail without its proxy) gives up
-            // here, and the neutral text, which already names the mailbox, goes out instead of waiting longer.
-            let arrival = await withTaskGroup(of: PersonalPushContent.Arrival?.self) { group in
-                group.addTask { await PersonalPushContent.newestArrival(accountID: accountID) }
-                group.addTask { try? await Task.sleep(for: .seconds(12)); return nil }
+            let started = ContinuousClock.now
+            let announcements = PersonalPushAnnouncements()
+            // The first display does not wait for the body (D03). The header is kept as soon as it is read; if the
+            // whole arrival (header and body, for the code) is not in within the budget, the known header goes out
+            // without the code, and the app or the next sync fills in the rest. Nothing at all within the budget
+            // leaves the neutral text, which already names the mailbox.
+            let known = KnownHeader()
+            let full = await withTaskGroup(of: PersonalPushContent.Arrival?.self) { group in
+                group.addTask {
+                    await PersonalPushContent.newestArrival(
+                        accountID: accountID, announced: announcements.marks(), onHeader: { known.set($0) }
+                    )
+                }
+                group.addTask { try? await Task.sleep(for: Self.firstDisplayBudget); return nil }
                 let first = await group.next() ?? nil
                 group.cancelAll()
                 return first
             }
+            let arrival = full ?? known.get()?.headerOnly
+            let elapsed = ContinuousClock.now - started
+            PersonalMailDiagnostics.note(
+                "push.first-display", "ms=\(Int(elapsed / .milliseconds(1))) body=\(full?.detail != nil) header=\(arrival != nil)"
+            )
             guard let arrival, !Task.isCancelled else {
                 PersonalMailDiagnostics.note("push.unresolved", "cancelled=\(Task.isCancelled)")
                 delivery.finish(with: nil); return
@@ -40,7 +54,7 @@ final class NotificationService: UNNotificationServiceExtension {
             let rules = (try? PersonalKeychainMailRules().load()) ?? PersonalMailRules()
             let decision = rules.delivery(accountID: arrival.entry.accountID, sender: arrival.header.from, subject: arrival.header.subject)
             // The app's catch-up skips what was handled here, so the same mail is not announced twice, silenced or not.
-            PersonalPushAnnouncements().record(
+            announcements.record(
                 accountID: arrival.entry.accountID, .init(uidValidity: arrival.uidValidity, uid: arrival.header.uid)
             )
             if decision == .silent {
@@ -59,10 +73,22 @@ final class NotificationService: UNNotificationServiceExtension {
         }
     }
 
+    /// How long the first display may wait for the mail, header and body together. Far inside the extension's ~30 s:
+    /// a slow provider costs the code in the notification, not the notification's timeliness.
+    static let firstDisplayBudget: Duration = .seconds(6)
+
     override func serviceExtensionTimeWillExpire() {
         delivery.work?.cancel()
         delivery.finish(with: nil)
     }
+}
+
+/// The header the extension has read so far, set from the engine's task and read when the budget runs out.
+private final class KnownHeader: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: PersonalPushContent.Arrival?
+    func set(_ arrival: PersonalPushContent.Arrival) { lock.withLock { value = arrival } }
+    func get() -> PersonalPushContent.Arrival? { lock.withLock { value } }
 }
 
 /// The handler must be called exactly once, from whichever of the work and the expiry callback comes first.

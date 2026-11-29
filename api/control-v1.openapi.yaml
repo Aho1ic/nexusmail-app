@@ -173,15 +173,22 @@ paths:
           application/json:
             schema:
               type: object
-              required: [token, environment, device_id]
+              required: [token, environment]
               properties:
                 token: { type: string }
                 environment: { type: string, enum: [sandbox, production] }
-                device_id: { type: string }
+                device_id:
+                  type: string
+                  description: >-
+                    Optional. The token is filed under the device of the session the access token names, never
+                    under a device the body claims; a device_id other than that one is refused with 403
+                    device_mismatch. An access token that names no session is answered 401 token_expired, and a
+                    refresh mints one that does.
       responses:
         '201': { description: Push token registered }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
 
   /me/entitlements:
     get:
@@ -194,6 +201,46 @@ paths:
               schema:
                 $ref: '#/components/schemas/UserEntitlements'
         '401': { $ref: '#/components/responses/Error' }
+
+  /store/restore:
+    post:
+      summary: Restore a purchase to the signed-in account
+      description: >-
+        Binds a purchase lineage that no account holds yet to the caller, confirms one the caller
+        already holds, and never moves one another account holds. A first binding asks Apple (App
+        Store Server API): the lineage's verified latest transaction must carry the appAccountToken
+        this service issues to the caller (AuthSession.app_account_token). A purchase made for
+        another account, or carrying no token, is `rejected` and a review is recorded. When Apple
+        cannot be asked the answer is 503 store_unavailable and nothing is bound; a deployment with
+        no App Store Server API credentials rejects every first binding.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [environment, original_transaction_id]
+              properties:
+                environment: { type: string, enum: [production, sandbox] }
+                original_transaction_id: { type: string }
+      responses:
+        '200':
+          description: What the restore decided
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outcome, environment, original_transaction_id, entitlement_restored]
+                properties:
+                  outcome: { type: string, enum: [granted, same_owner, conflict, rejected] }
+                  environment: { type: string }
+                  original_transaction_id: { type: string }
+                  entitlement_restored: { type: boolean }
+                  recovery_request_id: { type: string }
+                  message: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
 
   /store/products:
     get:
@@ -278,8 +325,9 @@ paths:
                 $ref: '#/components/schemas/ErrorPayload'
         '409':
           description: |
-            The purchase needs an explicit claim: it carries no appAccountToken, or the subscription lineage
-            is already bound to another account.
+            The purchase needs an explicit claim (`claim_required`): it carries no appAccountToken, or, on
+            the lineage's first binding, its appAccountToken is not the one issued to this account. Or the
+            subscription lineage is already bound to another account (`already_claimed`).
           content:
             application/json:
               schema:
@@ -334,6 +382,11 @@ paths:
         Revokes sessions, devices and push tokens immediately, and schedules the records for
         purge after the retention window. Idempotent: a repeat reports the existing job. An
         active Apple subscription is not a reason to refuse, and deleting does not cancel it.
+        Deletion needs recent authentication bound to this account: either the calling session was
+        opened by a sign-in within the last ten minutes (a refresh does not count), or
+        apple_authorization_code comes from a Sign in with Apple that Apple's exchange shows to be this
+        account's Apple ID. Otherwise the answer is 403 reauthentication_required, and the client
+        confirms with Sign in with Apple or signs in again.
       requestBody:
         required: false
         content:
@@ -365,17 +418,21 @@ paths:
                     type: string
                     enum: [revoked, code_refused, failed, no_code, not_configured]
                     description: >-
-                      What happened to the Sign in with Apple authorization. The deletion stands in every
-                      case; only `revoked` means Apple confirmed the revocation.
+                      What happened to the Sign in with Apple authorization. Once accepted, the deletion
+                      stands in every case; only `revoked` means Apple confirmed the revocation.
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
 
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      description: The access token from AuthSession (Ed25519-signed, ten minutes).
+      description: >-
+        The access token from AuthSession (Ed25519-signed, ten minutes). It names the session it was
+        minted for; once that session ends (signed out, its device revoked or retired, its refresh
+        token replayed) the token is refused with 401 session_revoked even inside its ten minutes.
   schemas:
     AuthSession:
       type: object

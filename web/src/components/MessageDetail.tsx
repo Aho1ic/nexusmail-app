@@ -5,7 +5,8 @@ import { inlineImageRefs, messageDocument, prepareMessageHTML } from '../lib/mes
 import { copyText } from '../lib/notifications'
 import { buildCalendarICS, exportMessagePDF, isMacLike, openSystemCalendar, shareMessage } from '../lib/messageActions'
 import { api, APIError } from '../lib/api'
-import type { Message, MessageDetails } from '../types'
+import { grantTranslateConsent, revokeTranslateConsent, translateConsentFor } from '../lib/translateConsent'
+import type { Message, MessageDetails, TranslateDisclosure } from '../types'
 import { Avatar } from './shared'
 import { OtpChip } from './OtpChip'
 
@@ -37,12 +38,19 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   const [menuOpen, setMenuOpen] = useState(false)
   const [translation, setTranslation] = useState<{ id: number; text: string } | null>(null)
   const [translating, setTranslating] = useState(false)
+  // The disclosure waiting for the user's answer before the first translation
+  // to this endpoint. Nothing is sent while it is open, or after "不发送".
+  const [consentPrompt, setConsentPrompt] = useState<TranslateDisclosure | null>(null)
+  const translateAbort = useRef<AbortController | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
   // Remote images are re-blocked per message unless the setting opts in, so
   // trusting one sender never silently leaks the next sender a read receipt.
   useEffect(() => setLoadRemoteImages(autoLoadRemoteImages), [message.id, autoLoadRemoteImages])
-  useEffect(() => { setMenuOpen(false); setTranslation(null); setTranslating(false) }, [message.id])
+  useEffect(() => { setMenuOpen(false); setTranslation(null); setTranslating(false); setConsentPrompt(null) }, [message.id])
+  // Leaving the message (or the reader) cancels a translation in flight: the
+  // fetch is aborted, and the server cancels its request to the translator.
+  useEffect(() => () => { translateAbort.current?.abort(); translateAbort.current = null }, [message.id])
   useEffect(() => {
     if (!menuOpen) {
       moreButtonRef.current?.focus()
@@ -151,18 +159,47 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   async function handleTranslate() {
     setMenuOpen(false)
     if (translating) return
+    let disclosure: TranslateDisclosure
+    try { disclosure = await api.translateDisclosure() } catch (err) { onNotice(`翻译失败：${messageOf(err)}`); return }
+    if (!disclosure.configured || !disclosure.endpoint_id) {
+      onNotice('未配置翻译服务：请在网关设置 NEXUSMAIL_TRANSLATE_URL')
+      return
+    }
+    if (!translateConsentFor(disclosure.endpoint_id)) { setConsentPrompt(disclosure); return }
+    await runTranslate(disclosure.endpoint_id)
+  }
+  async function acceptTranslateConsent() {
+    const disclosure = consentPrompt
+    setConsentPrompt(null)
+    if (!disclosure?.endpoint_id) return
+    grantTranslateConsent(disclosure.endpoint_id)
+    await runTranslate(disclosure.endpoint_id)
+  }
+  async function runTranslate(endpointID: string) {
+    const messageID = message.id
+    translateAbort.current?.abort()
+    const controller = new AbortController()
+    translateAbort.current = controller
     setTranslating(true)
     try {
-      const result = await api.translateMessage(message.id, 'zh-CN')
-      setTranslation({ id: message.id, text: result.text })
+      const result = await api.translateMessage(messageID, 'zh-CN', endpointID, controller.signal)
+      if (controller.signal.aborted) return
+      setTranslation({ id: messageID, text: result.text })
       onNotice('已翻译为中文')
     } catch (err) {
-      if (err instanceof APIError && err.code === 'translate_not_configured') {
+      if (controller.signal.aborted) return
+      if (err instanceof APIError && err.code === 'translate_consent_required') {
+        // The endpoint changed since consent was given: ask again for the new one.
+        revokeTranslateConsent()
+        try { setConsentPrompt(await api.translateDisclosure()) } catch { onNotice('翻译服务已更换，请重新确认') }
+      } else if (err instanceof APIError && err.code === 'translate_not_configured') {
         onNotice('未配置翻译服务：请在网关设置 NEXUSMAIL_TRANSLATE_URL')
       } else {
         onNotice(`翻译失败：${messageOf(err)}`)
       }
-    } finally { setTranslating(false) }
+    } finally {
+      if (translateAbort.current === controller) { translateAbort.current = null; setTranslating(false) }
+    }
   }
   function handleJunk() {
     setMenuOpen(false)
@@ -216,6 +253,18 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
       <div className="flex min-h-full w-full flex-col"><p className="text-[10px] font-bold uppercase tracking-[.2em] text-pine/40">{formatFullDate(message.received_at)}</p><h1 className="mt-3 break-words font-serif text-3xl leading-tight xl:text-4xl">{message.subject || '（无主题）'}</h1>
         <div className="mt-7 flex items-center gap-3 border-b border-black/5 pb-6"><Avatar label={displaySender(message.sender)} /><div className="min-w-0"><div className="truncate font-serif text-lg">{displaySender(message.sender)}</div><div className="truncate text-xs text-black/40">发给 {decodeEncodedWords(message.recipients) || '我'}</div></div></div>
         {otpCode && <OtpChip code={otpCode} onNotice={onNotice} />}
+        {consentPrompt && <div role="dialog" aria-label="确认翻译服务" className="mt-6 max-w-3xl rounded-card border border-amber-300/70 bg-amber-50 p-4 text-sm text-amber-950">
+          <p className="font-semibold">翻译会把这封邮件发给{consentPrompt.local ? '本机上的' : '外部'}翻译服务</p>
+          <dl className="mt-2 grid grid-cols-[auto,1fr] gap-x-3 gap-y-1 text-xs leading-5">
+            <dt className="text-amber-900/60">接收方</dt><dd className="break-all font-mono" data-testid="translate-endpoint">{consentPrompt.endpoint}</dd>
+            <dt className="text-amber-900/60">发送内容</dt><dd>正文纯文本（无正文时为摘要），最多 {consentPrompt.max_chars.toLocaleString()} 个字符；以及目标语言。字段：{consentPrompt.fields.join('、')}</dd>
+          </dl>
+          <p className="mt-2 text-xs leading-5 text-amber-900/70">正文可能含有地址、签名或验证码。同意只对这个地址有效，网关换了翻译地址会再次询问。不同意则不发送任何内容。</p>
+          <div className="mt-3 flex gap-2">
+            <button type="button" onClick={acceptTranslateConsent} className="button-primary">同意并翻译</button>
+            <button type="button" onClick={() => setConsentPrompt(null)} className="button-secondary">不发送</button>
+          </div>
+        </div>}
         {translation && translation.id === message.id && <div className="mt-6 max-w-3xl rounded-card border border-pine/10 bg-sage/40 p-4">
           <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-[10px] font-bold uppercase tracking-[.18em] text-pine/50">译文 · 中文</span>

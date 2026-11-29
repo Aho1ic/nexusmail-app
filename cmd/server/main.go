@@ -166,6 +166,14 @@ func run(rootCtx context.Context) error {
 	// clients about ids they do not have and told v2 clients nothing.
 	tempReclaimer := tempmail.NewTenantReclaimer(repo, hub, tempmail.ReclaimerConfig{OwnerEvents: gatewayEvents})
 
+	// Secret webhook header values an older version left in plaintext actions_json
+	// are sealed before the engine can read a policy. A failure stops startup: the
+	// alternative is serving and backing up a database that still holds them.
+	if moved, err := tempmail.MovePlaintextHeaderSecrets(rootCtx, repo, box); err != nil {
+		return fmt.Errorf("seal webhook header secrets: %w", err)
+	} else if moved > 0 {
+		slog.Info("sealed plaintext webhook header secrets", "policies", moved)
+	}
 	policyEngine.Start(workerCtx)
 	// The engine's own workers exit on workerCtx, so join them through the same
 	// WaitGroup rather than a defer that would run before stopWorkers cancels the

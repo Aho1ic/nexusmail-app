@@ -52,6 +52,23 @@ struct ControlAccountDeletionTests {
         #expect(try #require(blank.requests.first).httpBody == nil)
     }
 
+    /// The receipt carries what happened to the Sign in with Apple authorization; an older server's receipt without
+    /// the field decodes to nil, and a value this build does not know is kept as not confirmed (R03).
+    @Test func theReceiptCarriesTheAppleRevocationOutcome() async throws {
+        let cases: [(String?, AppleRevocation?)] = [
+            ("revoked", .revoked), ("code_refused", .codeRefused), ("failed", .failed), ("no_code", .noCode),
+            ("not_configured", .notConfigured), ("later_value", .unknown("later_value")), (nil, nil),
+        ]
+        for (value, expected) in cases {
+            let field = value.map { #","apple_revocation":"\#($0)""# } ?? ""
+            let body = #"{"user_id":"usr_1","status":"revoking","access_revoked_at_ms":1,"purge_after_ms":2,"subscription_notice":"n"\#(field)}"#
+            let loader = StubLoader { _ in (202, body) }
+            let answer = try await ControlAuthClient(origin: origin, loader: loader).deleteAccount(tokens)
+            #expect(answer.appleRevocation == expected)
+            #expect((answer.appleRevocation?.isConfirmed ?? false) == (value == "revoked"))
+        }
+    }
+
     @Test func aRefusedDeletionKeepsTheControlPlanesStatusAndCode() async throws {
         let refusals: [(status: Int, body: String, code: PlatformErrorCode, requestId: String?)] = [
             (401, #"{"error":{"code":"token_expired","message":"the session is not valid","request_id":"r1"}}"#,

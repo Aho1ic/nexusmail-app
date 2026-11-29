@@ -46,11 +46,10 @@ type relayServer struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	// resolve, dial and proxied are the Mac's own network: its resolver, its mail path (the in-app proxy or a direct
-	// connection) and whether that path is a proxy. Tests replace them.
+	// resolve and dial are the Mac's own network: its resolver and its mail path (the in-app proxy or a direct
+	// connection). Both paths receive a checked address, never a name. Tests replace them.
 	resolve func(ctx context.Context, host string) ([]netip.Addr, error)
 	dial    func(ctx context.Context, address string) (net.Conn, error)
-	proxied func() bool
 
 	mu         sync.Mutex
 	key        []byte
@@ -128,7 +127,6 @@ func newRelayServer(listener net.Listener, key []byte) *relayServer {
 		dial: func(ctx context.Context, address string) (net.Conn, error) {
 			return mailDial(ctx, address, tcpConnectTimeout)
 		},
-		proxied: mailProxied,
 		key:     key,
 		conns:   map[net.Conn]struct{}{},
 		tunnels: map[net.Conn]string{},
@@ -339,10 +337,12 @@ func (s *relayServer) handshake(conn net.Conn) (relayRequest, bool) {
 	return request, true
 }
 
-// connect reaches an allowed target on the Mac's own path. A name is resolved here first: any address of it inside a
-// private or reserved range refuses the whole name. Dialled directly, the checked address is the one connected to,
-// so a second resolution cannot point somewhere else; through a proxy the name goes to the proxy, which resolves and
-// routes it (a name the Mac cannot resolve itself is still handed over).
+// connect reaches an allowed target on the Mac's own path. A name is resolved here, and any address of it inside a
+// private or reserved range refuses the whole name. The tunnel then goes to one of the checked addresses, directly or
+// through the in-app proxy alike: the proxy is handed the address, never the name, so a second resolution on the
+// proxy's side cannot point the tunnel somewhere this check did not see. The phone's TLS runs end to end inside the
+// tunnel and still verifies the certificate against the name it asked for; the Mac never terminates it. A name the
+// Mac cannot resolve is not connected at all, proxy or not: there is nothing to check it against.
 func (s *relayServer) connect(ctx context.Context, host string, port int) (net.Conn, byte) {
 	portText := strconv.Itoa(port)
 	if addr, err := netip.ParseAddr(host); err == nil {
@@ -357,13 +357,6 @@ func (s *relayServer) connect(ctx context.Context, host string, port int) (net.C
 		if !relayPublicAddress(addr, true) {
 			return nil, relayStatusNotAllowed
 		}
-	}
-	if s.proxied() {
-		conn, err := s.dial(ctx, net.JoinHostPort(host, portText))
-		if err != nil {
-			return nil, relayStatusUnreachable
-		}
-		return conn, relayStatusOK
 	}
 	if resolveErr != nil || len(addresses) == 0 {
 		return nil, relayStatusUnreachable

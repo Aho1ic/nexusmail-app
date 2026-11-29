@@ -178,3 +178,31 @@ func TestKeysParseFromEveryAcceptedEncoding(t *testing.T) {
 		}
 	}
 }
+
+// A session-bound token names the refresh lineage it was minted for, so the planes that verify it can tell a
+// revoked device's leftover token from a live one (review round 2, S01/S05).
+func TestASessionTokenCarriesItsSessionAndExpiry(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	token, err := SignSession(testKey, "user-1", "family-1", now, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	claims, err := Verify(testPublic(), token, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if claims.Subject != "user-1" || claims.Session != "family-1" {
+		t.Fatalf("claims = %+v, want user-1 / family-1", claims)
+	}
+	if claims.ExpiresAt != now.Add(10*time.Minute).Unix() {
+		t.Fatalf("expiry = %d", claims.ExpiresAt)
+	}
+	// A token signed without a session still verifies and says so with an empty session.
+	legacy, err := Sign(testKey, "user-1", now, 10*time.Minute)
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	if claims, err := Verify(testPublic(), legacy, now); err != nil || claims.Session != "" {
+		t.Fatalf("legacy claims = %+v, %v", claims, err)
+	}
+}

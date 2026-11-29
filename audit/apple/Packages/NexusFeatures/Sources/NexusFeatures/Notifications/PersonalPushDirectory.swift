@@ -78,15 +78,27 @@ public final class PersonalKeychainPushDirectory: PersonalPushDirectoryStore, Se
     }
 }
 
-/// The newest UID per account that the Notification Service Extension already announced, so the app does not announce
-/// the same mail again when it catches up on returning to the front. Kept in the app's keychain group like the
-/// directory: an account id and a UID, never mail content, and no App Group involved.
+/// The messages the Notification Service Extension already announced, per account, so the app does not announce the
+/// same mail again when it catches up on returning to the front, and the extension does not announce one mail twice.
+/// Kept in the app's keychain group like the directory: an account id and UIDs, never mail content, and no App Group
+/// involved.
+///
+/// A message is identified exactly (mailbox epoch and UID), not by a high-water mark: when several mails arrive close
+/// together, a mark at the newest one would have made every earlier, never-shown mail count as announced (D03).
 public final class PersonalPushAnnouncements: Sendable {
     public struct Mark: Codable, Sendable, Equatable {
         public let uidValidity: UInt32
+        /// The newest announced UID, kept for marks written before `recent` existed.
         public let uid: UInt32
-        public init(uidValidity: UInt32, uid: UInt32) { self.uidValidity = uidValidity; self.uid = uid }
+        /// The UIDs announced in this epoch, newest last, at most `recentLimit`. nil in a mark from an older build.
+        public var recent: [UInt32]?
+        public init(uidValidity: UInt32, uid: UInt32, recent: [UInt32]? = nil) {
+            self.uidValidity = uidValidity; self.uid = uid; self.recent = recent
+        }
     }
+
+    /// How many announced UIDs are remembered per account: far more than arrive within a code's lifetime.
+    public static let recentLimit = 64
 
     private let service: String
 
@@ -113,11 +125,10 @@ public final class PersonalPushAnnouncements: Sendable {
         return (try? JSONDecoder().decode([String: Mark].self, from: data)) ?? [:]
     }
 
-    /// Raises the account's mark; a lower UID in the same epoch never lowers it.
+    /// Adds one announced message to the account's mark. A new epoch starts the list over.
     public func record(accountID: String, _ mark: Mark) {
         var all = marks()
-        if let current = all[accountID], current.uidValidity == mark.uidValidity, current.uid >= mark.uid { return }
-        all[accountID] = mark
+        all[accountID] = Self.adding(mark, to: all[accountID])
         guard let data = try? JSONEncoder().encode(all) else { return }
         if SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
             var item = query
@@ -127,9 +138,21 @@ public final class PersonalPushAnnouncements: Sendable {
         }
     }
 
-    /// Whether the extension already announced this message.
+    /// The mark after announcing `mark.uid`.
+    public static func adding(_ mark: Mark, to current: Mark?) -> Mark {
+        guard let current, current.uidValidity == mark.uidValidity else {
+            return Mark(uidValidity: mark.uidValidity, uid: mark.uid, recent: [mark.uid])
+        }
+        var recent = (current.recent ?? []).filter { $0 != mark.uid } + [mark.uid]
+        if recent.count > recentLimit { recent.removeFirst(recent.count - recentLimit) }
+        return Mark(uidValidity: mark.uidValidity, uid: max(current.uid, mark.uid), recent: recent)
+    }
+
+    /// Whether the extension already announced this message. A mark from an older build has only its high-water UID,
+    /// which is read the old way.
     public static func announced(_ header: MessageHeaderDTO, uidValidity: UInt32, by mark: Mark?) -> Bool {
         guard let mark, mark.uidValidity == uidValidity else { return false }
+        if let recent = mark.recent { return recent.contains(header.uid) }
         return header.uid <= mark.uid
     }
 }

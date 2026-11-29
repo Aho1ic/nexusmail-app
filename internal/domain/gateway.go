@@ -174,4 +174,11 @@ type GatewayPrincipal struct {
 	Entitlement   EntitlementSnapshot `json:"entitlement"`
 	PolicyVersion string              `json:"policy_version"`
 	ServerTimeMs  int64               `json:"server_time_ms"`
+	// SessionID is the Control session the request's credential names (its sid), or "" when the credential names
+	// none (self-hosted, or a token minted before sessions were named). It is what ties a Live Activity and an
+	// event socket to the device that opened them, so ending the session ends them.
+	SessionID string `json:"-"`
+	// CredentialExpiresAtMs is when the request's credential expires, or 0 when it does not say. An event socket
+	// opened with it closes then, and the client reconnects with a fresh one.
+	CredentialExpiresAtMs int64 `json:"-"`
 }

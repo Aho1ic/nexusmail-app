@@ -263,6 +263,7 @@ func (pe *PolicyEngine) executePolicyActions(ctx context.Context, policy domain.
 			}
 			renderedBody := RenderTemplate(whCfg.Body, whCfg.BodyType, actCtx)
 			whCfg.Body = renderedBody
+			whCfg.Headers = resolveWebhookHeaders(whCfg.Headers, actSecrets)
 
 			secretVal := ""
 			if whCfg.Sign {

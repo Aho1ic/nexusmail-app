@@ -2,6 +2,9 @@ package gatewayv2
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/mail"
@@ -37,7 +40,10 @@ type LiveActivityState struct {
 }
 
 type liveActivity struct {
-	owner       string
+	owner string
+	// session is the Control session (the access token's sid) that registered the activity, or "" for a token
+	// minted before sessions were named. Ending that session ends the activity (review round 2, S02).
+	session     string
 	token       string
 	environment string
 	acceptUntil int64
@@ -47,10 +53,15 @@ type liveActivity struct {
 	timers      []*time.Timer
 }
 
-// LiveActivities is the in-memory registry of Live Activity tokens, by mailbox.
+// maxActivitiesPerMailbox bounds how many devices' activities one mailbox keeps: an account has at most a few
+// devices, and the bound keeps a client that registers new tokens in a loop from growing the registry.
+const maxActivitiesPerMailbox = 8
+
+// LiveActivities is the in-memory registry of Live Activity tokens, by mailbox and then by token, so each of an
+// account's devices showing the mailbox keeps its own activity.
 type LiveActivities struct {
 	mu      sync.Mutex
-	entries map[int64]*liveActivity
+	entries map[int64]map[string]*liveActivity
 	sender  LiveActivitySender
 	now     func() time.Time
 	// after schedules a timed push; replaced in tests.
@@ -65,19 +76,43 @@ func NewLiveActivities(sender LiveActivitySender, now func() time.Time) *LiveAct
 	if now == nil {
 		now = time.Now
 	}
-	return &LiveActivities{entries: map[int64]*liveActivity{}, sender: sender, now: now, after: time.AfterFunc}
+	return &LiveActivities{entries: map[int64]map[string]*liveActivity{}, sender: sender, now: now, after: time.AfterFunc}
 }
 
-// Register keeps the token for the mailbox (replacing an older one) with what the app shows now, and schedules the
-// pushes that recolour the island and end it.
+// Register keeps a token for the mailbox with no session named. It is RegisterFor with an empty session.
 func (l *LiveActivities) Register(mailbox domain.TenantMailbox, token, environment string, state LiveActivityState) {
+	l.RegisterFor(mailbox, "", token, environment, state)
+}
+
+// RegisterFor keeps the token for the mailbox (replacing an earlier registration of the same token) with what the
+// app shows now, and schedules the pushes that recolour the island and end it. session is the Control session the
+// request authenticated with; ending it ends this activity.
+func (l *LiveActivities) RegisterFor(mailbox domain.TenantMailbox, session, token, environment string, state LiveActivityState) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if old := l.entries[mailbox.ID]; old != nil {
+	tokens := l.entries[mailbox.ID]
+	if tokens == nil {
+		tokens = map[string]*liveActivity{}
+		l.entries[mailbox.ID] = tokens
+	}
+	if old := tokens[token]; old != nil {
 		stopAll(old.timers)
+		delete(tokens, token)
+	}
+	// The same session registering a new token for the mailbox has restarted its activity: the old one is gone.
+	if session != "" {
+		for other, entry := range tokens {
+			if entry.session == session && entry.owner == mailbox.OwnerID {
+				stopAll(entry.timers)
+				delete(tokens, other)
+			}
+		}
+	}
+	for len(tokens) >= maxActivitiesPerMailbox {
+		l.dropOldest(tokens)
 	}
 	entry := &liveActivity{
-		owner: mailbox.OwnerID, token: token, environment: environment, address: mailbox.Address,
+		owner: mailbox.OwnerID, session: session, token: token, environment: environment, address: mailbox.Address,
 		acceptUntil: mailbox.AcceptUntilMs, readUntil: mailbox.ReadUntilMs, state: state,
 	}
 	if state.MessageCount < mailbox.AcceptedMessageCount {
@@ -87,81 +122,180 @@ func (l *LiveActivities) Register(mailbox domain.TenantMailbox, token, environme
 	id := mailbox.ID
 	schedule := func(at int64, event string) {
 		if delay := time.UnixMilli(at).Sub(now); delay > 0 {
-			entry.timers = append(entry.timers, l.after(delay, func() { l.timed(id, event) }))
+			entry.timers = append(entry.timers, l.after(delay, func() { l.timed(id, entry, event) }))
 		}
 	}
 	schedule(mailbox.AcceptUntilMs-lastMinutes.Milliseconds(), "update")
 	schedule(mailbox.AcceptUntilMs, "update")
 	schedule(mailbox.ReadUntilMs, "end")
-	l.entries[id] = entry
+	tokens[token] = entry
 }
 
-// Unregister forgets the mailbox's token, if the owner registered it.
+// dropOldest forgets the registration whose timers were set first (the map has no order, so by read deadline,
+// then token, which is deterministic and good enough for a bound that real use never reaches).
+func (l *LiveActivities) dropOldest(tokens map[string]*liveActivity) {
+	var victim *liveActivity
+	for _, entry := range tokens {
+		if victim == nil || entry.readUntil < victim.readUntil ||
+			entry.readUntil == victim.readUntil && entry.token < victim.token {
+			victim = entry
+		}
+	}
+	if victim != nil {
+		stopAll(victim.timers)
+		delete(tokens, victim.token)
+	}
+}
+
+// Unregister forgets every token the owner registered for the mailbox.
 func (l *LiveActivities) Unregister(owner string, mailboxID int64) {
+	l.UnregisterSession(owner, mailboxID, "")
+}
+
+// UnregisterSession forgets the tokens one session of the owner registered for the mailbox; an empty session
+// (a token minted before sessions were named) forgets all of the owner's, as before.
+func (l *LiveActivities) UnregisterSession(owner string, mailboxID int64, session string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if entry := l.entries[mailboxID]; entry != nil && entry.owner == owner {
+	tokens := l.entries[mailboxID]
+	for token, entry := range tokens {
+		if entry.owner == owner && (session == "" || entry.session == session) {
+			stopAll(entry.timers)
+			delete(tokens, token)
+		}
+	}
+	l.pruneLocked(mailboxID)
+}
+
+// forget removes exactly this registration, if it is still the one held for its token. A late failure for an
+// older registration must not remove a newer one that reused the slot (review round 2, S02).
+func (l *LiveActivities) forget(mailboxID int64, entry *liveActivity) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	tokens := l.entries[mailboxID]
+	if tokens != nil && tokens[entry.token] == entry {
 		stopAll(entry.timers)
+		delete(tokens, entry.token)
+	}
+	l.pruneLocked(mailboxID)
+}
+
+func (l *LiveActivities) pruneLocked(mailboxID int64) {
+	if len(l.entries[mailboxID]) == 0 {
 		delete(l.entries, mailboxID)
 	}
 }
 
-// End ends the mailbox's activity now, for a mailbox the owner deleted: its timers stop, its token is
-// forgotten, and an end push with the sender and code cleared dismisses it at once. Without it a deleted
+// End ends the mailbox's activities now, for a mailbox the owner deleted: their timers stop, their tokens are
+// forgotten, and an end push with the sender and code cleared dismisses each at once. Without it a deleted
 // mailbox's code stayed on the Lock Screen until the read window would have closed.
 func (l *LiveActivities) End(owner string, mailboxID int64) {
-	l.mu.Lock()
-	entry := l.entries[mailboxID]
-	if entry == nil || entry.owner != owner {
-		l.mu.Unlock()
-		return
-	}
-	stopAll(entry.timers)
-	delete(l.entries, mailboxID)
-	snapshot := *entry
-	snapshot.state = LiveActivityState{MessageCount: entry.state.MessageCount}
-	snapshot.acceptUntil = l.now().UnixMilli()
-	snapshot.readUntil = snapshot.acceptUntil
-	l.mu.Unlock()
-	l.send(mailboxID, snapshot, l.payload(snapshot, "end", false), false)
+	l.endWhere(func(id int64, entry *liveActivity) bool { return id == mailboxID && entry.owner == owner })
 }
 
-// Arrived updates the island after a committed delivery: the count, the sender and, when the message carried one,
-// the code. A new code alerts; anything else is a quiet update.
+// EndSessions ends every activity the named sessions of the owner registered, for sessions Control ended (signed
+// out, device revoked or replaced). Each gets only the neutral end push — the count, never the sender or the code —
+// and no further update; the owner's other sessions keep theirs (review round 2, S02).
+func (l *LiveActivities) EndSessions(owner string, sessions []string) {
+	ended := make(map[string]bool, len(sessions))
+	for _, session := range sessions {
+		if session != "" {
+			ended[session] = true
+		}
+	}
+	if len(ended) == 0 {
+		return
+	}
+	l.endWhere(func(_ int64, entry *liveActivity) bool { return entry.owner == owner && ended[entry.session] })
+}
+
+// EndOwner ends every activity of an owner, for an account deleted at Control.
+func (l *LiveActivities) EndOwner(owner string) {
+	l.endWhere(func(_ int64, entry *liveActivity) bool { return entry.owner == owner })
+}
+
+// endWhere removes the matching registrations and sends each a neutral end push.
+func (l *LiveActivities) endWhere(match func(int64, *liveActivity) bool) {
+	type ending struct {
+		mailbox int64
+		entry   liveActivity
+	}
+	var endings []ending
+	l.mu.Lock()
+	nowMs := l.now().UnixMilli()
+	for mailboxID, tokens := range l.entries {
+		for token, entry := range tokens {
+			if !match(mailboxID, entry) {
+				continue
+			}
+			stopAll(entry.timers)
+			delete(tokens, token)
+			snapshot := *entry
+			snapshot.timers = nil
+			snapshot.state = LiveActivityState{MessageCount: entry.state.MessageCount}
+			snapshot.acceptUntil, snapshot.readUntil = nowMs, nowMs
+			endings = append(endings, ending{mailboxID, snapshot})
+		}
+		l.pruneLocked(mailboxID)
+	}
+	l.mu.Unlock()
+	for _, end := range endings {
+		l.send(end.mailbox, nil, end.entry, l.payload(end.entry, "end", false), false)
+	}
+}
+
+// Arrived updates the mailbox's islands after a committed delivery: the count, the sender and, when the message
+// carried one, the code. A new code alerts; anything else is a quiet update.
 func (l *LiveActivities) Arrived(mailbox domain.TenantMailbox, from, code string) {
+	type update struct {
+		entry   *liveActivity
+		state   liveActivity
+		urgent  bool
+		payload map[string]any
+	}
+	var updates []update
 	l.mu.Lock()
-	entry := l.entries[mailbox.ID]
-	if entry == nil {
-		l.mu.Unlock()
-		return
+	for _, entry := range l.entries[mailbox.ID] {
+		entry.state.MessageCount = max(entry.state.MessageCount+1, mailbox.AcceptedMessageCount)
+		entry.state.LatestSender = displayName(from)
+		urgent := code != "" && code != entry.state.Code
+		if code != "" {
+			entry.state.Code = code
+		}
+		snapshot := *entry
+		snapshot.timers = nil
+		updates = append(updates, update{entry: entry, state: snapshot, urgent: urgent})
 	}
-	entry.state.MessageCount = max(entry.state.MessageCount+1, mailbox.AcceptedMessageCount)
-	entry.state.LatestSender = displayName(from)
-	urgent := code != "" && code != entry.state.Code
-	if code != "" {
-		entry.state.Code = code
-	}
-	snapshot := *entry
 	l.mu.Unlock()
-	l.send(mailbox.ID, snapshot, l.payload(snapshot, "update", urgent), urgent)
+	for _, u := range updates {
+		l.send(mailbox.ID, u.entry, u.state, l.payload(u.state, "update", u.urgent), u.urgent)
+	}
 }
 
-func (l *LiveActivities) timed(mailboxID int64, event string) {
+func (l *LiveActivities) timed(mailboxID int64, entry *liveActivity, event string) {
 	l.mu.Lock()
-	entry := l.entries[mailboxID]
-	if entry == nil {
+	tokens := l.entries[mailboxID]
+	if tokens == nil || tokens[entry.token] != entry {
 		l.mu.Unlock()
 		return
 	}
 	snapshot := *entry
+	snapshot.timers = nil
 	if event == "end" {
-		delete(l.entries, mailboxID)
+		delete(tokens, entry.token)
+		l.pruneLocked(mailboxID)
 	}
 	l.mu.Unlock()
-	l.send(mailboxID, snapshot, l.payload(snapshot, event, false), false)
+	l.send(mailboxID, entry, snapshot, l.payload(snapshot, event, false), false)
 }
 
-func (l *LiveActivities) send(mailboxID int64, entry liveActivity, payload map[string]any, urgent bool) {
+// send pushes one payload. live is the registration the push is for, or nil for an end push whose registration is
+// already gone; a dead-token answer forgets that registration and no other.
+//
+// The log names the push by an id of its own, the mailbox and the error's class: never the error's text, which
+// for a transport failure is a url.Error quoting the request URL, and the URL's path is the activity's push token
+// (review round 2, S06).
+func (l *LiveActivities) send(mailboxID int64, live *liveActivity, entry liveActivity, payload map[string]any, urgent bool) {
 	if l.sender == nil {
 		return
 	}
@@ -171,14 +305,53 @@ func (l *LiveActivities) send(mailboxID int64, entry liveActivity, payload map[s
 		status, reason, err := l.sender.SendLiveActivity(ctx, entry.environment, entry.token, payload, urgent)
 		switch {
 		case err != nil:
-			slog.Warn("live activity push failed", "mailbox_id", mailboxID, "err", err)
+			slog.Warn("live activity push failed", "push_id", pushEventID(), "mailbox_id", mailboxID,
+				"error_class", pushErrorClass(err))
 		case status == http.StatusGone || reason == "BadDeviceToken" || reason == "Unregistered":
 			// The activity ended on the device; its token is of no further use.
-			l.Unregister(entry.owner, mailboxID)
+			if live != nil {
+				l.forget(mailboxID, live)
+			}
 		case status != http.StatusOK:
-			slog.Warn("live activity push refused", "mailbox_id", mailboxID, "status", status, "reason", reason)
+			slog.Warn("live activity push refused", "push_id", pushEventID(), "mailbox_id", mailboxID,
+				"status", status, "reason", safeReason(reason))
 		}
 	}()
+}
+
+// pushErrorClass names a push failure by kind, never by its text.
+func pushErrorClass(err error) string {
+	var timeout interface{ Timeout() bool }
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "transport"
+	}
+}
+
+// safeReason passes APNs's documented reasons (short CamelCase words) and nothing else.
+func safeReason(reason string) string {
+	if len(reason) > 40 {
+		return "other"
+	}
+	for _, r := range reason {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return "other"
+		}
+	}
+	return reason
+}
+
+// pushEventID names one push in the log, so a failure can be followed without the token that addressed it.
+func pushEventID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
 }
 
 // payload is the ActivityKit push: aps.content-state decodes into the app's ContentState, whose dates use
@@ -294,7 +467,7 @@ func (rt *Router) registerLiveActivity(c *gin.Context) {
 		fail(c, http.StatusGone, "content_expired", "mailbox content has expired")
 		return
 	}
-	rt.deps.LiveActivities.Register(mailbox, strings.ToLower(body.Token), body.Environment, LiveActivityState{
+	rt.deps.LiveActivities.RegisterFor(mailbox, principal.SessionID, strings.ToLower(body.Token), body.Environment, LiveActivityState{
 		MessageCount: body.MessageCount, LatestSender: truncateRunes(body.LatestSender, 60), Code: body.Code,
 	})
 	c.Status(http.StatusNoContent)
@@ -312,7 +485,7 @@ func (rt *Router) unregisterLiveActivity(c *gin.Context) {
 		return
 	}
 	if rt.deps.LiveActivities != nil {
-		rt.deps.LiveActivities.Unregister(principal.OwnerID, id)
+		rt.deps.LiveActivities.UnregisterSession(principal.OwnerID, id, principal.SessionID)
 	}
 	c.Status(http.StatusNoContent)
 }

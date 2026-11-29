@@ -5,23 +5,20 @@
 #
 #   gomobile requires golang.org/x/mobile in the module's dependency graph. The
 #   only ways to get it there also pull x/mobile's own dependency floors into
-#   go.mod, and the current floor on golang.org/x/text (v0.42.0) is above what
-#   this repository pins (v0.34.0). internal/mail -> go-message/charset ->
-#   x/text/encoding is on the message-decoding path, so letting that floor win
-#   would silently change charset handling for every inbound mail.
-#
-#   This script therefore: saves the pinned go.mod/go.sum, adds the mobile
+#   go.mod (golang.org/x/text v0.42.0, x/net v0.59.0, x/crypto v0.57.0 today).
+#   internal/mail -> go-message/charset -> x/text/encoding is on the
+#   message-decoding path, so the repository does not let a bind move those
+#   versions: this script saves the pinned go.mod/go.sum, adds the mobile
 #   dependency only for the duration of the bind, and restores the pins
 #   afterwards.
 #
-#   The pins do NOT reach the framework. `gomobile bind` compiles the bridge with
-#   the module graph go.mod holds at bind time, and that graph is the upgraded
-#   one: the XCFramework embeds whatever golang.org/x/text and golang.org/x/net
-#   versions x/mobile's floors selected, not the server's pins. So the bridge
-#   tests and the charset tests (internal/mail) are run again under the bind-time
-#   graph, after it is established and before anything is bound, and the
-#   versions that end up in the framework are printed. Testing only under the
-#   pinned graph would certify a dependency set the shipped library does not use.
+#   The pins currently sit at or above those floors, so the bind-time graph
+#   selects the same x/text and x/net as the server. That is a property of the
+#   current pins, not something the script relies on: `gomobile bind` compiles
+#   the bridge with whatever graph go.mod holds at bind time. So the bridge tests
+#   and the charset tests (internal/mail, including the charset corpus) run again
+#   under the bind-time graph, after it is established and before anything is
+#   bound, and the versions that end up in the framework are printed.
 #
 # Usage:
 #   scripts/build-apple-mailcore.sh            # normal build, pins preserved
@@ -38,6 +35,7 @@ IOS_MIN_VERSION="$(sed -n 's/^IOS_MIN_VERSION="\(.*\)"$/\1/p' "${REPO_ROOT}/scri
 IOS_MIN_VERSION="${IOS_MIN_VERSION:-18.0}"
 MACOS_MIN_VERSION="$(sed -n 's/^MACOS_MIN_VERSION="\(.*\)"$/\1/p' "${REPO_ROOT}/scripts/apple-toolchain.env")"
 MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-15.0}"
+GO_VERSION="$(sed -n 's/^GO_VERSION="\(.*\)"$/\1/p' "${REPO_ROOT}/scripts/apple-toolchain.env")"
 
 fail() { echo "error: $*" >&2; exit 1; }
 note() { echo "-- $*"; }
@@ -93,6 +91,13 @@ EOF
 fi
 echo "toolchain:  $(command -v gomobile)"
 echo "go:         $(go version)"
+# The framework links the Go standard library in, so the toolchain decides which
+# stdlib fixes ship. go.mod's toolchain line makes GOTOOLCHAIN=auto fetch it; a
+# GOTOOLCHAIN=local override with an older Go would otherwise bind silently.
+ACTUAL_GO="$(cd "${REPO_ROOT}" && go env GOVERSION)"
+if [[ -n "${GO_VERSION}" && "${ACTUAL_GO}" != "${GO_VERSION}" ]]; then
+  fail "go is ${ACTUAL_GO}, scripts/apple-toolchain.env pins ${GO_VERSION}"
+fi
 echo "xcode:      $(xcodebuild -version | head -1)"
 
 note "verifying the bridge package builds for the host"

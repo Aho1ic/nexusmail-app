@@ -7,8 +7,13 @@ services:
     image: nexusmail:local
     restart: unless-stopped
     init: true
+    # Published on loopback only by default: the web UI and the login endpoint
+    # speak plain HTTP, so reaching them across a network needs a TLS reverse
+    # proxy in front (see README, "网络访问"). Set NEXUSMAIL_PUBLISH_ADDR=0.0.0.0
+    # only when something else already provides that, e.g. a proxy container on
+    # the same host network or a firewall-restricted private link.
     ports:
-      - "13737:8080"
+      - "${NEXUSMAIL_PUBLISH_ADDR:-127.0.0.1}:13737:8080"
     environment:
       NEXUSMAIL_LISTEN_ADDR: ":8080"
       NEXUSMAIL_DATA_DIR: /data

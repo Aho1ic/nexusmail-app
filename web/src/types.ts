@@ -83,6 +83,14 @@ export type TempAttachment = {
   content_id?: string;
 }
 
+// Who receives a message when the user asks for a translation, and what is
+// sent. endpoint_id binds consent to this endpoint: the translate call must
+// echo it, and a changed endpoint has a different id.
+export type TranslateDisclosure = {
+  configured: boolean; endpoint?: string; host?: string; endpoint_id?: string;
+  local: boolean; fields: string[]; max_chars: number;
+}
+
 export type GatewayConfig = {
   mx_host: string; server_ips: string[]; inbound_configured: boolean;
   lmtp_enabled: boolean; default_ttl_minutes: number; extend_step_minutes: number;
@@ -96,10 +104,17 @@ export type PolicyAction = {
   id: string; type: 'webhook' | 'telegram' | 'forward';
   config: Record<string, unknown>;
 }
+// A webhook header marked secret is stored sealed: actions_json keeps its key with
+// an empty value, and the value goes in (or comes from) header_secrets. An empty
+// string clears that one secret; an omitted key keeps it. No response carries it.
+export type WebhookHeader = { key: string; value: string; secret?: boolean }
+export type PolicyActionSecrets = {
+  webhook_secret?: string; bot_token?: string; header_secrets?: Record<string, string>;
+}
 export type MailPolicyInput = {
   name: string; enabled: boolean; condition_mode: 'all' | 'any';
   conditions_json: PolicyCondition[]; actions_json: PolicyAction[];
-  stop_on_match: boolean; secrets?: Record<string, Record<string, string>>;
+  stop_on_match: boolean; secrets?: Record<string, PolicyActionSecrets>;
 }
 export type MailPolicy = {
   id: number; name: string; enabled: boolean; position: number;

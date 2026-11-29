@@ -229,6 +229,11 @@ paths:
       description: >
         Kept in memory until the mailbox's read window closes; register again after an app launch. The push carries
         the counts, the latest sender's name and the newest code. 501 when the gateway has no APNs key.
+        Each device's activity is kept on its own, tied to the Control session of the access token that registered
+        it: when that session ends (signed out, device revoked or retired), the activity gets one end push with the
+        sender and code cleared and no further update, while the account's other devices keep theirs. DELETE forgets
+        the activities the calling session registered. A session Control has ended is refused with 401 for the rest
+        of its tokens' lifetime.
       parameters:
         - name: id
           in: path
@@ -406,6 +411,10 @@ paths:
         `data.mailbox_id` and `data.message_id`; `TEMP_MAILBOX_UPDATED` carries
         `data.mailbox_id` and `data.change` (`created`, `deleted` or `extended`) and tells
         the owner's other devices to re-read the mailbox list. Neither carries content.
+        On the official deployment the socket lives no longer than the access token it was
+        opened with, and no longer than that token's session: it closes with status 1008 when
+        the token expires or Control ends the session, and the client reconnects with a fresh
+        token.
       parameters:
         - name: Upgrade
           in: header
