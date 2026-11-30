@@ -2,6 +2,8 @@ package http
 
 import (
 	"crypto/subtle"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,8 +45,20 @@ func (s *Server) authenticate() gin.HandlerFunc {
 		}
 		requireCSRF := c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.Method != http.MethodOptions
 		valid, err := s.sessions.Validate(c.Request.Context(), token, c.GetHeader("X-CSRF-Token"), requireCSRF)
-		if err != nil || !valid {
-			fail(c, http.StatusUnauthorized, "unauthorized", "invalid session or CSRF token", nil)
+		switch {
+		case errors.Is(err, sessionservice.ErrCSRFMismatch):
+			// The session is alive; only this request's token is wrong. 401 told a signing-out client the session
+			// was gone while the cookie still worked (review round 3, S13).
+			fail(c, http.StatusForbidden, "csrf_mismatch", "the CSRF token does not match this session", nil)
+			c.Abort()
+			return
+		case err != nil:
+			slog.Warn("validate web session", "request_id", c.GetString("request_id"), "error", err)
+			fail(c, http.StatusServiceUnavailable, "session_check_failed", "the session could not be checked; retry", nil)
+			c.Abort()
+			return
+		case !valid:
+			fail(c, http.StatusUnauthorized, "unauthorized", "invalid session", nil)
 			c.Abort()
 			return
 		}

@@ -1,7 +1,9 @@
 package http
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -25,16 +27,23 @@ func (s *Server) createSession(c *gin.Context) {
 		fail(c, http.StatusRequestEntityTooLarge, "payload_too_large", "login request is too large", nil)
 		return
 	}
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, loginBodyLimit)
-	var input struct {
-		APIKey string `json:"api_key" binding:"required"`
-	}
-	if err := c.ShouldBindJSON(&input); err != nil {
+	// The whole body is read within the limit before it is decoded. A streaming decoder stops after the first JSON
+	// value, so a body whose first value was complete never read the rest, and an oversized one was accepted
+	// rather than answered 413 (review round 3, S12). Unmarshal also refuses anything after that value.
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, loginBodyLimit))
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			fail(c, http.StatusRequestEntityTooLarge, "payload_too_large", "login request is too large", nil)
 			return
 		}
+		fail(c, 400, "invalid_request", "api_key is required", nil)
+		return
+	}
+	var input struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(body, &input); err != nil || input.APIKey == "" {
 		fail(c, 400, "invalid_request", "api_key is required", nil)
 		return
 	}

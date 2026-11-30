@@ -44,6 +44,11 @@ note() { echo "-- $*"; }
 # gomobile silently defaults the macOS target to the SDK version, so a missing
 # flag produces a framework that looks fine and cannot be linked by an app
 # supporting macOS 15. Checking the binary is the only reliable signal.
+#
+# The minimum must equal the product's: a higher one is that failure (the app
+# would require a newer system than it promises), and a lower one means the
+# flag did not reach the build either. Until review round 3 (N02) this only
+# refused a lower value, so the case it was written for passed.
 verify_deployment_target() {
   local framework="$1" target="$2" binary dump minos expected
   binary="$(find "${framework}" -type f -path "*/MailCore.framework/*" -name MailCore -print -quit)"
@@ -56,10 +61,10 @@ verify_deployment_target() {
   [[ -n "${minos}" ]] || fail "cannot read the minimum OS version from ${binary}"
   expected="${MACOS_MIN_VERSION}"
   [[ "${target}" == "ios" ]] && expected="${IOS_MIN_VERSION}"
-  echo "   deployment target: ${minos} (required >= ${expected})"
+  echo "   deployment target: ${minos} (required: ${expected})"
   awk -v have="${minos}" -v want="${expected}" 'BEGIN {
     split(have, h, "."); split(want, w, ".");
-    if (h[1] + 0 < w[1] + 0 || (h[1] + 0 == w[1] + 0 && h[2] + 0 < w[2] + 0)) exit 1;
+    if (h[1] + 0 != w[1] + 0 || h[2] + 0 != w[2] + 0) exit 1;
   }' || fail "${target} framework requires ${minos} but the product supports ${expected}"
 }
 

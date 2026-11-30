@@ -183,7 +183,8 @@ paths:
                     Optional. The token is filed under the device of the session the access token names, never
                     under a device the body claims; a device_id other than that one is refused with 403
                     device_mismatch. An access token that names no session is answered 401 token_expired, and a
-                    refresh mints one that does.
+                    refresh mints one that does. A session signed out or revoked while the request was in flight
+                    is answered 401 session_revoked and nothing is stored.
       responses:
         '201': { description: Push token registered }
         '400': { $ref: '#/components/responses/Error' }

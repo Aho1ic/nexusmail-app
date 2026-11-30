@@ -94,9 +94,9 @@ func (s *OfficialPrincipalSource) PrincipalForRequest(c *gin.Context) (string, e
 		// legitimate client nothing it can act on beyond re-authenticating.
 		return "", err
 	}
-	if s.Revoked != nil && s.Revoked.Revoked(claims.Session) {
-		// Control has said this session ended (signed out, device revoked). The token is still inside its
-		// clock, and this is what stops it acting here for the rest of it.
+	if s.Revoked != nil && s.Revoked.Ended(claims.Subject, claims.Session) {
+		// Control has said this session ended (signed out, device revoked) or the account was deleted. The token
+		// is still inside its clock, and this is what stops it acting here for the rest of it.
 		return "", ErrSessionEnded
 	}
 	c.Set(credentialKey, credential{session: claims.Session, expiresAtMs: claims.ExpiresAt * 1000})

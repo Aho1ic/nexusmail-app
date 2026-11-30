@@ -4,9 +4,11 @@ package http
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"nexusmail/internal/platform/cryptobox"
+	"nexusmail/internal/service/tempmail"
 )
 
 func TestMergeSealedSecretsKeepsOmittedAndClearsEmpty(t *testing.T) {
@@ -47,29 +49,18 @@ func TestMergeSealedSecretsKeepsOmittedAndClearsEmpty(t *testing.T) {
 	}
 }
 
-func TestMergeSealedSecretsOnUnreadableStoredBlob(t *testing.T) {
+// Review round 3, S11: a stored blob that does not open is not replaced. Starting the merge from an empty map
+// sealed only the incoming values over every other secret the policy had, for good, when the key was only
+// misconfigured for a while.
+func TestMergeSealedSecretsRefusesAnUnreadableStoredBlob(t *testing.T) {
 	box, err := cryptobox.New(make([]byte, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Ciphertext from another key/garbage: the merge starts from an empty map
-	// rather than failing the whole PATCH, because the incoming values are all
-	// the client can ever re-supply.
 	merged, err := mergeSealedSecrets(box, []byte("not-a-sealed-envelope"), map[string]any{
 		"act-1": map[string]any{"bot_token": "fresh"},
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain, err := box.Open(merged)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var result map[string]map[string]string
-	if err := json.Unmarshal(plain, &result); err != nil {
-		t.Fatal(err)
-	}
-	if result["act-1"]["bot_token"] != "fresh" {
-		t.Fatalf("incoming secrets must survive an unreadable stored blob: %+v", result)
+	if !errors.Is(err, tempmail.ErrPolicySecretsUnreadable) || merged != nil {
+		t.Fatalf("merge over an unreadable blob = %v, %v; want ErrPolicySecretsUnreadable and nothing", merged, err)
 	}
 }

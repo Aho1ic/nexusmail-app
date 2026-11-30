@@ -123,6 +123,40 @@ describe('translation consent', () => {
     expect(onNotice).not.toHaveBeenCalledWith(expect.stringContaining('翻译失败'))
   })
 
+  // Review round 3, A01: on a narrow screen "back" hides the reader without unmounting it.
+  it('cancels a translation in flight when the person goes back to the list', async () => {
+    localStorage.setItem('nexusmail.translate-consent', 'endpoint-1')
+    let signal: AbortSignal | undefined
+    translateReply = init => new Promise((_, reject) => {
+      signal = init.signal ?? undefined
+      signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))
+    })
+    mount()
+    await clickTranslate()
+    await waitFor(() => expect(signal).toBeDefined())
+    fireEvent.click(screen.getByRole('button', { name: '返回列表' }))
+    expect(signal?.aborted).toBe(true)
+  })
+
+  it('does not start a translation for a message left while its disclosure was loading', async () => {
+    localStorage.setItem('nexusmail.translate-consent', 'endpoint-1')
+    let releaseDisclosure: () => void = () => {}
+    vi.mocked(fetch).mockImplementation(async (path: string | URL | Request, init: RequestInit = {}) => {
+      if (path === '/api/v1/translate/disclosure') {
+        await new Promise<void>(resolve => { releaseDisclosure = resolve })
+        return json(current)
+      }
+      if (String(path).endsWith('/translate')) { translateCalls.push(init); return translateReply(init) }
+      return json({}, 404)
+    })
+    mount()
+    await clickTranslate()
+    fireEvent.click(screen.getByRole('button', { name: '返回列表' }))
+    releaseDisclosure()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(translateCalls).toHaveLength(0)
+  })
+
   it('sends nothing when no endpoint is configured', async () => {
     current = { configured: false, local: false, fields: ['text', 'target_lang'], max_chars: 12000 } as unknown as typeof current
     const { onNotice } = mount()

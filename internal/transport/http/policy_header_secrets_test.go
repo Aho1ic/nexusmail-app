@@ -186,3 +186,48 @@ func TestPolicyResponseHidesLegacyInlineHeaderValue(t *testing.T) {
 func legacyPolicy(actions string) domain.MailPolicy {
 	return domain.MailPolicy{Name: "legacy", Enabled: true, ConditionMode: "all", ConditionsJSON: "[]", ActionsJSON: actions}
 }
+
+// Review round 3, S11: a policy whose sealed secrets do not open with this deployment's key keeps its ciphertext. A
+// rename does not touch it; a write that would reseal is refused with a stable code and changes nothing.
+func TestAnUnreadableSecretsBlobIsNeverSealedOver(t *testing.T) {
+	f := setupGateway(t)
+	legacy := legacyPolicy(`[{"id":"hook-1","type":"webhook","config":{"url":"https://hooks.example.test/in"}}]`)
+	legacy.SecretsCiphertext = []byte("sealed-with-another-key")
+	if err := f.repo.CreateMailPolicy(context.Background(), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/api/v1/gateway/policies/%d", legacy.ID)
+	stored, err := f.repo.GetMailPolicy(context.Background(), legacy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rename := jsonRequest(t, http.MethodPatch, path, map[string]any{"name": "renamed"})
+	rename.Header.Set("If-Match", strconv.Itoa(stored.Revision))
+	if response := f.doRaw(rename); response.Code != http.StatusOK {
+		t.Fatalf("rename = %d: %s", response.Code, response.Body.String())
+	}
+	stored, err = f.repo.GetMailPolicy(context.Background(), legacy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Name != "renamed" || string(stored.SecretsCiphertext) != "sealed-with-another-key" {
+		t.Fatalf("after a rename: name %q, ciphertext %q", stored.Name, stored.SecretsCiphertext)
+	}
+
+	reseal := jsonRequest(t, http.MethodPatch, path, map[string]any{
+		"secrets": map[string]any{"hook-1": map[string]any{"webhook_secret": "fresh"}},
+	})
+	reseal.Header.Set("If-Match", strconv.Itoa(stored.Revision))
+	response := f.doRaw(reseal)
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "policy_secrets_unreadable") {
+		t.Fatalf("reseal = %d: %s", response.Code, response.Body.String())
+	}
+	after, err := f.repo.GetMailPolicy(context.Background(), legacy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after.SecretsCiphertext) != "sealed-with-another-key" || after.Revision != stored.Revision {
+		t.Fatalf("a refused write changed the policy: revision %d -> %d, ciphertext %q", stored.Revision, after.Revision, after.SecretsCiphertext)
+	}
+}

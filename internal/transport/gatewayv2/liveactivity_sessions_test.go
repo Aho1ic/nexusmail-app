@@ -54,8 +54,8 @@ func TestEndingASessionEndsOnlyItsLiveActivity(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	live, sender := newSessionLive(now)
 	mailbox := testMailbox(now)
-	live.RegisterFor(mailbox, "session-a", tokenA, "production", LiveActivityState{})
-	live.RegisterFor(mailbox, "session-b", tokenB, "production", LiveActivityState{})
+	live.RegisterFor(mailbox, LiveActivityCredential{Session: "session-a"}, tokenA, "production", LiveActivityState{})
+	live.RegisterFor(mailbox, LiveActivityCredential{Session: "session-b"}, tokenB, "production", LiveActivityState{})
 
 	mailbox.AcceptedMessageCount = 1
 	live.Arrived(mailbox, `"Bank" <noreply@bank.example>`, "111111")
@@ -90,7 +90,7 @@ func TestEndingAnotherOwnersSessionEndsNothing(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	live, sender := newSessionLive(now)
 	mailbox := testMailbox(now)
-	live.RegisterFor(mailbox, "session-a", tokenA, "production", LiveActivityState{})
+	live.RegisterFor(mailbox, LiveActivityCredential{Session: "session-a"}, tokenA, "production", LiveActivityState{})
 	live.EndSessions("someone-else", []string{"session-a"})
 	live.EndSessions("owner", []string{""})
 	time.Sleep(50 * time.Millisecond)
@@ -106,13 +106,13 @@ func TestALateFailureForAnOldRegistrationKeepsTheNewOne(t *testing.T) {
 	live := NewLiveActivities(sender, func() time.Time { return now })
 	live.after = func(time.Duration, func()) *time.Timer { return time.NewTimer(time.Hour) }
 	mailbox := testMailbox(now)
-	live.RegisterFor(mailbox, "session-a", tokenA, "production", LiveActivityState{})
+	live.RegisterFor(mailbox, LiveActivityCredential{Session: "session-a"}, tokenA, "production", LiveActivityState{})
 
 	// A push for the first registration is in flight, and will come back 410.
 	live.Arrived(mailbox, "x@example.com", "")
 	<-sender.started
 	// The app restarts its activity with the same token before the answer arrives.
-	live.RegisterFor(mailbox, "session-a", tokenA, "production", LiveActivityState{})
+	live.RegisterFor(mailbox, LiveActivityCredential{Session: "session-a"}, tokenA, "production", LiveActivityState{})
 	close(release)
 	time.Sleep(100 * time.Millisecond)
 
@@ -149,7 +149,7 @@ func TestALiveActivityTransportFailureLogsNoToken(t *testing.T) {
 	live := NewLiveActivities(failing, func() time.Time { return now })
 	live.after = func(time.Duration, func()) *time.Timer { return time.NewTimer(time.Hour) }
 	mailbox := testMailbox(now)
-	live.RegisterFor(mailbox, "session-a", tokenA, "production", LiveActivityState{})
+	live.RegisterFor(mailbox, LiveActivityCredential{Session: "session-a"}, tokenA, "production", LiveActivityState{})
 	live.Arrived(mailbox, `"Bank" <noreply@bank.example>`, "123456")
 	<-failing.done
 	time.Sleep(50 * time.Millisecond)

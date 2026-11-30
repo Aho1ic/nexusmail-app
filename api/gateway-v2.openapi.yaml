@@ -232,8 +232,10 @@ paths:
         Each device's activity is kept on its own, tied to the Control session of the access token that registered
         it: when that session ends (signed out, device revoked or retired), the activity gets one end push with the
         sender and code cleared and no further update, while the account's other devices keep theirs. DELETE forgets
-        the activities the calling session registered. A session Control has ended is refused with 401 for the rest
-        of its tokens' lifetime.
+        the activities the calling session registered. A session Control has ended, or an account it deleted, is
+        refused with 401 for the rest of its tokens' lifetime. An access token minted before this gateway started is
+        also refused with 401 authentication_required, since a session that ended while the gateway was down cannot be
+        told apart; the client refreshes at Control and registers again.
       parameters:
         - name: id
           in: path

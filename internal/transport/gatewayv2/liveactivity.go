@@ -66,6 +66,29 @@ type LiveActivities struct {
 	now     func() time.Time
 	// after schedules a timed push; replaced in tests.
 	after func(d time.Duration, f func()) *time.Timer
+	// revoked, when set, refuses a registration from a session Control ended, from a deleted account, or with a
+	// credential minted before this gateway started (review round 3, S02). It is consulted under mu, the lock
+	// EndSessions and EndOwner take after recording the revocation, so a registration cannot slip in between the
+	// check and the end.
+	revoked *SessionRevocations
+}
+
+// LiveActivityCredential is what a registration was authenticated with: the Control session and when the access
+// token expires. A self-hosted gateway has neither.
+type LiveActivityCredential struct {
+	Session     string
+	ExpiresAtMs int64
+}
+
+// ErrCredentialPredatesGateway is a credential minted before this gateway started. A revocation of its session may
+// have been sent while the gateway was down; a refreshed credential settles it at Control.
+var ErrCredentialPredatesGateway = errors.New("the credential was minted before this gateway started")
+
+// RefuseEnded makes registrations consult the revocation set. The gateway wires it once at start, before serving.
+func (l *LiveActivities) RefuseEnded(revoked *SessionRevocations) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.revoked = revoked
 }
 
 // lastMinutes is when the island turns amber before the mailbox stops receiving (ActivityTint.lastMinutes).
@@ -79,17 +102,27 @@ func NewLiveActivities(sender LiveActivitySender, now func() time.Time) *LiveAct
 	return &LiveActivities{entries: map[int64]map[string]*liveActivity{}, sender: sender, now: now, after: time.AfterFunc}
 }
 
-// Register keeps a token for the mailbox with no session named. It is RegisterFor with an empty session.
-func (l *LiveActivities) Register(mailbox domain.TenantMailbox, token, environment string, state LiveActivityState) {
-	l.RegisterFor(mailbox, "", token, environment, state)
+// Register keeps a token for the mailbox with no session named. It is RegisterFor with an empty credential.
+func (l *LiveActivities) Register(mailbox domain.TenantMailbox, token, environment string, state LiveActivityState) error {
+	return l.RegisterFor(mailbox, LiveActivityCredential{}, token, environment, state)
 }
 
 // RegisterFor keeps the token for the mailbox (replacing an earlier registration of the same token) with what the
-// app shows now, and schedules the pushes that recolour the island and end it. session is the Control session the
-// request authenticated with; ending it ends this activity.
-func (l *LiveActivities) RegisterFor(mailbox domain.TenantMailbox, session, token, environment string, state LiveActivityState) {
+// app shows now, and schedules the pushes that recolour the island and end it. credential.Session is the Control
+// session the request authenticated with; ending it ends this activity. It returns ErrSessionEnded or
+// ErrCredentialPredatesGateway, and registers nothing, when the revocation set refuses the credential.
+func (l *LiveActivities) RegisterFor(mailbox domain.TenantMailbox, credential LiveActivityCredential, token, environment string, state LiveActivityState) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.revoked != nil {
+		if l.revoked.Ended(mailbox.OwnerID, credential.Session) {
+			return ErrSessionEnded
+		}
+		if l.revoked.MintedBeforeStart(credential.ExpiresAtMs) {
+			return ErrCredentialPredatesGateway
+		}
+	}
+	session := credential.Session
 	tokens := l.entries[mailbox.ID]
 	if tokens == nil {
 		tokens = map[string]*liveActivity{}
@@ -129,6 +162,7 @@ func (l *LiveActivities) RegisterFor(mailbox domain.TenantMailbox, session, toke
 	schedule(mailbox.AcceptUntilMs, "update")
 	schedule(mailbox.ReadUntilMs, "end")
 	tokens[token] = entry
+	return nil
 }
 
 // dropOldest forgets the registration whose timers were set first (the map has no order, so by read deadline,
@@ -467,9 +501,15 @@ func (rt *Router) registerLiveActivity(c *gin.Context) {
 		fail(c, http.StatusGone, "content_expired", "mailbox content has expired")
 		return
 	}
-	rt.deps.LiveActivities.RegisterFor(mailbox, principal.SessionID, strings.ToLower(body.Token), body.Environment, LiveActivityState{
+	credential := LiveActivityCredential{Session: principal.SessionID, ExpiresAtMs: principal.CredentialExpiresAtMs}
+	if err := rt.deps.LiveActivities.RegisterFor(mailbox, credential, strings.ToLower(body.Token), body.Environment, LiveActivityState{
 		MessageCount: body.MessageCount, LatestSender: truncateRunes(body.LatestSender, 60), Code: body.Code,
-	})
+	}); err != nil {
+		// The client refreshes at Control and retries once: a live session gets a credential minted after this
+		// gateway started, and an ended one is refused there.
+		fail(c, http.StatusUnauthorized, "authentication_required", "authentication required")
+		return
+	}
 	c.Status(http.StatusNoContent)
 }
 
