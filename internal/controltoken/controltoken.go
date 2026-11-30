@@ -47,6 +47,11 @@ var (
 	ErrInvalidKey = errors.New("control token key is not a valid Ed25519 key")
 )
 
+// AccessTokenTTL is how long an access token Control mints stays valid. It is defined here because the Gateway
+// reasons about it too: a token is at most this old, so one that expires less than this long after the Gateway
+// started was minted before it started (review round 3, S02).
+const AccessTokenTTL = 10 * time.Minute
+
 // Claims is what a token asserts. Only the fields the Gateway needs are modelled: a verifier
 // that parsed every field Control writes would depend on details it does not use, and a future
 // added claim would then look like a compatibility risk rather than an addition.

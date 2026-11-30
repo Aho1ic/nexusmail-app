@@ -10,6 +10,7 @@ import { Brand } from './shared'
 const logoutNotices: Record<LogoutOutcome, string> = {
   revoked: '已退出，服务器上的会话已撤销。',
   locked: '已在本机锁定，但服务器上的会话尚未撤销。恢复连接后会自动重试；在此之前，该会话的 Cookie 仍然有效。',
+  unverified: '已在本机退出，但服务器没能确认这次退出（这个页面的会话校验已过期）。服务器上的会话会在空闲期满后自行失效；要立即撤销所有会话，请轮换 API Key。',
 }
 
 export function Login({ onAuthenticated, logoutOutcome = null }: { onAuthenticated: () => void; logoutOutcome?: LogoutOutcome | null }) {
@@ -52,7 +53,7 @@ export function Login({ onAuthenticated, logoutOutcome = null }: { onAuthenticat
       <input id="api-key" autoFocus type="password" value={key} onChange={event => setKey(event.target.value)} className="input mt-2" placeholder="至少 32 个字符" />
       {/* role="alert" so the reason a sign-in was refused is announced, matching
           MailboxNav, SettingsDialog and AccountDialog. */}
-      {logout && <p role="status" data-logout={logout} className={`mt-4 text-sm leading-6 ${logout === 'locked' ? 'text-amber-700' : 'text-black/55'}`}>{logoutNotices[logout]}</p>}
+      {logout && <p role="status" data-logout={logout} className={`mt-4 text-sm leading-6 ${logout !== 'revoked' ? 'text-amber-700' : 'text-black/55'}`}>{logoutNotices[logout]}</p>}
       {error && <p role="alert" className="mt-3 text-sm text-red-600">{error}</p>}
       <button disabled={busy || key.length < 32} className="button-primary mt-6 w-full">{busy ? <LoaderCircle className="animate-spin" size={18} /> : '进入 NexusMail'}</button>
     </form>

@@ -42,6 +42,9 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   // to this endpoint. Nothing is sent while it is open, or after "不发送".
   const [consentPrompt, setConsentPrompt] = useState<TranslateDisclosure | null>(null)
   const translateAbort = useRef<AbortController | null>(null)
+  // Bumped whenever the person leaves the message or the reader, so a translation whose disclosure was still loading
+  // does not start for the mail they left (review round 3, A01).
+  const translateGeneration = useRef(0)
   const menuRef = useRef<HTMLDivElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
   // Remote images are re-blocked per message unless the setting opts in, so
@@ -50,7 +53,16 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   useEffect(() => { setMenuOpen(false); setTranslation(null); setTranslating(false); setConsentPrompt(null) }, [message.id])
   // Leaving the message (or the reader) cancels a translation in flight: the
   // fetch is aborted, and the server cancels its request to the translator.
-  useEffect(() => () => { translateAbort.current?.abort(); translateAbort.current = null }, [message.id])
+  useEffect(() => () => { translateGeneration.current++; translateAbort.current?.abort(); translateAbort.current = null }, [message.id])
+  // On a narrow screen "back" only hides the reader, which stays mounted: leaving it cancels like leaving the message.
+  function leaveReader() {
+    translateGeneration.current++
+    translateAbort.current?.abort()
+    translateAbort.current = null
+    setTranslating(false)
+    setConsentPrompt(null)
+    onBack()
+  }
   useEffect(() => {
     if (!menuOpen) {
       moreButtonRef.current?.focus()
@@ -159,14 +171,17 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   async function handleTranslate() {
     setMenuOpen(false)
     if (translating) return
+    const generation = translateGeneration.current
+    const messageID = message.id
     let disclosure: TranslateDisclosure
     try { disclosure = await api.translateDisclosure() } catch (err) { onNotice(`翻译失败：${messageOf(err)}`); return }
+    if (generation !== translateGeneration.current) return
     if (!disclosure.configured || !disclosure.endpoint_id) {
       onNotice('未配置翻译服务：请在网关设置 NEXUSMAIL_TRANSLATE_URL')
       return
     }
     if (!translateConsentFor(disclosure.endpoint_id)) { setConsentPrompt(disclosure); return }
-    await runTranslate(disclosure.endpoint_id)
+    await runTranslate(disclosure.endpoint_id, messageID)
   }
   async function acceptTranslateConsent() {
     const disclosure = consentPrompt
@@ -175,8 +190,7 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
     grantTranslateConsent(disclosure.endpoint_id)
     await runTranslate(disclosure.endpoint_id)
   }
-  async function runTranslate(endpointID: string) {
-    const messageID = message.id
+  async function runTranslate(endpointID: string, messageID = message.id) {
     translateAbort.current?.abort()
     const controller = new AbortController()
     translateAbort.current = controller
@@ -209,7 +223,7 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
     {/* pb is tighter than pt so the divider sits closer to the toolbar, and the
         menu's top-full lands on that border rather than floating above it. */}
     <header ref={menuRef} className="relative flex items-center justify-between border-b border-black/10 px-5 pb-2 pt-3.5">
-      <button onClick={onBack} aria-label="返回列表" className="md:hidden icon-button"><ChevronDown className="rotate-90" size={19} /></button>
+      <button onClick={leaveReader} aria-label="返回列表" className="md:hidden icon-button"><ChevronDown className="rotate-90" size={19} /></button>
       <div className="flex gap-1">
         <button onClick={onArchive} className="icon-button" title="归档 (e)"><Archive size={18} /></button>
         <button onClick={onStar} className="icon-button" title="星标"><Star size={18} className={message.is_starred ? 'fill-amber-400 text-amber-400' : ''} /></button>

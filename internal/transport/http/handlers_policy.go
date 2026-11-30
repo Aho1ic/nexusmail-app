@@ -226,12 +226,16 @@ func (s *Server) patchGatewayPolicy(c *gin.Context) {
 		existing.StopOnMatch = *req.StopOnMatch
 	}
 
-	acts, sealed, ok := s.sealPolicySecrets(c, existing.SecretsCiphertext, existing.ActionsJSON, req.Secrets)
-	if !ok {
-		return
+	// Neither the actions nor the secrets changed (a rename, a toggle): the stored actions and ciphertext stay
+	// byte for byte, and are not even opened (review round 3, S11).
+	if len(req.ActionsJSON) > 0 || len(req.Secrets) > 0 {
+		acts, sealed, ok := s.sealPolicySecrets(c, existing.SecretsCiphertext, existing.ActionsJSON, req.Secrets)
+		if !ok {
+			return
+		}
+		existing.ActionsJSON = acts
+		existing.SecretsCiphertext = sealed
 	}
-	existing.ActionsJSON = acts
-	existing.SecretsCiphertext = sealed
 
 	if err := s.gateway.PolicyRepo.UpdateMailPolicy(c.Request.Context(), &existing, expectedRev); err != nil {
 		writeError(c, err)
@@ -345,7 +349,11 @@ func (s *Server) sealPolicySecrets(c *gin.Context, stored []byte, actions string
 		}
 		return actions, stored, true
 	}
-	secrets := tempmail.OpenPolicySecrets(s.gateway.Box, stored)
+	secrets, err := tempmail.OpenPolicySecretsForUpdate(s.gateway.Box, stored)
+	if err != nil {
+		failUnreadableSecrets(c)
+		return "", nil, false
+	}
 	for actionID, values := range inline {
 		if secrets[actionID] == nil {
 			secrets[actionID] = map[string]string{}
@@ -364,13 +372,25 @@ func (s *Server) sealPolicySecrets(c *gin.Context, stored []byte, actions string
 	return sanitized, sealed, true
 }
 
+// failUnreadableSecrets answers a write that would have sealed over secrets this deployment cannot open. Nothing
+// is changed: the stored ciphertext may open again once the right master key is configured, and replacing it
+// with only what the request carried would lose the rest for good. A policy whose key is truly gone is deleted
+// and created again.
+func failUnreadableSecrets(c *gin.Context) {
+	fail(c, http.StatusConflict, "policy_secrets_unreadable",
+		"the policy's stored secrets cannot be opened with this deployment's key; nothing was changed", nil)
+}
+
 // mergeSealedSecrets applies PATCH semantics to the sealed secrets blob: keys
 // omitted from the submission keep their stored value, an explicit empty string
 // clears that key (spec 6.6, the same contract OAuth clients use). Replacing the
 // whole map with a partial submission would permanently destroy secrets the
 // client can never read back.
 func mergeSealedSecrets(box *cryptobox.Box, stored []byte, incoming map[string]any) ([]byte, error) {
-	merged := tempmail.OpenPolicySecrets(box, stored)
+	merged, err := tempmail.OpenPolicySecretsForUpdate(box, stored)
+	if err != nil {
+		return nil, err
+	}
 	applySecretPatch(merged, incoming)
 	plain, err := json.Marshal(merged)
 	if err != nil {

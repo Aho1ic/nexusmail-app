@@ -52,6 +52,31 @@ func TestLoginRefusesAnOversizedBody(t *testing.T) {
 	}
 }
 
+// Review round 3, S12: a complete first JSON value followed by more data. A streaming decoder stopped after the
+// value and never read the rest, so this was accepted however long the tail; now the whole body is bounded, and a
+// short tail is refused as invalid JSON.
+func TestLoginRefusesTrailingDataAfterTheKey(t *testing.T) {
+	h := newHarness(t)
+	long := `{"api_key":"` + testAPIKey + `"}` + strings.Repeat(" x", loginBodyLimit)
+	streamed := httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", io.MultiReader(strings.NewReader(long)))
+	streamed.ContentLength = -1
+	streamed.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	h.router.ServeHTTP(response, streamed)
+	h.expectError(response, http.StatusRequestEntityTooLarge, "payload_too_large")
+
+	short := httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", strings.NewReader(`{"api_key":"`+testAPIKey+`"} {"more":1}`))
+	short.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	h.router.ServeHTTP(response, short)
+	h.expectError(response, http.StatusBadRequest, "invalid_request")
+	for _, cookie := range response.Result().Cookies() {
+		if cookie.Name == sessionservice.CookieName {
+			t.Fatal("a login with trailing data created a session")
+		}
+	}
+}
+
 func cookieRead(h *harness, token string) int {
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/accounts", nil)
 	request.AddCookie(&http.Cookie{Name: sessionservice.CookieName, Value: token})

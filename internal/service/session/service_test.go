@@ -192,13 +192,14 @@ func TestValidateRequiresMatchingCSRFOnWrites(t *testing.T) {
 		t.Fatal("looked the session up by something other than the token hash")
 	}
 
+	// Refused, and told apart from a session that is gone (review round 3, S13).
 	valid, err = service.Validate(context.Background(), "token", "wrong-csrf", true)
-	if err != nil || valid {
-		t.Fatalf("a mismatched CSRF token was accepted: %v, %v", valid, err)
+	if !errors.Is(err, ErrCSRFMismatch) || valid {
+		t.Fatalf("a mismatched CSRF token = %v, %v; want ErrCSRFMismatch", valid, err)
 	}
 	valid, err = service.Validate(context.Background(), "token", "", true)
-	if err != nil || valid {
-		t.Fatalf("an absent CSRF token was accepted on a write: %v, %v", valid, err)
+	if !errors.Is(err, ErrCSRFMismatch) || valid {
+		t.Fatalf("an absent CSRF token on a write = %v, %v; want ErrCSRFMismatch", valid, err)
 	}
 }
 

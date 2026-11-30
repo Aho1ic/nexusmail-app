@@ -12,6 +12,9 @@ import (
 	"time"
 )
 
+// ErrCSRFMismatch is a live session presented with a CSRF token that is not its own.
+var ErrCSRFMismatch = errors.New("the CSRF token does not match the session")
+
 const CookieName = "nexusmail_session"
 
 // Store is the slice of persistence this service uses. DeleteExpiredSessions is
@@ -94,13 +97,18 @@ func (s *Service) lookup(ctx context.Context, token string) (csrfHash []byte, va
 // check, not before — a request that fails CSRF is not activity by the session's
 // owner, and renewing on it would let an attacker who only has the cookie keep the
 // session alive.
+//
+// The three ways it can refuse are told apart (review round 3, S13): a session that does not exist or has expired
+// is (false, nil); a live session presented with the wrong CSRF token is (false, ErrCSRFMismatch), because the
+// session is still valid and whoever holds the cookie still holds it; a store that could not answer is (false,
+// err). A sign-out that heard "not valid" for the last two used to tell the person the session was gone.
 func (s *Service) Validate(ctx context.Context, token, csrf string, requireCSRF bool) (bool, error) {
 	csrfHash, valid, err := s.lookup(ctx, token)
 	if err != nil || !valid {
 		return false, err
 	}
 	if requireCSRF && subtle.ConstantTimeCompare(csrfHash, s.hash(csrf)) != 1 {
-		return false, nil
+		return false, ErrCSRFMismatch
 	}
 	// The repo clamps the new deadline to the absolute cap, so sliding can never
 	// extend a session past it. A failed slide is logged rather than returned: the

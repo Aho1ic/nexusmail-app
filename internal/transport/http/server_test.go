@@ -91,8 +91,8 @@ func TestAuthenticateSessionRequiresCSRF(t *testing.T) {
 	post.AddCookie(&http.Cookie{Name: sessionservice.CookieName, Value: token})
 	response = httptest.NewRecorder()
 	router.ServeHTTP(response, post)
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("POST without CSRF token returned %d, want 401", response.Code)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "csrf_mismatch") {
+		t.Fatalf("POST without CSRF token returned %d, want 403 csrf_mismatch", response.Code)
 	}
 
 	post = httptest.NewRequest(http.MethodPost, "/probe", nil)
@@ -109,8 +109,8 @@ func TestAuthenticateSessionRequiresCSRF(t *testing.T) {
 	post.Header.Set("X-CSRF-Token", "not-the-token")
 	response = httptest.NewRecorder()
 	router.ServeHTTP(response, post)
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("POST with wrong CSRF token returned %d, want 401", response.Code)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "csrf_mismatch") {
+		t.Fatalf("POST with wrong CSRF token returned %d, want 403 csrf_mismatch", response.Code)
 	}
 }
 
@@ -203,11 +203,11 @@ func TestAuthenticateAPIKeyShortCircuitsSession(t *testing.T) {
 	empty.Header.Set("X-CSRF-Token", "anything")
 	response = httptest.NewRecorder()
 	router.ServeHTTP(response, empty)
-	// Cookie path then fails on missing CSRF (because the request was POST),
-	// not on a fake key; that proves the empty header was treated as absent
-	// rather than as a wrong key.
-	if response.Code != http.StatusUnauthorized {
-		t.Fatalf("empty X-API-Key returned %d, want 401 (cookie path tried)", response.Code)
+	// Cookie path then fails on the wrong CSRF token (because the request was
+	// POST), not on a fake key: 403 csrf_mismatch, where a wrong key is 401. That
+	// proves the empty header was treated as absent rather than as a wrong key.
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "csrf_mismatch") {
+		t.Fatalf("empty X-API-Key returned %d, want 403 csrf_mismatch (cookie path tried)", response.Code)
 	}
 }
 

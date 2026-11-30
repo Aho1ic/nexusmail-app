@@ -36,8 +36,9 @@ func TestMarkReadRequiresCSRFFromTheCurrentCookieSession(t *testing.T) {
 		status int
 	}{
 		{http.MethodGet, "/api/v1/messages", "", http.StatusOK},
-		{http.MethodPatch, messagePath, oldCSRF, http.StatusUnauthorized},
-		{http.MethodPost, "/api/v1/messages/mark-read", oldCSRF, http.StatusUnauthorized},
+		// Another session's CSRF token: this session is alive, so 403 csrf_mismatch (review round 3, S13).
+		{http.MethodPatch, messagePath, oldCSRF, http.StatusForbidden},
+		{http.MethodPost, "/api/v1/messages/mark-read", oldCSRF, http.StatusForbidden},
 		{http.MethodPatch, messagePath, currentCSRF, http.StatusOK},
 		{http.MethodPost, "/api/v1/messages/mark-read", currentCSRF, http.StatusOK},
 	} {
@@ -51,7 +52,7 @@ func TestMarkReadRequiresCSRFFromTheCurrentCookieSession(t *testing.T) {
 		if response.Code != item.status {
 			t.Fatalf("%s status = %d, want %d", item.method, response.Code, item.status)
 		}
-		if response.Code == http.StatusUnauthorized {
+		if response.Code == http.StatusForbidden {
 			stored, _, err := h.repo.GetMessage(ctx, fixture.ids[0])
 			if err != nil {
 				t.Fatal(err)

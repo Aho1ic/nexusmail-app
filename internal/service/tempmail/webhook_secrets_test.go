@@ -4,12 +4,15 @@ package tempmail
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"nexusmail/internal/domain"
 	"nexusmail/internal/platform/cryptobox"
+	"nexusmail/internal/provider/notify"
 )
 
 const headerSentinel = "sentinel-executor-header-c0ffee"
@@ -90,5 +93,84 @@ func TestMovePlaintextHeaderSecretsSealsLegacyRows(t *testing.T) {
 	}
 	if got["X-Plain"] != "p" {
 		t.Fatalf("a plain header was dropped: %v", got)
+	}
+}
+
+// Review round 3, S11: whatever spelling the executor reads a secret header from, the splitter blanks it. Each input
+// is checked against the executor's own decoding: if the executor would send the sentinel as a secret header's value,
+// the sanitized list must not hold it.
+func TestSplitWebhookHeaderSecretsMatchesTheExecutorsReading(t *testing.T) {
+	inputs := []string{
+		`[{"ID":"w1","Type":"webhook","CONFIG":{"Headers":[{"KEY":"Authorization","VALUE":"` + headerSentinel + `","SECRET":true}]}}]`,
+		`[{"id":"w1","type":"webhook","config":{"url":"u","headers":[{"Key":"Authorization","Value":"` + headerSentinel + `","Secret":true}]}}]`,
+		// A later element of the wrong type: encoding/json keeps what decoded before it.
+		`[{"id":"w1","type":"webhook","config":{"headers":[{"key":"Authorization","value":"` + headerSentinel + `","secret":true},5]}}]`,
+		// Two spellings of one key: the executor reads one of them; neither may keep the value.
+		`[{"id":"w1","type":"webhook","config":{"headers":[],"HEADERS":[{"key":"Authorization","value":"` + headerSentinel + `","secret":true}]}}]`,
+	}
+	for _, input := range inputs {
+		if !executorSendsSentinel(input) {
+			t.Fatalf("test input does not exercise the executor: %s", input)
+		}
+		sanitized, extracted, changed := SplitWebhookHeaderSecrets(input)
+		if !changed || strings.Contains(sanitized, headerSentinel) {
+			t.Fatalf("input %s\nsanitized %s (changed=%v)", input, sanitized, changed)
+		}
+		if extracted["w1"][HeaderSecretKey("authorization")] != headerSentinel {
+			t.Fatalf("input %s: extracted = %v", input, extracted)
+		}
+		if executorSendsSentinel(sanitized) {
+			t.Fatalf("the executor still reads the value from %s", sanitized)
+		}
+		// The executor still finds the header, as a secret one to fill from the sealed map.
+		var actions []PolicyAction
+		if err := json.Unmarshal([]byte(sanitized), &actions); err != nil || len(actions) != 1 || actions[0].ID != "w1" {
+			t.Fatalf("sanitized actions do not decode: %v %s", err, sanitized)
+		}
+		var config notify.WebhookActionConfig
+		_ = json.Unmarshal(actions[0].Config, &config)
+		if len(config.Headers) == 0 || !config.Headers[0].Secret || config.Headers[0].Value != "" {
+			t.Fatalf("sanitized headers = %+v", config.Headers)
+		}
+	}
+}
+
+func executorSendsSentinel(actionsJSON string) bool {
+	var actions []PolicyAction
+	if err := json.Unmarshal([]byte(actionsJSON), &actions); err != nil {
+		return false
+	}
+	for _, action := range actions {
+		if action.Type != "webhook" {
+			continue
+		}
+		var config notify.WebhookActionConfig
+		_ = json.Unmarshal(action.Config, &config)
+		for _, header := range resolveWebhookHeaders(config.Headers, nil) {
+			if header.Secret && header.Value == headerSentinel {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A blob this deployment cannot open is an error for a writer, not an empty map to seal over.
+func TestOpenPolicySecretsForUpdateRefusesAnUnreadableBlob(t *testing.T) {
+	box, err := cryptobox.New(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := OpenPolicySecretsForUpdate(box, nil); err != nil || len(got) != 0 {
+		t.Fatalf("empty blob = %v, %v", got, err)
+	}
+	if _, err := OpenPolicySecretsForUpdate(box, []byte("garbage")); !errors.Is(err, ErrPolicySecretsUnreadable) {
+		t.Fatalf("garbage blob = %v", err)
+	}
+	if _, err := OpenPolicySecretsForUpdate(nil, []byte("sealed")); !errors.Is(err, ErrPolicySecretsUnreadable) {
+		t.Fatalf("no box = %v", err)
+	}
+	if got := OpenPolicySecrets(box, []byte("garbage")); got == nil || len(got) != 0 {
+		t.Fatalf("readers still get an empty map: %v", got)
 	}
 }

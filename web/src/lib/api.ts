@@ -87,10 +87,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (csrf) headers.set('X-CSRF-Token', csrf)
   }
   const response = await fetch(path, { ...init, headers, credentials: 'include' })
-  // A response from before a new login must not invalidate the new session.
-  if (response.status === 401 && !isLogin && csrf === csrfToken()) clearSession()
   const contentType = response.headers.get('content-type') ?? ''
   const payload = contentType.includes('json') ? await response.json() : null
+  // A response from before a new login must not invalidate the new session. A CSRF token the server no longer pairs
+  // with this cookie cannot be repaired here either, so it also means signing in again; the server answers it 403
+  // csrf_mismatch rather than 401, because the session itself is still valid there.
+  const signedOut = response.status === 401 || (response.status === 403 && payload?.error?.code === 'csrf_mismatch')
+  if (signedOut && !isLogin && csrf === csrfToken()) clearSession()
   if (!response.ok && response.status !== 202) {
     const error = payload?.error
     throw new APIError(response.status, error?.code ?? 'request_failed', error?.message ?? `HTTP ${response.status}`)
@@ -207,7 +210,9 @@ export const api = {
 
 export function isAuthenticated() { return Boolean(csrfToken()) && !sessionExpired() && !revokePending() }
 
-export type LogoutOutcome = 'revoked' | 'locked'
+// 'unverified': this browser is signed out, but the server could not confirm the sign-out because the session's CSRF
+// token no longer matches; retrying cannot fix that, and the server-side session lapses at its idle deadline.
+export type LogoutOutcome = 'revoked' | 'locked' | 'unverified'
 
 async function revokeSession(): Promise<LogoutOutcome> {
   const csrf = csrfToken()
@@ -220,6 +225,10 @@ async function revokeSession(): Promise<LogoutOutcome> {
       if (csrf === csrfToken()) clearSession()
       return 'revoked'
     }
+    // The session is alive but this browser's CSRF token is not its own: nothing here can revoke it, and a retry
+    // would fail the same way (review round 3, S13). The request already signed this browser out.
+    if (error instanceof APIError && error.code === 'csrf_mismatch') return 'unverified'
+    // Anything else (offline, 503 session_check_failed, session_revoke_failed): locked here, retried later.
     if (csrf === csrfToken()) lockLocally()
     return 'locked'
   }

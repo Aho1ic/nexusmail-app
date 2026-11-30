@@ -159,6 +159,31 @@ describe('API session transport', () => {
     expect(isAuthenticated()).toBe(false)
   })
 
+  // Review round 3, S13: the server tells a CSRF mismatch (the session is alive) and a failed check (503) apart from a
+  // session that is gone, and the sign-out reports each as what it is.
+  it('reports a sign-out the server could not match to the session as unverified', async () => {
+    localStorage.setItem(csrfKey, 'stale-csrf')
+    vi.mocked(fetch).mockResolvedValue(json({ error: { code: 'csrf_mismatch', message: 'mismatch' } }, 403))
+    await expect(api.logout()).resolves.toBe('unverified')
+    expect(isAuthenticated()).toBe(false)
+    // A retry would fail the same way, so none is left pending.
+    expect(api.logoutPending()).toBe(false)
+  })
+
+  it('reports a session check the server could not make as locked', async () => {
+    localStorage.setItem(csrfKey, 'current-csrf')
+    vi.mocked(fetch).mockResolvedValue(json({ error: { code: 'session_check_failed', message: 'retry' } }, 503))
+    await expect(api.logout()).resolves.toBe('locked')
+    expect(api.logoutPending()).toBe(true)
+  })
+
+  it('signs out on a CSRF mismatch from any request, as it does on a 401', async () => {
+    localStorage.setItem(csrfKey, 'stale-csrf')
+    vi.mocked(fetch).mockResolvedValue(json({ error: { code: 'csrf_mismatch', message: 'mismatch' } }, 403))
+    await expect(api.patchMessage(7, { is_read: true })).rejects.toMatchObject({ status: 403, code: 'csrf_mismatch' })
+    expect(isAuthenticated()).toBe(false)
+  })
+
   it('a new login clears a pending revocation flag', async () => {
     localStorage.setItem(csrfKey, 'current-csrf')
     vi.mocked(fetch).mockRejectedValue(new TypeError('Failed to fetch'))

@@ -3,7 +3,9 @@ package tempmail
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -29,57 +31,62 @@ func HeaderSecretKey(name string) string {
 }
 
 // SplitWebhookHeaderSecrets returns actionsJSON with every secret header value
-// blanked, and the blanked values as action id -> sealed key -> value. Anything
-// it does not understand passes through unchanged: actions that are not
-// webhooks, config keys it does not know, and JSON it cannot parse (the
-// executor's fail-closed parse deals with that). changed is false when there was
-// nothing to blank, so callers keep the original bytes.
+// blanked, and the blanked values as action id -> sealed key -> value. changed
+// is false when there was nothing to blank, so callers keep the original bytes.
+//
+// It finds the headers the way the executor will read them (review round 3,
+// S11): actions and webhook configs are decoded with the executor's own structs,
+// whose keys match case-insensitively and which keep what decoded before a type
+// error, so `"Headers"` or `"SECRET": true` is a secret header here exactly when
+// it is one there. Before, this read exact key names from raw maps and passed
+// anything else through, while the executor accepted those spellings and sent
+// the plaintext value. Where a header is blanked, every spelling of the action's
+// id, type and config keys and of the config's headers key is replaced by the
+// canonical one, so the stored JSON has one meaning; other keys are kept as sent.
+// JSON the executor cannot parse passes through unchanged (it executes nothing).
 func SplitWebhookHeaderSecrets(actionsJSON string) (sanitized string, extracted map[string]map[string]string, changed bool) {
+	var typed []PolicyAction
+	if err := json.Unmarshal([]byte(actionsJSON), &typed); err != nil {
+		return actionsJSON, nil, false
+	}
 	var actions []map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(actionsJSON), &actions); err != nil {
+	if err := json.Unmarshal([]byte(actionsJSON), &actions); err != nil || len(actions) != len(typed) {
 		return actionsJSON, nil, false
 	}
 	extracted = map[string]map[string]string{}
-	for i, action := range actions {
-		var kind, id string
-		_ = json.Unmarshal(action["type"], &kind)
-		_ = json.Unmarshal(action["id"], &id)
-		if kind != "webhook" || len(action["config"]) == 0 {
+	for i, act := range typed {
+		if act.Type != "webhook" || len(act.Config) == 0 {
 			continue
 		}
-		var config map[string]json.RawMessage
-		if err := json.Unmarshal(action["config"], &config); err != nil || len(config["headers"]) == 0 {
-			continue
-		}
-		var headers []map[string]json.RawMessage
-		if err := json.Unmarshal(config["headers"], &headers); err != nil {
-			continue
-		}
+		var config notify.WebhookActionConfig
+		_ = json.Unmarshal(act.Config, &config) // the executor ignores the error too, and uses what decoded
 		headersChanged := false
-		for j, header := range headers {
-			var secret bool
-			var key, value string
-			_ = json.Unmarshal(header["secret"], &secret)
-			_ = json.Unmarshal(header["key"], &key)
-			_ = json.Unmarshal(header["value"], &value)
-			if !secret || value == "" {
+		for j, header := range config.Headers {
+			if !header.Secret || header.Value == "" {
 				continue
 			}
-			if strings.TrimSpace(key) != "" {
-				if extracted[id] == nil {
-					extracted[id] = map[string]string{}
+			if strings.TrimSpace(header.Key) != "" {
+				if extracted[act.ID] == nil {
+					extracted[act.ID] = map[string]string{}
 				}
-				extracted[id][HeaderSecretKey(key)] = value
+				extracted[act.ID][HeaderSecretKey(header.Key)] = header.Value
 			}
-			header["value"] = json.RawMessage(`""`)
-			headers[j] = header
+			config.Headers[j].Value = ""
 			headersChanged = true
 		}
 		if !headersChanged {
 			continue
 		}
-		config["headers"], _ = json.Marshal(headers)
-		action["config"], _ = json.Marshal(config)
+		var rawConfig map[string]json.RawMessage
+		if err := json.Unmarshal(act.Config, &rawConfig); err != nil {
+			// Not an object: the executor decoded no headers from it either.
+			continue
+		}
+		setCanonical(rawConfig, "headers", config.Headers)
+		action := actions[i]
+		setCanonical(action, "config", rawConfig)
+		setCanonical(action, "id", act.ID)
+		setCanonical(action, "type", act.Type)
 		actions[i] = action
 		changed = true
 	}
@@ -91,6 +98,17 @@ func SplitWebhookHeaderSecrets(actionsJSON string) (sanitized string, extracted 
 		return actionsJSON, nil, false
 	}
 	return string(out), extracted, true
+}
+
+// setCanonical replaces every key that matches name case-insensitively (the way
+// encoding/json matches struct fields) with name itself, set to value.
+func setCanonical(object map[string]json.RawMessage, name string, value any) {
+	for key := range object {
+		if strings.EqualFold(key, name) {
+			delete(object, key)
+		}
+	}
+	object[name], _ = json.Marshal(value)
 }
 
 // secretHeaderKeys lists, per action id, the sealed keys of the headers
@@ -146,17 +164,44 @@ func PruneHeaderSecrets(secrets map[string]map[string]string, actionsJSON string
 	}
 }
 
-// OpenPolicySecrets opens a policy's sealed secrets. An empty or unreadable blob
-// yields an empty map: the caller can only ever add what the client re-supplies.
+// OpenPolicySecrets opens a policy's sealed secrets for reading. An empty or
+// unreadable blob yields an empty map. A path that writes the secrets back uses
+// OpenPolicySecretsForUpdate instead: resealing what this returned for an
+// unreadable blob would replace the stored secrets with nothing.
 func OpenPolicySecrets(box *cryptobox.Box, sealed []byte) map[string]map[string]string {
-	secrets := map[string]map[string]string{}
-	if box == nil || len(sealed) == 0 {
-		return secrets
-	}
-	if plain, err := box.Open(sealed); err == nil {
-		_ = json.Unmarshal(plain, &secrets)
+	secrets, _ := OpenPolicySecretsForUpdate(box, sealed)
+	if secrets == nil {
+		return map[string]map[string]string{}
 	}
 	return secrets
+}
+
+// ErrPolicySecretsUnreadable is a stored secrets blob that does not open with
+// this deployment's key (a changed master key, a damaged row).
+var ErrPolicySecretsUnreadable = errors.New("the policy's sealed secrets cannot be opened")
+
+// OpenPolicySecretsForUpdate opens a policy's sealed secrets before they are
+// changed and sealed again. An empty blob is an empty map; one that does not open
+// or decode is ErrPolicySecretsUnreadable, and the caller writes nothing, so the
+// stored ciphertext stays as it was (review round 3, S11). Before, it read as an
+// empty map, and the next save of the policy (a rename included) sealed that
+// empty map over the secrets.
+func OpenPolicySecretsForUpdate(box *cryptobox.Box, sealed []byte) (map[string]map[string]string, error) {
+	secrets := map[string]map[string]string{}
+	if len(sealed) == 0 {
+		return secrets, nil
+	}
+	if box == nil {
+		return nil, ErrPolicySecretsUnreadable
+	}
+	plain, err := box.Open(sealed)
+	if err != nil {
+		return nil, ErrPolicySecretsUnreadable
+	}
+	if err := json.Unmarshal(plain, &secrets); err != nil {
+		return nil, ErrPolicySecretsUnreadable
+	}
+	return secrets, nil
 }
 
 // SealPolicySecrets seals the map, or returns nil when there is nothing to keep.
@@ -189,7 +234,13 @@ func MovePlaintextHeaderSecrets(ctx context.Context, repo ports.MailPolicyRepo, 
 		if !changed {
 			continue
 		}
-		secrets := OpenPolicySecrets(box, policy.SecretsCiphertext)
+		secrets, err := OpenPolicySecretsForUpdate(box, policy.SecretsCiphertext)
+		if err != nil {
+			// Left as it is: sealing over secrets that do not open would lose them. The plaintext header stays
+			// until the key is fixed, and the response path never returns it (it blanks on read).
+			slog.Warn("policy header secrets not moved: its sealed secrets cannot be opened", "policy", policy.ID)
+			continue
+		}
 		mergeHeaderSecrets(secrets, extracted)
 		PruneHeaderSecrets(secrets, sanitized)
 		sealed, err := SealPolicySecrets(box, secrets)
