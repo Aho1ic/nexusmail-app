@@ -24,17 +24,21 @@ public actor APIClient {
     public let credentialStore: CredentialStoreProtocol
     private let refreshCoordinator: RefreshCoordinator?
     private let loader: HTTPDataLoading
+    private let route: EntryRoute?
 
     public init(
         session: ProfileSession,
         credentialStore: CredentialStoreProtocol,
         refreshCoordinator: RefreshCoordinator? = nil,
-        loader: HTTPDataLoading? = nil
+        loader: HTTPDataLoading? = nil,
+        route: EntryRoute? = nil
     ) {
         self.session = session
         self.credentialStore = credentialStore
         self.refreshCoordinator = refreshCoordinator
-        self.loader = loader ?? URLSessionDataLoader(session: session.urlSession)
+        let base = loader ?? URLSessionDataLoader(session: session.urlSession)
+        self.loader = route.map { EntryRoutingLoader(route: $0, loader: base) } ?? base
+        self.route = route
     }
 
     /// Dispatches a request with this profile's credential, generation tracking and, for an official session,
@@ -94,7 +98,7 @@ public actor APIClient {
     /// The credential is bound to an `https` origin, and `covers` compares origins including the scheme, so the
     /// socket's `wss` URL is checked as the same origin in `https` form: same host, same port, same TLS. A plaintext
     /// `ws` URL becomes `http`, which an `https` credential does not cover, so it is never sent one.
-    func authorizedWebSocketTask(for request: URLRequest) throws -> URLSessionWebSocketTask {
+    func authorizedWebSocketTask(for request: URLRequest) async throws -> URLSessionWebSocketTask {
         var req = request
         if let url = request.url, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             switch components.scheme?.lowercased() {
@@ -104,6 +108,7 @@ public actor APIClient {
             }
             attach(try loadCredential(), to: &req, checkingOrigin: components.url)
         }
+        if let route { req = await route.addressed(req) }
         return session.webSocketSession.webSocketTask(with: req)
     }
 

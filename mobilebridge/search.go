@@ -26,7 +26,8 @@ func (s *Session) SearchMessagesJSON(mailbox string, uidValidity int64, query st
 	if limit <= 0 || limit > maxListLimit {
 		return "", newError(CodeInvalidArgument, "limit must be between 1 and 500")
 	}
-	uids, err := s.searchUIDs(mailbox, uidValidity, query, limit)
+	// go-imap sends a non-ASCII query as a UTF-8 literal with CHARSET UTF-8.
+	uids, err := s.searchUIDs(mailbox, uidValidity, &goimap.SearchCriteria{Text: []string{query}}, limit)
 	if err != nil {
 		return "", err
 	}
@@ -36,7 +37,25 @@ func (s *Session) SearchMessagesJSON(mailbox string, uidValidity int64, query st
 	return s.fetchHeadersJSON(mailbox, uids)
 }
 
-func (s *Session) searchUIDs(mailbox string, uidValidity int64, query string, limit int) ([]goimap.UID, error) {
+// ListFlaggedJSON returns the headers of the newest limit messages the server
+// has starred (IMAP SEARCH FLAGGED), newest last like ListMessagesJSON. Stars
+// are few and spread over the whole mailbox, so they are asked for directly
+// rather than found by paging back through everything else.
+func (s *Session) ListFlaggedJSON(mailbox string, uidValidity int64, limit int) (string, error) {
+	if limit <= 0 || limit > maxListLimit {
+		return "", newError(CodeInvalidArgument, "limit must be between 1 and 500")
+	}
+	uids, err := s.searchUIDs(mailbox, uidValidity, &goimap.SearchCriteria{Flag: []goimap.Flag{goimap.FlagFlagged}}, limit)
+	if err != nil {
+		return "", err
+	}
+	if len(uids) == 0 {
+		return "[]", nil
+	}
+	return s.fetchHeadersJSON(mailbox, uids)
+}
+
+func (s *Session) searchUIDs(mailbox string, uidValidity int64, criteria *goimap.SearchCriteria, limit int) ([]goimap.UID, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.usable(); err != nil {
@@ -47,8 +66,7 @@ func (s *Session) searchUIDs(mailbox string, uidValidity int64, query string, li
 	if err := s.selectActionMailbox(ctx, mailbox, uidValidity); err != nil {
 		return nil, err
 	}
-	// go-imap sends a non-ASCII query as a UTF-8 literal with CHARSET UTF-8.
-	found, err := s.client.UIDSearch(&goimap.SearchCriteria{Text: []string{query}}, nil).Wait()
+	found, err := s.client.UIDSearch(criteria, nil).Wait()
 	if err != nil {
 		return nil, classify(err, ctx)
 	}

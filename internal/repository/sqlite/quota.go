@@ -12,41 +12,85 @@ import (
 	"nexusmail/internal/ports"
 )
 
+// SetGrantBalance replaces the owner's grants with one grant of `remaining` units and no window. It seeds a
+// balance for a test or a migration; Control's grants arrive as commands (ApplyGrantCommand).
 func (s *Store) SetGrantBalance(ctx context.Context, ownerID string, remaining int, nowMs int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.sqlDB.ExecContext(ctx,
-		`INSERT INTO gw_grant_balance (owner_id, remaining, updated_at_ms) VALUES (?, ?, ?)
-		 ON CONFLICT (owner_id) DO UPDATE SET remaining = excluded.remaining, updated_at_ms = excluded.updated_at_ms`,
-		ownerID, remaining, nowMs,
-	)
-	return err
+	tx, err := s.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gw_grants WHERE owner_id = ?`, ownerID); err != nil {
+		return err
+	}
+	if remaining > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO gw_grants (owner_id, grant_id, units, remaining, starts_at_ms, expires_at_ms, created_at_ms, updated_at_ms)
+			 VALUES (?, 'balance', ?, ?, 0, ?, ?, ?)`,
+			ownerID, remaining, remaining, domain.GrantNoExpiryMs, nowMs, nowMs,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-// GrantBalance reports the owner's mailbox-credit balance, or zero when the owner has no row.
-//
-// It exists so a caller can verify that an applied grant is *spendable* rather than merely recorded: the
-// create path's manual_grant branch decrements this row, so reading it is the closest observable to "the
-// units are there". It performs no accounting of its own — that is the create path's job — and a zero for an
-// owner with no row is the same statement as a zero balance, which is what `gw_grant_balance`'s own default
-// means.
-func (s *Store) GrantBalance(ctx context.Context, ownerID string) (int, error) {
-	var remaining int
-	err := s.sqlDB.QueryRowContext(ctx,
-		`SELECT remaining FROM gw_grant_balance WHERE owner_id = ?`, ownerID).Scan(&remaining)
+// GrantBalance reports the owner's units spendable at nowMs: from grants that started, have not expired and
+// were not revoked. It performs no accounting of its own — that is the create path's job.
+func (s *Store) GrantBalance(ctx context.Context, ownerID string, nowMs int64) (int, error) {
+	return spendableUnitsSQLite(ctx, s.sqlDB, ownerID, nowMs)
+}
+
+// queryer is what both *sql.DB and *sql.Tx offer for a read.
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// spendableGrantSQLite is the condition over gw_grants for a grant that can pay at the second bound value.
+const spendableGrantSQLite = `remaining > 0 AND revoked_at_ms IS NULL AND starts_at_ms <= ?2 AND expires_at_ms > ?2`
+
+// spendableUnitsSQLite sums the owner's units that can pay for a mailbox at nowMs.
+func spendableUnitsSQLite(ctx context.Context, q queryer, ownerID string, nowMs int64) (int, error) {
+	var units int
+	err := q.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(remaining), 0) FROM gw_grants WHERE owner_id = ?1 AND `+spendableGrantSQLite,
+		ownerID, nowMs,
+	).Scan(&units)
+	return units, err
+}
+
+// spendGrantUnitSQLite takes one unit from the owner's usable grant that expires first (R38). The store's write
+// lock serialises creations, so the read and the decrement cannot interleave with another.
+func spendGrantUnitSQLite(ctx context.Context, tx *sql.Tx, ownerID string, nowMs int64) (bool, error) {
+	var grantID string
+	err := tx.QueryRowContext(ctx,
+		`SELECT grant_id FROM gw_grants WHERE owner_id = ?1 AND `+spendableGrantSQLite+`
+		 ORDER BY expires_at_ms, grant_id LIMIT 1`,
+		ownerID, nowMs,
+	).Scan(&grantID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+		return false, nil
 	}
-	return remaining, err
+	if err != nil {
+		return false, err
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE gw_grants SET remaining = remaining - 1, updated_at_ms = ? WHERE owner_id = ? AND grant_id = ?`,
+		nowMs, ownerID, grantID,
+	)
+	return err == nil, err
 }
 
 // LookupIdempotentMailbox resolves a create's idempotency key to the mailbox it produced.
 //
 // gw_idempotency is written in the same transaction as the mailbox, so a key present here means
-// the create committed and the mailbox exists. The lookup is owner-scoped by the key's own
-// column, which is what stops one owner from resolving another owner's key.
+// the create committed. The lookup is owner-scoped by the key's own column, which is what stops
+// one owner from resolving another owner's key. A key whose mailbox has since expired or been
+// deleted is gone (410), not unknown (2026-12-01 R51).
 func (s *Store) LookupIdempotentMailbox(ctx context.Context, ownerID, idempotencyKey string) (domain.TenantMailbox, error) {
-	var mailboxID int64
+	var mailboxID sql.NullInt64
 	err := s.sqlDB.QueryRowContext(ctx,
 		`SELECT mailbox_id FROM gw_idempotency WHERE owner_id = ? AND idem_key = ?`,
 		ownerID, idempotencyKey,
@@ -57,7 +101,10 @@ func (s *Store) LookupIdempotentMailbox(ctx context.Context, ownerID, idempotenc
 	if err != nil {
 		return domain.TenantMailbox{}, err
 	}
-	return s.GetTenantMailbox(ctx, ownerID, mailboxID)
+	if !mailboxID.Valid {
+		return domain.TenantMailbox{}, ports.Gonef(domain.ErrIdempotentMailboxGone)
+	}
+	return s.GetTenantMailbox(ctx, ownerID, mailboxID.Int64)
 }
 
 // CreateMailboxWithEntitlement runs the whole allocation in one transaction. SQLite
@@ -74,21 +121,37 @@ func (s *Store) CreateMailboxWithEntitlement(ctx context.Context, req domain.Cre
 	defer func() { _ = tx.Rollback() }()
 
 	if req.IdempotencyKey != "" {
-		var mailboxID int64
+		var (
+			mailboxID sql.NullInt64
+			domainID  int64
+			source    string
+		)
 		err := tx.QueryRowContext(ctx,
-			`SELECT mailbox_id FROM gw_idempotency WHERE owner_id = ? AND idem_key = ?`,
+			`SELECT mailbox_id, domain_id, entitlement_source FROM gw_idempotency WHERE owner_id = ? AND idem_key = ?`,
 			req.Mailbox.OwnerID, req.IdempotencyKey,
-		).Scan(&mailboxID)
+		).Scan(&mailboxID, &domainID, &source)
 		switch {
+		case err == nil && !req.ReplaysTerms(domainID, source):
+			return domain.CreateMailboxResult{}, ports.Conflictf(domain.ErrIdempotencyKeyReused)
+		case err == nil && !mailboxID.Valid:
+			// The create committed and its mailbox has since gone: no second mailbox (2026-12-01 R51).
+			return domain.CreateMailboxResult{}, ports.Gonef(domain.ErrIdempotentMailboxGone)
 		case err == nil:
-			m, loadErr := loadTenantMailboxTx(ctx, tx, req.Mailbox.OwnerID, mailboxID)
+			m, loadErr := loadTenantMailboxTx(ctx, tx, req.Mailbox.OwnerID, mailboxID.Int64)
 			if loadErr != nil {
 				return domain.CreateMailboxResult{}, loadErr
+			}
+			if !req.ReplaysAs(m) {
+				return domain.CreateMailboxResult{}, ports.Conflictf(domain.ErrIdempotencyKeyReused)
+			}
+			freeUsed, freeErr := freeUsedSQLite(ctx, tx, req.Mailbox.OwnerID, req.Day)
+			if freeErr != nil {
+				return domain.CreateMailboxResult{}, freeErr
 			}
 			if commitErr := tx.Commit(); commitErr != nil {
 				return domain.CreateMailboxResult{}, commitErr
 			}
-			return domain.CreateMailboxResult{Mailbox: m, Created: false}, nil
+			return domain.CreateMailboxResult{Mailbox: m, Created: false, FreeUsed: freeUsed}, nil
 		case errors.Is(err, sql.ErrNoRows):
 			// Not seen before: fall through to create.
 		default:
@@ -144,7 +207,7 @@ func (s *Store) CreateMailboxWithEntitlement(ctx context.Context, req domain.Cre
 		return domain.CreateMailboxResult{}, classifyCreateError(err)
 	}
 
-	if err := recordLedgerSQLite(ctx, tx, req, m.ID, used); err != nil {
+	if err := recordLedgerSQLite(ctx, tx, req, m.ID); err != nil {
 		return domain.CreateMailboxResult{}, err
 	}
 	if err := reserveCapacitySQLite(ctx, tx, req, m); err != nil {
@@ -153,9 +216,17 @@ func (s *Store) CreateMailboxWithEntitlement(ctx context.Context, req domain.Cre
 
 	if req.IdempotencyKey != "" {
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO gw_idempotency (owner_id, idem_key, mailbox_id, created_at_ms) VALUES (?, ?, ?, ?)`,
-			req.Mailbox.OwnerID, req.IdempotencyKey, m.ID, req.NowMs,
+			`INSERT INTO gw_idempotency (owner_id, idem_key, mailbox_id, domain_id, entitlement_source, created_at_ms)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			req.Mailbox.OwnerID, req.IdempotencyKey, m.ID, m.DomainID, m.EntitlementSource, req.NowMs,
 		); err != nil {
+			return domain.CreateMailboxResult{}, err
+		}
+	}
+
+	freeUsed := used
+	if req.Source != domain.EntitlementFreeDaily {
+		if freeUsed, err = freeUsedSQLite(ctx, tx, req.Mailbox.OwnerID, req.Day); err != nil {
 			return domain.CreateMailboxResult{}, err
 		}
 	}
@@ -163,7 +234,17 @@ func (s *Store) CreateMailboxWithEntitlement(ctx context.Context, req domain.Cre
 	if err := tx.Commit(); err != nil {
 		return domain.CreateMailboxResult{}, err
 	}
-	return domain.CreateMailboxResult{Mailbox: m, Created: true, QuotaUsed: used}, nil
+	return domain.CreateMailboxResult{Mailbox: m, Created: true, QuotaUsed: used, FreeUsed: freeUsed}, nil
+}
+
+// freeUsedSQLite reads the owner's free-quota counter for a day; a day with no free create has none, which is 0.
+func freeUsedSQLite(ctx context.Context, tx *sql.Tx, ownerID, day string) (int, error) {
+	var used int
+	err := tx.QueryRowContext(ctx, `SELECT used FROM gw_free_quota WHERE owner_id = ? AND day = ?`, ownerID, day).Scan(&used)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return used, err
 }
 
 // classifyCreateError makes a store-level failure legible to the transport.
@@ -276,17 +357,13 @@ func consumeEntitlementSQLite(ctx context.Context, tx *sql.Tx, req domain.Create
 		}
 		return used, nil
 	case domain.EntitlementManualGrant:
-		var remaining int
-		err := tx.QueryRowContext(ctx,
-			`UPDATE gw_grant_balance SET remaining = remaining - 1, updated_at_ms = ?
-			 WHERE owner_id = ? AND remaining > 0 RETURNING remaining`,
-			req.NowMs, req.Mailbox.OwnerID,
-		).Scan(&remaining)
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, ports.Exhaustedf("no manual grant balance remaining")
-		}
+		// Only a grant that started, has not expired and was not revoked pays (R38).
+		spent, err := spendGrantUnitSQLite(ctx, tx, req.Mailbox.OwnerID, req.NowMs)
 		if err != nil {
 			return 0, err
+		}
+		if !spent {
+			return 0, ports.Exhaustedf("no manual grant balance remaining")
 		}
 		return 0, nil
 	default:
@@ -302,8 +379,10 @@ func consumeEntitlementSQLite(ctx context.Context, tx *sql.Tx, req domain.Create
 // subscription creation charges a real daily allowance (DEC-24), and writing 0 for it
 // would make the paid source invisible in the ledger the entitlements endpoint reports
 // from — the same shape of silence that made the source look unlimited before T57.
-func recordLedgerSQLite(ctx context.Context, tx *sql.Tx, req domain.CreateMailboxRequest, mailboxID int64, used int) error {
-	units := used
+//
+// A metered creation is one unit, not the day's counter after it (2026-12-01 R53).
+func recordLedgerSQLite(ctx context.Context, tx *sql.Tx, req domain.CreateMailboxRequest, mailboxID int64) error {
+	units := 1
 	switch req.Source {
 	case domain.EntitlementFreeDaily, domain.EntitlementSubscription:
 		// both are unit-metered per day

@@ -67,7 +67,9 @@ type Service struct {
 
 type RemoteSyncer interface {
 	SyncDraft(context.Context, int64) error
-	DeleteRemoteDraft(context.Context, int64) error
+	// DeleteRemoteDraftCopy removes the provider's copy of the draft the row
+	// describes; the row itself may already be gone.
+	DeleteRemoteDraftCopy(context.Context, domain.Draft) error
 }
 
 func New(repo Store, events ports.Publisher, remote RemoteSyncer) *Service {
@@ -123,6 +125,11 @@ func (s *Service) Update(ctx context.Context, id, revision int64, input Input) (
 	if err != nil {
 		return domain.Draft{}, err
 	}
+	if draft.RemoteIncomplete {
+		// Saved, this text-only version would replace the provider's copy and its
+		// attachments or body with it (2026-12-01 R02).
+		return domain.Draft{}, ports.Conflictf("%w: this draft has content the web client cannot keep; edit it in the mail client it came from", ports.ErrDraftIncomplete)
+	}
 	draft.ToJSON, draft.CCJSON, draft.BCCJSON = encode(input.To), encode(input.CC), encode(input.BCC)
 	draft.Subject, draft.BodyText, draft.UpdatedAt = strings.TrimSpace(input.Subject), input.BodyText, time.Now().UnixMilli()
 	if err := s.repo.UpdateDraft(ctx, &draft, revision); err != nil {
@@ -143,6 +150,17 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	// Cancel any push still waiting on the debounce. It would fire after the row is
 	// gone, find nothing, and have spent a provider connection to learn that.
 	s.cancel(id)
+	// Where the provider's copy is (mailbox, UIDVALIDITY, UID, Message-ID) is read
+	// before the row goes: looked up afterwards, the missing row read as a missing
+	// copy and the provider's draft was never deleted (2026-12-01 R15).
+	var located *domain.Draft
+	if s.remote != nil {
+		draft, _, err := s.repo.GetDraft(ctx, id)
+		if err != nil {
+			return err
+		}
+		located = &draft
+	}
 	// The local delete runs first because it carries the terminal-state guard: a
 	// queued or sending draft is answered 409 and keeps its row. DeleteRemoteDraft
 	// sets \Deleted and UIDEXPUNGEs, which is irreversible, so running it first
@@ -151,7 +169,7 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 	if err := s.repo.DeleteDraft(ctx, id); err != nil {
 		return err
 	}
-	if s.remote != nil {
+	if located != nil {
 		// A draft the provider no longer has is the outcome the caller wanted, so
 		// it is not an error. Matched on the sentinel: the previous substring check
 		// on "not found" also swallowed any unrelated error whose text happened to
@@ -161,7 +179,7 @@ func (s *Service) Delete(ctx context.Context, id int64) error {
 		// already gone, so the delete the caller asked for did happen; reporting an
 		// error would misreport it. A leftover remote copy is recoverable — the next
 		// draft sync sees an unmatched remote draft — while an expunged one is not.
-		if err := s.remote.DeleteRemoteDraft(ctx, id); err != nil && !errors.Is(err, ports.ErrNotFound) {
+		if err := s.remote.DeleteRemoteDraftCopy(ctx, *located); err != nil && !errors.Is(err, ports.ErrNotFound) {
 			slog.Warn("delete remote draft", "draft_id", id, "error", err)
 		}
 	}

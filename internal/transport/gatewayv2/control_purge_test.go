@@ -158,3 +158,44 @@ func TestAPurgeThatFailsStaysPendingForTheNextPoll(t *testing.T) {
 		t.Fatalf("receipt after the retry = %+v, want applied", got)
 	}
 }
+
+// revokingApplier records grant revocations.
+type revokingApplier struct {
+	grantOnlyApplier
+	revoked []string
+	err     error
+}
+
+func (a *revokingApplier) RevokeGrantCommand(_ context.Context, ownerID, grantID string, _ int64) error {
+	if a.err != nil {
+		return a.err
+	}
+	a.revoked = append(a.revoked, ownerID+"/"+grantID)
+	return nil
+}
+
+// 2026-12-01 R38: a revocation at Control reaches the gateway, where grants are spent. A store failure leaves the
+// command pending, since a failed receipt is final and the grant would stay spendable.
+func TestARevokeGrantCommandStopsTheGrantAtTheGateway(t *testing.T) {
+	if internalapi.CommandKindRevokeGrant != domain.CommandKindRevokeGrant {
+		t.Fatalf("the wire kind %q and the gateway's kind %q disagree", internalapi.CommandKindRevokeGrant, domain.CommandKindRevokeGrant)
+	}
+	payload, _ := json.Marshal(internalapi.RevokeGrantPayload{GrantID: "g-1", UserID: "user-7", RevokedAtMs: 5})
+	command := internalapi.PendingCommand{ID: "grant-revoke:g-1", Kind: internalapi.CommandKindRevokeGrant, Payload: payload, TargetUserID: "user-7"}
+
+	server, receipt := controlWithCommands(t, command)
+	applier := &revokingApplier{}
+	runCommandClient(t, server, applier)
+	if len(applier.revoked) != 1 || applier.revoked[0] != "user-7/g-1" {
+		t.Fatalf("revoked %v, want the command's grant", applier.revoked)
+	}
+	if got := receipt(); got.Status != internalapi.CommandStatusApplied {
+		t.Fatalf("receipt = %+v, want applied", got)
+	}
+
+	server, receipt = controlWithCommands(t, command)
+	runCommandClient(t, server, &revokingApplier{err: errors.New("database unavailable")})
+	if got := receipt(); got.Status != "" {
+		t.Fatalf("receipt after a store failure = %+v, want none (left pending)", got)
+	}
+}

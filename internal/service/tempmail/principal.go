@@ -84,6 +84,18 @@ func RequirePrincipal(p *domain.GatewayPrincipal) (domain.GatewayPrincipal, erro
 	return *p, nil
 }
 
+// SubscriptionGrantsAt reports whether the entitlement funds a paid mailbox at nowMs: the subscription is active
+// or in grace, and its paid allocation has not ended. The deadline is checked at the request's own time because
+// the status is a snapshot — fetched, cached, and recomputed by Control only when Apple or the reconcile says
+// something — and a period that ended in between must stop allocating then, not at the next recomputation
+// (2026-12-01 R37). A zero deadline is one Control did not state, and the status alone decides.
+func SubscriptionGrantsAt(e domain.EntitlementSnapshot, nowMs int64) bool {
+	if !e.SubscriptionActive {
+		return false
+	}
+	return e.SubscriptionPaidUntilMs == 0 || nowMs < e.SubscriptionPaidUntilMs
+}
+
 // Allows reports whether the principal holds a capability.
 func Allows(p domain.GatewayPrincipal, capability string) bool {
 	switch capability {

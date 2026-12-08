@@ -238,7 +238,11 @@ type ParsedMessage struct {
 	Snippet        string
 	OTPCode        string
 	HasOTP         bool
-	AttachmentNo   int
+	// SignedBy is the domain whose DKIM signature on the message verified on the device and vouches for its From
+	// address (signedByDomain). Checked only for a message with a code, and only by a fetch from the server;
+	// empty when unchecked, unsigned or not verified.
+	SignedBy     string
+	AttachmentNo int
 	// AttachmentsJSON is the JSON array of AttachmentInfo for the same
 	// attachments AttachmentNo counts; SaveAttachment takes their Index.
 	AttachmentsJSON  string
@@ -847,9 +851,11 @@ func (s *Session) FetchReaderJSON(mailbox string, uid int64, uidvalidity int64) 
 }
 
 func (s *Session) fetchReaderJSON(mailbox string, uid int64, uidvalidity int64) (string, error) {
+	// The lock covers the IMAP exchange only. Parsing and the signature check work on the bytes already fetched,
+	// and the check may wait on DNS; holding the session through it would stall every other command on it.
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	raw, fetchedUID, err := s.fetchRawLocked(mailbox, uid, uidvalidity)
+	s.mu.Unlock()
 	if err != nil {
 		return "", err
 	}
@@ -865,6 +871,9 @@ func (s *Session) fetchReaderJSON(mailbox string, uid int64, uidvalidity int64) 
 		return "", newError(CodeInternal, err.Error())
 	}
 	parsed.UID = int64(fetchedUID)
+	if parsed.HasOTP {
+		parsed.SignedBy = signedByDomain(raw)
+	}
 	spliced, err := json.Marshal(parsed)
 	if err != nil {
 		return "", newError(CodeInternal, err.Error())
@@ -976,23 +985,62 @@ func (s *Session) fetchRawLocked(mailbox string, uid int64, uidvalidity int64) (
 	// so after any expunge the bridge would return a different message than the
 	// one the user opened — including a different OTP. The rest of the
 	// repository fetches bodies the same way (internal/provider/imap/body.go:143).
-	items, err := s.client.Fetch(goimap.UIDSetNum(goimap.UID(uid)), &goimap.FetchOptions{
+	fetch := s.client.Fetch(goimap.UIDSetNum(goimap.UID(uid)), &goimap.FetchOptions{
 		UID:          true,
 		BodySection:  []*goimap.FetchItemBodySection{section},
 		RFC822Size:   true,
 		InternalDate: true,
-	}).Collect()
-	if err != nil {
+	})
+	raw, fetchedUID, found, tooLarge, readErr := readFetchedBody(fetch)
+	if err := fetch.Close(); err != nil {
 		return nil, 0, classify(err, ctx)
 	}
-	if len(items) == 0 {
-		return nil, 0, newError(CodeProtocol, "message not found")
+	if readErr != nil {
+		return nil, 0, classify(readErr, ctx)
 	}
-	raw := items[0].FindBodySection(section)
-	if len(raw) > maxFetchBytes {
+	if tooLarge {
 		return nil, 0, newError(CodeTooLarge, "message exceeds the parse limit")
 	}
-	return raw, items[0].UID, nil
+	if !found {
+		return nil, 0, newError(CodeProtocol, "message not found")
+	}
+	return raw, fetchedUID, nil
+}
+
+// fetchLimit is maxFetchBytes, a variable only so a test can make a small message oversized.
+var fetchLimit int64 = maxFetchBytes
+
+// readFetchedBody reads the one message a UID FETCH of BODY.PEEK[] returns, keeping at most fetchLimit bytes. The
+// literal states its length before its first byte, so an oversized message is refused there: what is left of it is
+// drained by imapclient into nothing rather than collected, so a large attachment no longer passes through memory
+// before the limit applies (2026-12-01 R49). A server that understates the length is still cut off at the limit.
+func readFetchedBody(fetch *imapclient.FetchCommand) (raw []byte, uid goimap.UID, found, tooLarge bool, err error) {
+	for message := fetch.Next(); message != nil; message = fetch.Next() {
+		for item := message.Next(); item != nil; item = message.Next() {
+			switch data := item.(type) {
+			case imapclient.FetchItemDataUID:
+				uid = data.UID
+			case imapclient.FetchItemDataBodySection:
+				if found || tooLarge || data.Literal == nil {
+					continue
+				}
+				if data.Literal.Size() > fetchLimit {
+					tooLarge = true
+					continue
+				}
+				body, readErr := io.ReadAll(io.LimitReader(data.Literal, fetchLimit+1))
+				if readErr != nil {
+					return nil, 0, false, false, readErr
+				}
+				if int64(len(body)) > fetchLimit {
+					tooLarge = true
+					continue
+				}
+				raw, found = body, true
+			}
+		}
+	}
+	return raw, uid, found, tooLarge, nil
 }
 
 // StartIdle begins watching a mailbox over a second, dedicated connection and
@@ -1369,6 +1417,10 @@ func DetectOTPIn(subject, text, html string) string {
 func OTPScanText(subject, text, html string) string {
 	return mail.OTPScanText(subject, text, html)
 }
+
+// DecodeHeaderText decodes the RFC 2047 encoded words in header text, for
+// senders a client cached before quoted ones were decoded.
+func DecodeHeaderText(text string) string { return mail.DecodeHeaderText(text) }
 
 func (s *Session) usable() error {
 	if s.closed || s.client == nil {

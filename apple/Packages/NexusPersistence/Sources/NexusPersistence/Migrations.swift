@@ -243,6 +243,16 @@ public struct MigrationRunner: Sendable {
                 );
                 """
             ]
+        ),
+        // How far back each folder has been read page by page. "Load older" continues from here; the oldest cached
+        // message may be a single old one that a server search or the starred view brought in.
+        Migration(
+            version: 13,
+            name: "folder_paging_position",
+            upSQL: [
+                "ALTER TABLE folders ADD COLUMN paged_to_uid INTEGER NOT NULL DEFAULT 0;",
+                "UPDATE folders SET paged_to_uid = COALESCE((SELECT MIN(uid) FROM messages WHERE folder_id = folders.id), 0);"
+            ]
         )
     ]
 

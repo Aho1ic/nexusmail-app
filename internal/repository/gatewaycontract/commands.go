@@ -2,12 +2,14 @@ package gatewaycontract
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"nexusmail/internal/domain"
+	"nexusmail/internal/ports"
 )
 
 // RunCommandApply pins the control-plane command protocol (§11.7, §13.5) against any backend.
@@ -174,4 +176,97 @@ func RunCommandApply(t *testing.T, store commandApplier) {
 // commandApplier is the narrow view the suite needs, so it cannot accidentally depend on the tenant store.
 type commandApplier interface {
 	ApplyGrantCommand(ctx context.Context, command domain.GrantCommand) (domain.GrantCommandResult, error)
+}
+
+// grantStore is what RunGrantWindows needs: grants delivered and revoked by command, and spent by creation.
+type grantStore interface {
+	commandApplier
+	ports.GrantRevoker
+	ports.GatewayTenantStore
+}
+
+// RunGrantWindows pins that a grant pays only while it is usable (2026-12-01 R38). The gateway used to pool every
+// grant into one balance that knew only a count, so a grant that expired or that Control revoked kept paying.
+func RunGrantWindows(t *testing.T, store grantStore) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	day := time.UnixMilli(now).UTC().Format("2006-01-02")
+	seq := 0
+	spend := func(t *testing.T, owner string) error {
+		t.Helper()
+		seq++
+		_, err := store.CreateMailboxWithEntitlement(ctx, domain.CreateMailboxRequest{
+			Mailbox: mailboxFor(owner, fmt.Sprintf("gw%d-%d@temp.example", seq, time.Now().UnixNano()), now),
+			Source:  domain.EntitlementManualGrant, Day: day, NowMs: now,
+		})
+		return err
+	}
+	deliver := func(t *testing.T, owner, grantID string, units int, startsAt, expiresAt int64) domain.GrantCommandResult {
+		t.Helper()
+		result, err := store.ApplyGrantCommand(ctx, domain.GrantCommand{
+			CommandID: fmt.Sprintf("cmd-%s-%s", owner, grantID), GrantID: grantID, OwnerID: owner, Units: units,
+			PolicyVersion: "free_daily_v1", StartsAtMs: startsAt, ExpiresAtMs: expiresAt, Reason: "test",
+		})
+		if err != nil {
+			t.Fatalf("deliver %s: %v", grantID, err)
+		}
+		return result
+	}
+
+	t.Run("an expired grant does not pay", func(t *testing.T) {
+		owner := fmt.Sprintf("gw-expired-%d", now)
+		if result := deliver(t, owner, "g-old", 2, now-2_000, now-1); result.Remaining != 0 {
+			t.Errorf("an expired grant is reported as %d spendable units", result.Remaining)
+		}
+		if err := spend(t, owner); !errors.Is(err, ports.ErrExhausted) {
+			t.Fatalf("spending an expired grant: err = %v, want ErrExhausted", err)
+		}
+	})
+
+	t.Run("a revoked grant stops paying and keeps what it paid for", func(t *testing.T) {
+		owner := fmt.Sprintf("gw-revoked-%d", now)
+		deliver(t, owner, "g-1", 2, now-1, now+86_400_000)
+		if err := spend(t, owner); err != nil {
+			t.Fatalf("first spend: %v", err)
+		}
+		if err := store.RevokeGrantCommand(ctx, owner, "g-1", now); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		if err := store.RevokeGrantCommand(ctx, owner, "g-1", now+5); err != nil {
+			t.Fatalf("a repeated revocation: %v", err)
+		}
+		if err := spend(t, owner); !errors.Is(err, ports.ErrExhausted) {
+			t.Fatalf("spending a revoked grant: err = %v, want ErrExhausted", err)
+		}
+	})
+
+	t.Run("a revocation that arrives first keeps the grant revoked", func(t *testing.T) {
+		owner := fmt.Sprintf("gw-early-%d", now)
+		if err := store.RevokeGrantCommand(ctx, owner, "g-late", now); err != nil {
+			t.Fatalf("revoke before delivery: %v", err)
+		}
+		if result := deliver(t, owner, "g-late", 3, now-1, now+86_400_000); result.Remaining != 0 {
+			t.Errorf("the revoked grant's delivery made %d units spendable", result.Remaining)
+		}
+		if err := spend(t, owner); !errors.Is(err, ports.ErrExhausted) {
+			t.Fatalf("spending a grant revoked before delivery: err = %v, want ErrExhausted", err)
+		}
+	})
+
+	t.Run("the grant expiring first pays first", func(t *testing.T) {
+		owner := fmt.Sprintf("gw-order-%d", now)
+		deliver(t, owner, "g-long", 1, now-1, now+30*86_400_000)
+		deliver(t, owner, "g-short", 1, now-1, now+86_400_000)
+		if err := spend(t, owner); err != nil {
+			t.Fatalf("spend: %v", err)
+		}
+		// Revoking the long grant leaves nothing if the short one paid first, as it should have.
+		if err := store.RevokeGrantCommand(ctx, owner, "g-long", now); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		if err := spend(t, owner); !errors.Is(err, ports.ErrExhausted) {
+			t.Fatalf("after the long grant's revocation: err = %v, want ErrExhausted (the long grant paid first)", err)
+		}
+	})
 }

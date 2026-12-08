@@ -3,8 +3,9 @@ services:
     build:
       context: .
       args:
-        VERSION: ${VERSION:-0.8.0}
-    image: nexusmail:local
+        VERSION: ${VERSION:-local}
+    # Set NEXUSMAIL_IMAGE to run a published image instead of building one (see .env.example).
+    image: ${NEXUSMAIL_IMAGE:-nexusmail:local}
     restart: unless-stopped
     init: true
     # Published on loopback only by default: the web UI and the login endpoint
@@ -29,6 +30,7 @@ services:
       NEXUSMAIL_BLOB_CACHE_BYTES: ${NEXUSMAIL_BLOB_CACHE_BYTES:-2147483648}
       NEXUSMAIL_MAX_OUTBOUND_BYTES: ${NEXUSMAIL_MAX_OUTBOUND_BYTES:-20971520}
       NEXUSMAIL_LOG_LEVEL: ${NEXUSMAIL_LOG_LEVEL:-info}
+      NEXUSMAIL_MAIL_PROXY_URL: ${NEXUSMAIL_MAIL_PROXY_URL:-}
       # TempMail Gateway: inbound HMAC secret (empty disables /api/v1/inbound/*),
       # lifecycle tuning, and optional embedded LMTP. See .env.example.
       NEXUSMAIL_INBOUND_SECRET: ${NEXUSMAIL_INBOUND_SECRET:-}

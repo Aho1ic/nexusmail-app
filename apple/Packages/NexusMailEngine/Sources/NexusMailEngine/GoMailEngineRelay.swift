@@ -49,11 +49,13 @@ extension GoMailEngine {
         guard let status = MobilebridgeGetMailRelayRouteStatus() else { return .none }
         return MailRelayRouteStatus(
             isConfigured: status.configured, tunnels: status.tunnels,
-            lastUsedAt: status.lastUsedMs > 0 ? Date(timeIntervalSince1970: Double(status.lastUsedMs) / 1000) : nil
+            lastUsedAt: status.lastUsedMs > 0 ? Date(timeIntervalSince1970: Double(status.lastUsedMs) / 1000) : nil,
+            lastFailure: status.lastFailure
         )
     }
 
-    /// The loopback SOCKS5 entry the app's own HTTPS requests use while the relay route may be needed.
+    /// The loopback SOCKS5 entry the app's own HTTPS requests use while the relay route may be needed. Ask before each
+    /// use: an entry that stopped answering is replaced by a new one, on another port.
     public func startMailRelayLoopback() throws -> MailProxyConfiguration {
         var error: NSError?
         guard let entry = MobilebridgeStartMailRelayLoopback(&error) else { throw Self.map(error) }

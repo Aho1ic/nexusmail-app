@@ -48,6 +48,34 @@ var otpKeywords = []string{
 	"code is", "code:",
 	"secret code", "temporary code", "backup code",
 	"sms code", "email code", "2fa code", "totp",
+	// The app's other languages, the same list as the Swift extractor
+	// (OTPExtractor.keywords). The subject check that decides whether a
+	// notification or widget may show a subject runs here, so a keyword missing
+	// from this list put a Japanese or Korean code on the lock screen
+	// (2026-12-01 R04).
+	// Traditional Chinese.
+	"驗證代碼", "確認碼", "安全碼", "安全代碼", "動態密碼", "動態碼", "一次性密碼", "登入碼", "認證碼", "啟用碼",
+	"你的代碼", "此代碼",
+	// Japanese.
+	"認証コード", "確認コード", "認証番号", "確認番号", "ワンタイムパスワード", "ワンタイムコード",
+	"セキュリティコード", "パスコード", "ログインコード", "検証コード",
+	// Korean.
+	"인증번호", "인증 번호", "인증코드", "인증 코드", "확인코드", "확인 코드", "보안코드", "보안 코드",
+	"일회용 비밀번호", "로그인 코드",
+	// German.
+	"bestätigungscode", "verifizierungscode", "sicherheitscode", "einmalpasswort", "einmalcode",
+	"anmeldecode", "zugangscode", "ihr code", "dein code", "code lautet",
+	// French.
+	"code de vérification", "code de validation", "code de confirmation", "code de sécurité",
+	"code à usage unique", "mot de passe à usage unique", "code de connexion", "code d'accès", "code d’accès",
+	"votre code",
+	// Spanish.
+	"código de verificación", "código de validación", "código de confirmación", "código de seguridad",
+	"código de acceso", "código de un solo uso", "contraseña de un solo uso", "código de inicio de sesión",
+	"tu código", "su código",
+	// Portuguese (Brazil).
+	"código de verificação", "código de validação", "código de confirmação", "código de segurança",
+	"código de acesso", "código de uso único", "senha de uso único", "código de login", "seu código",
 }
 
 // DetectOTP reports the one-time code a message carries, if any.

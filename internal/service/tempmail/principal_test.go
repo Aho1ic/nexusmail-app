@@ -130,3 +130,18 @@ func TestServiceCurrentPrincipalDefaultsToLocalOwner(t *testing.T) {
 		t.Errorf("invalid resolved principal should be rejected, got %v", err)
 	}
 }
+
+// 2026-12-01 R37: a cached active status stops funding a paid mailbox at the paid-until Control stated, and a
+// snapshot without one is decided by the status alone.
+func TestSubscriptionGrantsOnlyUntilItsDeadline(t *testing.T) {
+	live := domain.EntitlementSnapshot{SubscriptionActive: true, SubscriptionPaidUntilMs: 1_000}
+	if !SubscriptionGrantsAt(live, 999) || SubscriptionGrantsAt(live, 1_000) {
+		t.Error("the deadline is not applied at the request's time")
+	}
+	if !SubscriptionGrantsAt(domain.EntitlementSnapshot{SubscriptionActive: true}, 1<<50) {
+		t.Error("a snapshot with no stated deadline was refused")
+	}
+	if SubscriptionGrantsAt(domain.EntitlementSnapshot{SubscriptionPaidUntilMs: 1_000}, 1) {
+		t.Error("an inactive subscription granted")
+	}
+}

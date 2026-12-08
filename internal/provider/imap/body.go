@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -335,7 +336,11 @@ func (s *Supervisor) FetchAttachment(ctx context.Context, messageID, attachmentI
 		return domain.BlobObject{}, attachment, err
 	}
 	section := &goimap.FetchItemBodySection{Part: path, Peek: true}
-	items, err := client.Fetch(goimap.UIDSetNum(goimap.UID(location.UID)), &goimap.FetchOptions{UID: true, BodySection: []*goimap.FetchItemBodySection{section}}).Collect()
+	// BODYSTRUCTURE comes with the part: a section fetched by number is still in
+	// its transfer encoding, and the structure says which one (R14).
+	items, err := client.Fetch(goimap.UIDSetNum(goimap.UID(location.UID)), &goimap.FetchOptions{
+		UID: true, BodyStructure: &goimap.FetchItemBodyStructure{}, BodySection: []*goimap.FetchItemBodySection{section},
+	}).Collect()
 	if err != nil || len(items) == 0 {
 		if err == nil {
 			err = ports.NotFoundf("attachment not found")
@@ -351,7 +356,17 @@ func (s *Supervisor) FetchAttachment(ctx context.Context, messageID, attachmentI
 		// attachment.
 		return domain.BlobObject{}, attachment, ports.NotFoundf("attachment part not found")
 	}
-	blob, err := s.blobs.Put(ctx, bytes.NewReader(body), "cache")
+	encoding, found := partEncoding(items[0].BodyStructure, path)
+	if !found {
+		// Without the part's encoding the bytes cannot be vouched for; caching them
+		// as ready would serve them for good.
+		return domain.BlobObject{}, attachment, ports.Unavailablef("attachment structure unavailable")
+	}
+	decoded, err := mailparser.DecodeTransferEncoding(encoding, body)
+	if err != nil {
+		return domain.BlobObject{}, attachment, ports.Unavailablef("attachment could not be decoded")
+	}
+	blob, err := s.blobs.Put(ctx, bytes.NewReader(decoded), "cache")
 	if err != nil {
 		return domain.BlobObject{}, attachment, err
 	}
@@ -361,6 +376,26 @@ func (s *Supervisor) FetchAttachment(ctx context.Context, messageID, attachmentI
 	attachment.BlobID = &blob.ID
 	attachment.FetchState = "ready"
 	return blob, attachment, nil
+}
+
+// partEncoding finds the Content-Transfer-Encoding of the part at path in a
+// message's BODYSTRUCTURE.
+func partEncoding(structure goimap.BodyStructure, path []int) (string, bool) {
+	if structure == nil {
+		return "", false
+	}
+	encoding, found := "", false
+	structure.Walk(func(at []int, part goimap.BodyStructure) bool {
+		if found {
+			return false
+		}
+		if single, ok := part.(*goimap.BodyStructureSinglePart); ok && slices.Equal(at, path) {
+			encoding, found = single.Encoding, true
+			return false
+		}
+		return true
+	})
+	return encoding, found
 }
 
 func parsePartID(value string) ([]int, error) {

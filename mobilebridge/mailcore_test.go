@@ -1007,3 +1007,36 @@ func TestClassifyMapsStableCodes(t *testing.T) {
 }
 
 var _ = bytes.MinRead // keep bytes imported for the parser fixtures above
+
+// TestAnOversizedMessageIsRefusedBeforeItIsRead pins 2026-12-01 R49: the length the server states for the body
+// decides, and the session stays usable for the next message.
+func TestAnOversizedMessageIsRefusedBeforeItIsRead(t *testing.T) {
+	server := startStubIMAPServer(t)
+	session, err := Dial(&ConnectConfig{
+		Host: "localhost", Port: server.port, Username: "user", TLSMode: "implicit", StallSeconds: 10,
+	}, "secret", nil)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	listed, err := session.ListMessagesJSON("INBOX", 10)
+	if err != nil {
+		t.Fatalf("ListMessagesJSON failed: %v", err)
+	}
+	var messages []MessageInfo
+	if err := json.Unmarshal([]byte(listed), &messages); err != nil || len(messages) == 0 {
+		t.Fatalf("list JSON: %v (%s)", err, listed)
+	}
+	uid := messages[0].UID
+
+	previous := fetchLimit
+	fetchLimit = 64
+	_, err = session.FetchParseJSON("INBOX", uid)
+	fetchLimit = previous
+	if err == nil || !strings.HasPrefix(err.Error(), CodeTooLarge) {
+		t.Fatalf("FetchParseJSON over the limit = %v, want %s", err, CodeTooLarge)
+	}
+	if _, err := session.FetchParseJSON("INBOX", uid); err != nil {
+		t.Fatalf("the session did not survive the refusal: %v", err)
+	}
+}

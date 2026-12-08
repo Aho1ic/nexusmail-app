@@ -48,6 +48,10 @@ const (
 	// ScopePersonalMailWake lets the official watcher ask for a personal-mail push. The watcher authenticates
 	// with its own key and audience, so this is the only thing its credential can do here.
 	ScopePersonalMailWake = "personal_mail.wake"
+	// ScopeCallsReport lets the gateway deliver its request log rows; ScopeUsageReport lets it deliver its daily
+	// committed counts. Both are write-only: neither lets the gateway read anything back.
+	ScopeCallsReport = "calls.report"
+	ScopeUsageReport = "usage.report"
 )
 
 // Caller is an authenticated internal caller.

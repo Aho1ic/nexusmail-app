@@ -262,8 +262,22 @@ func (c *ConfigClient) fetch(ctx context.Context) (internalapi.CurrentConfigResp
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusNotFound {
-		// Nothing published for this kind. The node keeps what it has, which is the conservative outcome: a
-		// deployment that has not published a version is not telling its nodes to run nothing.
+		// Nothing published for this kind — but only when the control plane says so. A 404 without that code is the
+		// router's own answer for a path it does not serve, and reading it as "nothing published" kept the
+		// production gateway silently following nothing while a version was in force (2026-12-06).
+		var envelope struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&envelope)
+		if envelope.Error.Code != internalapi.CodeVersionNotFound {
+			return internalapi.CurrentConfigResponse{}, fmt.Errorf(
+				"the configuration fetch returned 404 without %q: the control plane does not serve %s",
+				internalapi.CodeVersionNotFound, internalapi.ConfigRouteBasePath)
+		}
+		// The node keeps what it has, which is the conservative outcome: a deployment that has not published a
+		// version is not telling its nodes to run nothing.
 		return internalapi.CurrentConfigResponse{}, ports.NotFoundf("no %s configuration has been published", c.kind)
 	}
 	if response.StatusCode != http.StatusOK {

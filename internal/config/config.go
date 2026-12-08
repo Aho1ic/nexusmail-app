@@ -38,6 +38,7 @@ type Config struct {
 	SessionMaxTTL    time.Duration
 	ShutdownTimeout  time.Duration
 	LogLevel         string
+	MailProxyURL     string
 	// TrustedProxies lists the hops allowed to set X-Forwarded-For. Empty means
 	// the peer address is the client address, which is what a direct bind wants:
 	// otherwise the login throttle can be sidestepped by forging the header.
@@ -91,6 +92,7 @@ func Load() (Config, error) {
 		"NEXUSMAIL_INBOUND_SECRET", "NEXUSMAIL_INBOUND_DEDUP_SECRET",
 		"NEXUSMAIL_GOOGLE_CLIENT_ID", "NEXUSMAIL_GOOGLE_CLIENT_SECRET",
 		"NEXUSMAIL_MICROSOFT_CLIENT_ID", "NEXUSMAIL_MICROSOFT_CLIENT_SECRET",
+		"NEXUSMAIL_MAIL_PROXY_URL",
 	)
 	if err != nil {
 		return Config{}, err
@@ -107,6 +109,7 @@ func Load() (Config, error) {
 		SessionMaxTTL:    7 * 24 * time.Hour,
 		ShutdownTimeout:  15 * time.Second,
 		LogLevel:         env("NEXUSMAIL_LOG_LEVEL", "info"),
+		MailProxyURL:     secrets["NEXUSMAIL_MAIL_PROXY_URL"],
 		TrustedProxies:   splitList(os.Getenv("NEXUSMAIL_TRUSTED_PROXIES")),
 		TranslateURL:     strings.TrimSpace(os.Getenv("NEXUSMAIL_TRANSLATE_URL")),
 		Google: OAuthProvider{

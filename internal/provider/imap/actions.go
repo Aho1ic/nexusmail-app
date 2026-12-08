@@ -144,9 +144,20 @@ func (s *Supervisor) moveToMailbox(ctx context.Context, client *imapclient.Clien
 	// behind on the server is one the user archived here and still sees in the
 	// provider's own web client. QQ advertises neither MOVE nor UIDPLUS on some
 	// connections, which is exactly the path that has to remove it.
-	expungeSafe, err := noPendingDeletes(client)
-	if err != nil {
-		return err
+	uidPlus := client.Caps().Has(goimap.CapUIDPlus)
+	if !uidPlus {
+		// Without UIDPLUS only a plain EXPUNGE removes the source, and it removes
+		// every \Deleted message in the mailbox. When another client has deletes
+		// pending, the move is refused before anything is written: refused after
+		// the COPY, as it used to be, it left a duplicate in the destination
+		// (2026-12-01 R03).
+		safe, err := noPendingDeletes(client, 0)
+		if err != nil {
+			return err
+		}
+		if !safe {
+			return ports.Conflictf("cannot move the message: the mailbox has other messages marked deleted and the provider lacks UIDPLUS")
+		}
 	}
 	copyData, err := client.Copy(uidSet, destination.RemoteName).Wait()
 	if err != nil {
@@ -155,26 +166,28 @@ func (s *Supervisor) moveToMailbox(ctx context.Context, client *imapclient.Clien
 	if _, err = client.Store(uidSet, &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Collect(); err != nil {
 		return err
 	}
-	switch {
-	case client.Caps().Has(goimap.CapUIDPlus):
+	if uidPlus {
 		if _, err = client.UIDExpunge(uidSet).Collect(); err != nil {
 			return err
 		}
-	case expungeSafe:
-		// Plain EXPUNGE removes every \Deleted message in the mailbox, so it is only
-		// safe when this message is the only one carrying the flag. Another client's
-		// pending deletes must not be finalised as a side effect of archiving.
+	} else {
+		// Asked again just before the EXPUNGE: another client may have marked mail
+		// deleted since the first check, and EXPUNGE would make that permanent as a
+		// side effect of this move. Then the flag set here is taken back and the
+		// move reported as not done; the copy already made stays in the
+		// destination. One round trip of exposure remains, which no command short
+		// of UIDPLUS or MOVE can close.
+		safe, err := noPendingDeletes(client, uint32(location.UID))
+		if err != nil {
+			return err
+		}
+		if !safe {
+			_, _ = client.Store(uidSet, &goimap.StoreFlags{Op: goimap.StoreFlagsDel, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Collect()
+			return ports.Conflictf("move left the message in place: another client marked messages deleted meanwhile and the provider lacks UIDPLUS")
+		}
 		if _, err = client.Expunge().Collect(); err != nil {
 			return err
 		}
-	default:
-		// Plain EXPUNGE is unsafe here. Leaving the message on the server while
-		// recording a local archive makes the two clients disagree — the user
-		// filed it here and still sees it in the provider's webmail. Fail instead
-		// so the UI can report the truth and the location mapping stays put.
-		// (The COPY already happened; the source still holds the message with
-		// \Deleted until a later safe expunge or UIDPLUS pass.)
-		return ports.Conflictf("archive left message on server: mailbox has other \\Deleted messages and provider lacks UIDPLUS")
 	}
 	var destinationUID *uint32
 	if copyData != nil {
@@ -191,7 +204,9 @@ func (s *Supervisor) moveToMailbox(ctx context.Context, client *imapclient.Clien
 // answers true. An error, or a response whose set cannot be read as UIDs, answers
 // false, because losing another client's pending deletes is worse than leaving one
 // archived message on the server.
-func noPendingDeletes(client *imapclient.Client) (bool, error) {
+//
+// own, when not zero, is a UID this caller flagged itself and is allowed in the set.
+func noPendingDeletes(client *imapclient.Client, own uint32) (bool, error) {
 	data, err := client.UIDSearch(&goimap.SearchCriteria{Flag: []goimap.Flag{goimap.FlagDeleted}}, nil).Wait()
 	if err != nil {
 		return false, err
@@ -209,7 +224,12 @@ func noPendingDeletes(client *imapclient.Client) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	return len(uids) == 0, nil
+	for _, uid := range uids {
+		if uint32(uid) != own || own == 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // archiveCandidateNames are the mailbox names tried when creating an archive

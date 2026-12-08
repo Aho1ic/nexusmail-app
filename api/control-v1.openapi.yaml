@@ -236,7 +236,12 @@ paths:
                   outcome: { type: string, enum: [granted, same_owner, conflict, rejected] }
                   environment: { type: string }
                   original_transaction_id: { type: string }
-                  entitlement_restored: { type: boolean }
+                  entitlement_restored:
+                    type: boolean
+                    description: >-
+                      Whether the account holds the entitlement now: the purchase is this account's and its current
+                      billing state grants access. An owned purchase that has expired or was refunded reports false
+                      with outcome granted or same_owner; outcome alone says who owns the purchase.
                   recovery_request_id: { type: string }
                   message: { type: string }
         '400': { $ref: '#/components/responses/Error' }
@@ -485,36 +490,46 @@ components:
         created_at_ms: { type: integer, format: int64 }
         last_seen_at_ms: { type: integer, format: int64 }
 
+    # Today's free usage is not part of this view: the gateway records it and reports it at its own
+    # GET /api/gateway/v2/me/entitlements. Nor is an "applied" revision, which nothing acknowledges.
     UserEntitlements:
       type: object
       required:
         - tier
         - status
-        - daily_free_quota
+        - terms
+        - subscription
         - server_time_ms
       properties:
+        # subscriber while the subscription funds paid mailboxes (active or grace), free otherwise.
         tier: { type: string, enum: [free, subscriber] }
-        status: { type: string, enum: [active, grace, billing_retry, expired] }
-        daily_free_quota:
-          type: object
-          required: [used, limit, reset_at_ms]
-          properties:
-            used: { type: integer }
-            limit: { type: integer }
-            reset_at_ms: { type: integer, format: int64 }
+        # The subscription's lifecycle, the same value as subscription.status.
+        status: { type: string, enum: [free, active, grace, billing_retry, expired, revoked] }
+        plan_version_id: { type: string }
+        revision: { type: integer, format: int64 }
+        # The free plan's terms. The free allowance is kept alongside a subscription.
+        terms: { type: object }
+        capabilities: { type: object }
+        manual_grants: { type: array, items: { type: object } }
         # The paid state, in the several states of the platform spec rather than as a boolean: a
         # "will_renew" flag alone would collapse grace and billing-retry into "not active" and cut off a
-        # user Apple still considers paid. `product_id` is the store product this subscription is for, so
-        # the client can name the plan it owns without trusting its own purchase record.
+        # user Apple still considers paid. `status` is the purchase's lifecycle — an expired, revoked or
+        # billing-retry purchase is reported as such, with its product — and `grants_paid_allocation` says
+        # whether it funds paid mailboxes now, until `paid_until_ms` (the paid period's end, or Apple's grace
+        # deadline). `terms` are the paid tier's limits, present only while it grants. `product_id` is the
+        # store product, so the client can name the plan it owns without trusting its own purchase record.
         subscription:
           type: object
-          required: [status, plan_version, expires_at_ms, product_id, will_renew]
+          required: [status, grants_paid_allocation, paid_until_ms, plan_version, expires_at_ms, product_id, will_renew]
           properties:
             status: { type: string, enum: [free, active, grace, billing_retry, expired, revoked] }
+            grants_paid_allocation: { type: boolean }
+            paid_until_ms: { type: integer, format: int64 }
             plan_version: { type: string }
             expires_at_ms: { type: integer, format: int64 }
             product_id: { type: string }
             will_renew: { type: boolean }
+            terms: { type: object }
         server_time_ms: { type: integer, format: int64 }
 
     ErrorPayload:

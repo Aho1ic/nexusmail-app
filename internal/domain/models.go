@@ -129,13 +129,17 @@ type Draft struct {
 	RemoteUIDValidity *uint32 `json:"remote_uid_validity,omitempty"`
 	RemoteUID         *uint32 `json:"remote_uid,omitempty"`
 	RemoteUpdatedAt   *int64  `json:"remote_updated_at,omitempty"`
-	AttemptCount      int     `json:"attempt_count"`
-	NextAttemptAt     *int64  `json:"next_attempt_at,omitempty"`
-	LastSMTPCode      *int    `json:"last_smtp_code,omitempty"`
-	LastError         *string `json:"last_error,omitempty"`
-	SentAt            *int64  `json:"sent_at,omitempty"`
-	CreatedAt         int64   `json:"created_at"`
-	UpdatedAt         int64   `json:"updated_at"`
+	// RemoteIncomplete marks a draft imported from the provider without all of its
+	// content (attachments, or a body over the inline import cap). It is shown but
+	// not saved, synced or sent from here; the provider's copy stays as it is.
+	RemoteIncomplete bool    `json:"remote_incomplete" gorm:"column:remote_incomplete"`
+	AttemptCount     int     `json:"attempt_count"`
+	NextAttemptAt    *int64  `json:"next_attempt_at,omitempty"`
+	LastSMTPCode     *int    `json:"last_smtp_code,omitempty"`
+	LastError        *string `json:"last_error,omitempty"`
+	SentAt           *int64  `json:"sent_at,omitempty"`
+	CreatedAt        int64   `json:"created_at"`
+	UpdatedAt        int64   `json:"updated_at"`
 }
 
 func (Draft) TableName() string { return "drafts" }

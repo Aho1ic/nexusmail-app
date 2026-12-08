@@ -73,6 +73,15 @@ func (s *Supervisor) connect(ctx context.Context, account domain.Account, handle
 		WordDecoder: &mime.WordDecoder{CharsetReader: messagecharset.Reader},
 	}
 	address := net.JoinHostPort(account.IMAPHost, strconv.Itoa(account.IMAPPort))
+	dial := options.Dialer.DialContext
+	if s.dialContext != nil {
+		dial = s.dialContext
+	}
+	dialTCP := func() (net.Conn, error) {
+		dialCtx, cancel := context.WithTimeout(ctx, options.Dialer.Timeout)
+		defer cancel()
+		return dial(dialCtx, "tcp", address)
+	}
 	// Bounded tightly for setup and widened to the caller's window once the
 	// connection is authenticated and handed back.
 	setup := min(stall, setupStallWindow)
@@ -89,14 +98,14 @@ func (s *Supervisor) connect(ctx context.Context, account domain.Account, handle
 	case account.IMAPTLSMode == "starttls":
 		// The guard wraps the raw socket and STARTTLS layers on top of it, so the
 		// deadline still governs every byte the TLS layer reads.
-		conn, dialErr := options.Dialer.DialContext(ctx, "tcp", address)
+		conn, dialErr := dialTCP()
 		if dialErr != nil {
 			return nil, dialErr
 		}
 		guard = newStallGuard(conn, setup)
 		client, err = imapclient.NewStartTLS(guard, options)
 	default:
-		conn, dialErr := options.Dialer.DialContext(ctx, "tcp", address)
+		conn, dialErr := dialTCP()
 		if dialErr != nil {
 			return nil, dialErr
 		}

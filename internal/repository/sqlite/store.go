@@ -467,7 +467,9 @@ func (s *Store) BatchCreateOrUpdateMessages(ctx context.Context, items []ports.M
 				if err := tx.Model(&domain.Message{}).Where("id = ?", existingID).Updates(map[string]any{
 					"subject": item.Message.Subject, "sender": item.Message.Sender, "recipients": item.Message.Recipients,
 					"from_json": item.Message.FromJSON, "to_json": item.Message.ToJSON, "cc_json": item.Message.CCJSON,
-					"is_read": item.Message.IsRead, "is_starred": item.Message.IsStarred,
+					// Rows synced before Reply-To was stored hold "[]"; a re-sync fills it in.
+					"reply_to_json": item.Message.ReplyToJSON,
+					"is_read":       item.Message.IsRead, "is_starred": item.Message.IsStarred,
 					// has_attachments is re-derived from BodyStructure on every fetch, so
 					// including it here is what lets a re-sync correct rows written before
 					// ingest set the column at all — those rows are stuck at the schema

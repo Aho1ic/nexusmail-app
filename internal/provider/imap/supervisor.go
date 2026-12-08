@@ -58,7 +58,8 @@ type Supervisor struct {
 	// previous one.
 	lastSyncReq sync.Map
 	// dial overrides transport establishment in tests; nil uses TLS to the account host.
-	dial func(context.Context, domain.Account) (net.Conn, error)
+	dial        func(context.Context, domain.Account) (net.Conn, error)
+	dialContext func(context.Context, string, string) (net.Conn, error)
 	// commandStall overrides commandStallWindow so a test can drive the recovery
 	// path without waiting out the production window.
 	commandStall time.Duration
@@ -76,11 +77,23 @@ type Supervisor struct {
 	failProbe atomic.Bool
 }
 
-func NewSupervisor(repo ports.Repository, blobs ports.BlobStore, accounts *accountservice.Service, tokens TokenProvider, events ports.Publisher) *Supervisor {
-	return &Supervisor{
+type Option func(*Supervisor)
+
+// WithDialContext replaces only TCP establishment; TLS and authentication remain
+// owned by the supervisor. Options are applied before any workers are started.
+func WithDialContext(dial func(context.Context, string, string) (net.Conn, error)) Option {
+	return func(s *Supervisor) { s.dialContext = dial }
+}
+
+func NewSupervisor(repo ports.Repository, blobs ports.BlobStore, accounts *accountservice.Service, tokens TokenProvider, events ports.Publisher, options ...Option) *Supervisor {
+	s := &Supervisor{
 		repo: repo, blobs: blobs, accounts: accounts, tokens: tokens, events: events,
 		runtimes: make(map[int64]*runtime), bodyQueue: make(chan int64, 256), bodySlots: make(chan struct{}, 4),
 	}
+	for _, option := range options {
+		option(s)
+	}
+	return s
 }
 
 func (s *Supervisor) Start(ctx context.Context) error {

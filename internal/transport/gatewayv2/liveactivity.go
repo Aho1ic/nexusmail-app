@@ -151,18 +151,25 @@ func (l *LiveActivities) RegisterFor(mailbox domain.TenantMailbox, credential Li
 	if state.MessageCount < mailbox.AcceptedMessageCount {
 		entry.state.MessageCount = mailbox.AcceptedMessageCount
 	}
-	now := l.now()
-	id := mailbox.ID
-	schedule := func(at int64, event string) {
-		if delay := time.UnixMilli(at).Sub(now); delay > 0 {
-			entry.timers = append(entry.timers, l.after(delay, func() { l.timed(id, entry, event) }))
-		}
-	}
-	schedule(mailbox.AcceptUntilMs-lastMinutes.Milliseconds(), "update")
-	schedule(mailbox.AcceptUntilMs, "update")
-	schedule(mailbox.ReadUntilMs, "end")
+	l.armLocked(mailbox.ID, entry)
 	tokens[token] = entry
 	return nil
+}
+
+// armLocked (re)schedules the pushes that recolour the island and end it, from the entry's deadlines. The caller
+// holds l.mu.
+func (l *LiveActivities) armLocked(mailboxID int64, entry *liveActivity) {
+	stopAll(entry.timers)
+	entry.timers = nil
+	now := l.now()
+	schedule := func(at int64, event string) {
+		if delay := time.UnixMilli(at).Sub(now); delay > 0 {
+			entry.timers = append(entry.timers, l.after(delay, func() { l.timed(mailboxID, entry, event) }))
+		}
+	}
+	schedule(entry.acceptUntil-lastMinutes.Milliseconds(), "update")
+	schedule(entry.acceptUntil, "update")
+	schedule(entry.readUntil, "end")
 }
 
 // dropOldest forgets the registration whose timers were set first (the map has no order, so by read deadline,
@@ -290,6 +297,13 @@ func (l *LiveActivities) Arrived(mailbox domain.TenantMailbox, from, code string
 	var updates []update
 	l.mu.Lock()
 	for _, entry := range l.entries[mailbox.ID] {
+		// The delivery that fills a mailbox closes it early: its read window shrinks to the closed read-only time.
+		// The island ends at the new deadline rather than the one it was registered with, so its code is not shown
+		// after the app has stopped letting the person read the mail (2026-12-01 R16).
+		if mailbox.ReadUntilMs > 0 && mailbox.ReadUntilMs < entry.readUntil {
+			entry.readUntil = mailbox.ReadUntilMs
+			l.armLocked(mailbox.ID, entry)
+		}
 		entry.state.MessageCount = max(entry.state.MessageCount+1, mailbox.AcceptedMessageCount)
 		entry.state.LatestSender = displayName(from)
 		urgent := code != "" && code != entry.state.Code

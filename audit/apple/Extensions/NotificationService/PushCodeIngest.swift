@@ -24,15 +24,17 @@ enum PushCodeIngest {
         }
         let accountID = arrival.entry.accountID
         let ingest = PersonalOTPIngest()
-        let outcome = await ingest.ingest(
+        let ingested = await ingest.ingestCode(
             message, body: GoMailEngine.otpScanText(detail), isHistorical: false, providerTTLMs: remaining,
             profileID: profileID,
             // Identical to the app's locator, so whichever process stores second finds the first one's record.
-            messageLocator: [profileID, accountID, "INBOX", String(arrival.uidValidity), String(arrival.header.uid)]
-                .joined(separator: ":")
+            messageLocator: PersonalOTPIngest.messageLocator(
+                profileID: profileID, accountID: accountID, folder: "INBOX",
+                uidValidity: arrival.uidValidity, uid: arrival.header.uid
+            )
         )
-        PersonalMailDiagnostics.note("push.ingest", "\(Self.describe(outcome)) record=\(ingest.storedRecordID != nil)")
-        guard let recordID = ingest.storedRecordID else { return nil }
+        PersonalMailDiagnostics.note("push.ingest", "\(Self.describe(ingested.outcome)) record=\(ingested.recordID != nil)")
+        guard let recordID = ingested.recordID else { return nil }
         // The code widget offers it too, for as long as the code lives (a locked phone cannot read the file).
         if let code = detail.otpCode {
             PersonalWidgetCode.record(

@@ -212,6 +212,12 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
           <a href={selected.fallback.helpUrl} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex items-center gap-1 text-pine underline">
             查看服务商官方帮助<ExternalLink size={12} className="shrink-0" />
           </a>
+          {selected.fallback.settings && <>
+            <p className="mt-2.5">{selected.fallback.settings.note}</p>
+            <a href={selected.fallback.settings.url} target="_blank" rel="noreferrer" className="mt-1.5 inline-flex items-center gap-1 text-pine underline">
+              {selected.fallback.settings.label}<ExternalLink size={12} className="shrink-0" />
+            </a>
+          </>}
         </div>
       </>}
       {oauth && !unconfigured && <div className="mt-6 rounded-card bg-sage/50 p-4 text-sm leading-6 text-pine">将打开 {selected.label} 的授权窗口，登录后自动完成连接，无需邮箱授权码。若浏览器打不开授权窗口，可用下方的「手动输入 OAuth 授权码」。</div>}

@@ -72,9 +72,10 @@ type fakeRemote struct {
 	syncSignal chan int64
 	syncErr    error
 
-	deleteCalls int
-	deletedID   int64
-	deleteErr   error
+	deleteCalls  int
+	deletedID    int64
+	deletedDraft domain.Draft
+	deleteErr    error
 }
 
 func (f *fakeRemote) SyncDraft(_ context.Context, id int64) error {
@@ -87,11 +88,12 @@ func (f *fakeRemote) SyncDraft(_ context.Context, id int64) error {
 	}
 	return f.syncErr
 }
-func (f *fakeRemote) DeleteRemoteDraft(_ context.Context, id int64) error {
+func (f *fakeRemote) DeleteRemoteDraftCopy(_ context.Context, draft domain.Draft) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.deleteCalls++
-	f.deletedID = id
+	f.deletedID = draft.ID
+	f.deletedDraft = draft
 	return f.deleteErr
 }
 func (f *fakeRemote) syncCount() int {
@@ -306,6 +308,37 @@ func TestDeleteReportsSuccessWhenOnlyTheRemoteFails(t *testing.T) {
 	}
 }
 
+// 2026-12-01 R15: the provider's copy is located from the row as it was before
+// the local delete. Looked up afterwards, the missing row read as a missing copy
+// and the provider kept the draft.
+func TestDeleteHandsTheRemoteTheRowItReadBeforeDeleting(t *testing.T) {
+	uid, validity, mailbox := uint32(41), uint32(7), int64(3)
+	store := &fakeStore{draft: domain.Draft{ID: 6, RFCMessageID: "<d6@example.com>", RemoteMailboxID: &mailbox, RemoteUIDValidity: &validity, RemoteUID: &uid}}
+	remote := &fakeRemote{}
+	service := New(store, &recorder{}, remote)
+
+	if err := service.Delete(context.Background(), 6); err != nil {
+		t.Fatal(err)
+	}
+	if remote.deleteCalls != 1 || remote.deletedDraft.RemoteUID == nil || *remote.deletedDraft.RemoteUID != 41 ||
+		remote.deletedDraft.RFCMessageID != "<d6@example.com>" {
+		t.Fatalf("remote got %+v after %d calls", remote.deletedDraft, remote.deleteCalls)
+	}
+}
+
+// A draft that is not there is reported as such, before anything is deleted.
+func TestDeleteOfAMissingDraftTouchesNothing(t *testing.T) {
+	store := &fakeStore{getErr: ports.NotFoundf("no draft")}
+	remote := &fakeRemote{}
+	service := New(store, &recorder{}, remote)
+	if err := service.Delete(context.Background(), 6); !errors.Is(err, ports.ErrNotFound) {
+		t.Fatalf("Delete = %v, want ErrNotFound", err)
+	}
+	if store.deleteCalls != 0 || remote.deleteCalls != 0 {
+		t.Fatalf("deleted local=%d remote=%d", store.deleteCalls, remote.deleteCalls)
+	}
+}
+
 func TestDeleteWithoutRemoteDeletesLocally(t *testing.T) {
 	store := &fakeStore{}
 	service := New(store, &recorder{}, nil)
@@ -444,7 +477,7 @@ func (b *blockingRemote) SyncDraft(ctx context.Context, _ int64) error {
 	return ctx.Err()
 }
 
-func (b *blockingRemote) DeleteRemoteDraft(context.Context, int64) error { return nil }
+func (b *blockingRemote) DeleteRemoteDraftCopy(context.Context, domain.Draft) error { return nil }
 
 func TestScheduleIsSkippedWithoutARemote(t *testing.T) {
 	service := New(&fakeStore{}, &recorder{}, nil)

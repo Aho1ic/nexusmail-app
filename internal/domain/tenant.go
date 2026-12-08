@@ -128,6 +128,29 @@ type CreateMailboxRequest struct {
 	MaxReceiving int
 }
 
+// ReplaysAs reports whether the mailbox an idempotency key already produced answers this request: the same domain
+// and the same entitlement source. A key reused for other terms is a conflict, not the earlier mailbox (§9.3,
+// 2026-12-01 R52). The address is not compared: unless the caller named one, it is drawn anew on every attempt.
+func (r CreateMailboxRequest) ReplaysAs(m TenantMailbox) bool {
+	return r.ReplaysTerms(m.DomainID, m.EntitlementSource)
+}
+
+// ReplaysTerms is ReplaysAs on the terms an idempotency record keeps for itself, which outlive the mailbox.
+func (r CreateMailboxRequest) ReplaysTerms(domainID int64, entitlementSource string) bool {
+	return domainID == r.Mailbox.DomainID && entitlementSource == r.Mailbox.EntitlementSource
+}
+
+// IdempotencyRetentionMs is how long a create's idempotency record outlives its mailbox at the least (§9.3: at
+// least 7 days). A record is pruned once its mailbox is gone and it is this old, so a create retried after the
+// mailbox expired or was deleted is answered as gone instead of allocating a second mailbox (2026-12-01 R51).
+const IdempotencyRetentionMs int64 = 7 * 24 * 60 * 60 * 1000
+
+// ErrIdempotentMailboxGone is the message of the refusal for a key whose mailbox no longer exists.
+const ErrIdempotentMailboxGone = "idempotency_key_mailbox_gone: the mailbox this Idempotency-Key created has expired or been deleted"
+
+// ErrIdempotencyKeyReused is the message of the conflict for a key reused with other terms.
+const ErrIdempotencyKeyReused = "idempotency_key_reused: this Idempotency-Key was used for a different domain or entitlement source"
+
 // CapacityCheck is the atomic global-capacity gate for one mailbox creation.
 // CountLimit and ByteLimit are the policy ceilings for the queried scope; both
 // are enforced against the same row the reservation is written to, so two
@@ -143,9 +166,14 @@ type CapacityCheck struct {
 // CreateMailboxResult reports the mailbox and whether this call created it. A
 // replayed idempotency key returns Created=false and consumes no entitlement.
 type CreateMailboxResult struct {
-	Mailbox   TenantMailbox
-	Created   bool
-	QuotaUsed int // free-quota units used for the day after this operation
+	Mailbox TenantMailbox
+	Created bool
+	// QuotaUsed is the day's counter of the entitlement source this create consumed: the free counter for a free
+	// create, the subscription counter for a paid one, and 0 for a source with no daily counter.
+	QuotaUsed int
+	// FreeUsed is the day's free-quota counter after this operation, whatever source the create consumed (R96): a
+	// paid create reports the free allowance as it stands, not the subscription counter. A replay reports it too.
+	FreeUsed int
 }
 
 // InboundReceipt is the durable record of one inbound delivery decision. It is

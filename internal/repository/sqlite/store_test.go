@@ -205,6 +205,46 @@ func TestRemoteDraftRewrittenMessageID(t *testing.T) {
 	}
 }
 
+// 2026-12-01 R10: after the Drafts folder is rebuilt (new UIDVALIDITY), a new
+// message reusing an old UID is a different draft. It is stored beside the old
+// row, which keeps its own text.
+func TestRemoteDraftUIDReusedInANewEpochIsANewDraft(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	account, mailbox := seedAccountMailbox(t, store)
+	now := time.Now().UnixMilli()
+	uid, oldValidity, newValidity := uint32(9), mailbox.UIDValidity, mailbox.UIDValidity+1
+	old := domain.Draft{
+		AccountID: account.ID, RFCMessageID: "<old@nexusmail.local>", Revision: 1,
+		ToJSON: `["a@example.com"]`, CCJSON: "[]", BCCJSON: "[]", Subject: "old draft", BodyText: "old body",
+		Status: "draft", RemoteSyncState: "synced", RemoteMailboxID: &mailbox.ID,
+		RemoteUIDValidity: &oldValidity, RemoteUID: &uid, RemoteUpdatedAt: &now,
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateDraft(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+
+	stranger := old
+	stranger.ID, stranger.RFCMessageID = 0, "<remote-1-4-43-9@nexusmail.local>"
+	stranger.RemoteUIDValidity = &newValidity
+	stranger.ToJSON, stranger.Subject, stranger.BodyText = `["b@example.com"]`, "new draft", "new body"
+	stored, changed, err := store.ReconcileRemoteDraft(ctx, &stranger)
+	if err != nil {
+		t.Fatalf("reconcile a reused UID: %v", err)
+	}
+	if stored.ID == old.ID || !changed {
+		t.Fatalf("the new epoch's draft merged into %d (changed=%v)", stored.ID, changed)
+	}
+	kept, _, err := store.GetDraft(ctx, old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.Subject != "old draft" || kept.BodyText != "old body" || kept.ToJSON != `["a@example.com"]` {
+		t.Fatalf("the old draft was overwritten: %+v", kept)
+	}
+}
+
 // TestRemoteDraftConflictCopyReleasesRemoteUID pins that a conflict copy does
 // not claim the remote UID still held by the dirty local draft, since the
 // unique index maps that UID to exactly one row.

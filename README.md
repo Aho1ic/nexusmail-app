@@ -20,6 +20,14 @@ openssl rand -base64 32        # 填进 .env 的 NEXUSMAIL_MASTER_KEY
 docker compose up --build
 ```
 
+不想自己构建，可以用现成的镜像（`linux/amd64` 和 `linux/arm64`）：在 `.env` 里加上 `NEXUSMAIL_IMAGE=ghcr.io/aho1ic/nexusmail-app:latest`，最后一步换成
+
+```sh
+docker compose pull && docker compose up -d --no-build
+```
+
+镜像由这个仓库的 [GitHub Actions](.github/workflows/release-image.yml) 在 `VERSION` 变化时从源码构建。要固定版本，把 `latest` 换成版本号。
+
 打开 `http://localhost:13737`，输入 API Key 登录。
 
 - Gmail、Outlook 用 OAuth 授权：需要你在服务商控制台注册自己的 OAuth 客户端，填进 `.env` 或页面里的“设置 → OAuth”。QQ、163、126、iCloud 用服务商生成的客户端授权码或 App 专用密码，不是网页登录密码。详见 [邮箱授权说明](docs/provider-authorization.md)。
@@ -77,6 +85,14 @@ openssl rand -base64 32        # put this in .env as NEXUSMAIL_MASTER_KEY
 # and set NEXUSMAIL_API_KEY to a random string of at least 32 characters
 docker compose up --build
 ```
+
+To skip the build, use the published image (`linux/amd64` and `linux/arm64`): add `NEXUSMAIL_IMAGE=ghcr.io/aho1ic/nexusmail-app:latest` to `.env`, and make the last step
+
+```sh
+docker compose pull && docker compose up -d --no-build
+```
+
+This repository's [GitHub Actions](.github/workflows/release-image.yml) builds it from this source whenever `VERSION` changes. Replace `latest` with a version number to pin one.
 
 Open `http://localhost:13737` and sign in with the API key.
 

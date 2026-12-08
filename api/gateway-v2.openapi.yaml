@@ -120,7 +120,17 @@ paths:
             `active_mailbox_exists`: an official account holds one receiving mailbox at a time (§9.1), whatever the
             source; a create while one is still receiving is refused and consumes nothing. A mailbox that has closed
             (its window ended, its last message arrived, or it was deleted) does not count. Also an idempotency
-            conflict.
+            conflict: an `Idempotency-Key` already used with a different `domain_id` or `entitlement_source`
+            (`idempotency_key_reused` in the message) is refused instead of answering with the earlier mailbox.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '410':
+          description: >-
+            `idempotency_key_mailbox_gone` in the message: the `Idempotency-Key` already created a mailbox that has
+            since expired or been deleted. The create is not repeated and consumes nothing; the key's record is kept
+            for at least 7 days after that (§9.3).
           content:
             application/json:
               schema:

@@ -76,7 +76,7 @@ public struct MailProxyConfiguration: Codable, Sendable, Hashable {
 /// The proxy the app's mail-related HTTPS requests use, set with the mail connections' own (`PersonalMailStore`).
 public enum MailProxyNetwork {
     private static let current = OSAllocatedUnfairLock<MailProxyConfiguration?>(initialState: nil)
-    private static let loopback = OSAllocatedUnfairLock<MailProxyConfiguration?>(initialState: nil)
+    private static let loopback = OSAllocatedUnfairLock<(@Sendable () -> MailProxyConfiguration?)?>(initialState: nil)
 
     public static var configuration: MailProxyConfiguration? { current.withLock { $0 } }
 
@@ -84,9 +84,12 @@ public enum MailProxyNetwork {
 
     /// The relay's loopback entry (`startMailRelayLoopback`) while this device may fall back to the person's Mac. It
     /// takes the mail proxy's path itself and the Mac's when that fails, so it replaces the proxy here.
-    public static var relayLoopback: MailProxyConfiguration? { loopback.withLock { $0 } }
+    /// Asked for again at every use: iOS closes the entry while the app is suspended, and the engine then opens another.
+    public static var relayLoopback: MailProxyConfiguration? { loopback.withLock { $0 }?() }
 
-    public static func setRelayLoopback(_ configuration: MailProxyConfiguration?) { loopback.withLock { $0 = configuration } }
+    public static var hasRelayLoopback: Bool { loopback.withLock { $0 != nil } }
+
+    public static func setRelayLoopback(_ entry: (@Sendable () -> MailProxyConfiguration?)?) { loopback.withLock { $0 = entry } }
 
     /// Sends `configuration`'s requests through the relay's loopback entry or the mail proxy, when either is set.
     public static func apply(to configuration: URLSessionConfiguration) {

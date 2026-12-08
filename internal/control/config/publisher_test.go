@@ -38,6 +38,14 @@ func (m *memConfig) SaveVersion(_ context.Context, version SigVersion) error {
 	return nil
 }
 
+func (m *memConfig) LatestVersionNumber(context.Context) (int64, error) {
+	var latest int64
+	for number := range m.history {
+		latest = max(latest, number)
+	}
+	return latest, nil
+}
+
 func (m *memConfig) Version(_ context.Context, version int64) (SigVersion, error) {
 	record, ok := m.history[version]
 	if !ok {
@@ -221,6 +229,30 @@ func TestPublishingRequiresADryRunAndAConfirmation(t *testing.T) {
 	}
 	if published.Version != 1 || published.Signature == "" {
 		t.Errorf("published = %+v, want version 1 with a signature", published)
+	}
+}
+
+// 2026-12-01 R39: version numbers are unique across kinds. Counted per kind, the first budgets document
+// after features version 1 was given version 1 again, which the table's primary key refuses.
+func TestTheFirstVersionOfASecondKindGetsTheNextNumber(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	publisher, _ := newConfigFixture(t, now)
+	ctx := context.Background()
+	publish := func(kind Kind, body map[string]any) SigVersion {
+		t.Helper()
+		published, err := publisher.Publish(ctx, PublishInput{
+			Kind: kind, Body: body, CreatedBy: "ops", DryRun: json.RawMessage(`{"change":"initial"}`), Confirmed: true,
+		})
+		if err != nil {
+			t.Fatalf("publish %s: %v", kind, err)
+		}
+		return published
+	}
+	features := publish(KindFeatures, map[string]any{"flags": []any{map[string]any{"name": "x", "value": true}}})
+	budgets := publish(KindBudgets, map[string]any{"monthly_budget_minor": 50000, "threshold_policy": "alert_only"})
+	again := publish(KindFeatures, map[string]any{"flags": []any{map[string]any{"name": "x", "value": false}}})
+	if features.Version != 1 || budgets.Version != 2 || again.Version != 3 {
+		t.Fatalf("versions = %d, %d, %d; want 1, 2, 3", features.Version, budgets.Version, again.Version)
 	}
 }
 

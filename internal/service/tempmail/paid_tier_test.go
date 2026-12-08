@@ -1,8 +1,6 @@
 package tempmail
 
-import (
-	"testing"
-)
+import "testing"
 
 // TestPaidTierFitsTheDocumentedCapacityCeiling pins the arithmetic DEC-32 was chosen against.
 //

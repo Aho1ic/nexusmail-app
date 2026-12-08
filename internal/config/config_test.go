@@ -19,6 +19,7 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, key := range []string{
 		"NEXUSMAIL_LISTEN_ADDR", "NEXUSMAIL_DATA_DIR", "NEXUSMAIL_DATABASE_PATH", "NEXUSMAIL_PUBLIC_URL",
+		"NEXUSMAIL_MAIL_PROXY_URL", "NEXUSMAIL_MAIL_PROXY_URL_FILE",
 		"NEXUSMAIL_API_KEY", "NEXUSMAIL_API_KEY_FILE", "NEXUSMAIL_MASTER_KEY", "NEXUSMAIL_MASTER_KEY_FILE",
 		"NEXUSMAIL_BLOB_CACHE_BYTES", "NEXUSMAIL_MAX_OUTBOUND_BYTES", "NEXUSMAIL_LOG_LEVEL",
 		"NEXUSMAIL_TRUSTED_PROXIES", "NEXUSMAIL_GOOGLE_CLIENT_ID", "NEXUSMAIL_GOOGLE_CLIENT_ID_FILE",
@@ -34,6 +35,22 @@ func clearEnv(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 		os.Unsetenv(key)
+	}
+}
+
+func TestMailProxySupportsSecretFile(t *testing.T) {
+	withRequiredSecrets(t)
+	path := filepath.Join(t.TempDir(), "mail-proxy")
+	if err := os.WriteFile(path, []byte("socks5://user:password@proxy:7890\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NEXUSMAIL_MAIL_PROXY_URL_FILE", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MailProxyURL != "socks5://user:password@proxy:7890" {
+		t.Fatal("proxy secret file not loaded")
 	}
 }
 

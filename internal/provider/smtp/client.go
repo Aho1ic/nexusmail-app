@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"io"
+	"net"
 	"time"
 
 	"nexusmail/internal/domain"
@@ -17,9 +18,17 @@ type DeliveryError = smtpclient.DeliveryError
 
 type Client struct{ client *smtpclient.Client }
 
-func New(timeout time.Duration) *Client { return &Client{client: smtpclient.New(timeout)} }
-func NewWithRoots(timeout time.Duration, roots *x509.CertPool) *Client {
-	return &Client{client: smtpclient.NewWithRoots(timeout, roots)}
+type Option = smtpclient.Option
+
+func WithDialContext(dial func(context.Context, string, string) (net.Conn, error)) Option {
+	return smtpclient.WithDialContext(dial)
+}
+
+func New(timeout time.Duration, options ...Option) *Client {
+	return &Client{client: smtpclient.New(timeout, options...)}
+}
+func NewWithRoots(timeout time.Duration, roots *x509.CertPool, options ...Option) *Client {
+	return &Client{client: smtpclient.NewWithRoots(timeout, roots, options...)}
 }
 
 func (c *Client) Send(ctx context.Context, account domain.Account, credential Credential, envelopeFrom string, recipients []string, messageSize int64, message io.Reader) error {

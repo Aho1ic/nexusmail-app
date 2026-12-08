@@ -147,11 +147,14 @@ type GatewayCapabilities struct {
 // principal at a specific server time. It is a copy, not a live handle: a stale
 // snapshot cannot silently grant a renewed quota.
 type EntitlementSnapshot struct {
-	Day                  string `json:"day"`
-	FreeUsed             int    `json:"free_used"`
-	FreeLimit            int    `json:"free_limit"`
-	SubscriptionActive   bool   `json:"subscription_active"`
-	ManualGrantRemaining int    `json:"manual_grant_remaining"`
+	Day                string `json:"day"`
+	FreeUsed           int    `json:"free_used"`
+	FreeLimit          int    `json:"free_limit"`
+	SubscriptionActive bool   `json:"subscription_active"`
+	// SubscriptionPaidUntilMs is when the paid allocation ends, as Control computed it from Apple's facts; 0 when
+	// Control did not say. A paid create at or after it is refused even while SubscriptionActive is cached (R37).
+	SubscriptionPaidUntilMs int64 `json:"subscription_paid_until_ms"`
+	ManualGrantRemaining    int   `json:"manual_grant_remaining"`
 	// PlanVersionID is the plan version in force for this account (§11.1). It is carried so a
 	// mailbox can record the version it was created under, and so a request is authorized against
 	// the plan that actually granted it rather than against a deployment-wide default. Before T57

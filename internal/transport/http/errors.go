@@ -60,6 +60,8 @@ func writeError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, ports.ErrNotFound):
 		status, code = 404, "not_found"
+	case errors.Is(err, ports.ErrDraftIncomplete):
+		status, code = 409, "draft_incomplete"
 	case errors.Is(err, ports.ErrConflict):
 		status, code = 409, "conflict"
 	case errors.Is(err, ports.ErrInvalidInput):

@@ -345,7 +345,7 @@ func (rt *Router) createMailbox(c *gin.Context) {
 		fail(c, http.StatusForbidden, "capability_not_allowed", "this account cannot create mailboxes")
 		return
 	}
-	if source == domain.EntitlementSubscription && !principal.Entitlement.SubscriptionActive {
+	if source == domain.EntitlementSubscription && !tempmail.SubscriptionGrantsAt(principal.Entitlement, principal.ServerTimeMs) {
 		fail(c, http.StatusForbidden, "capability_not_allowed", "no active subscription for this account")
 		return
 	}
@@ -390,7 +390,7 @@ func (rt *Router) createMailbox(c *gin.Context) {
 		"mailbox": mailboxJSON(result.Mailbox),
 		"quota": gin.H{
 			"day":        tempmail.UTCDay(now),
-			"free_used":  result.QuotaUsed,
+			"free_used":  result.FreeUsed,
 			"free_limit": rt.reportedFreeLimit(principal),
 			"reset_at":   nextUTCMidnightMs(now),
 		},

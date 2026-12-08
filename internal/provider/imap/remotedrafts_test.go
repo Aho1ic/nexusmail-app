@@ -423,6 +423,37 @@ func TestDeleteRemoteDraftRemovesTheCopyItOwns(t *testing.T) {
 	}
 }
 
+// 2026-12-01 R15: the Web deletes the row first (its guard refuses queued and
+// sending drafts) and then the provider's copy, from the row it read before. The
+// copy goes although the row is already gone.
+func TestDeleteRemoteDraftCopyWorksAfterTheRowIsGone(t *testing.T) {
+	h, _ := draftsHarness(t)
+	ctx := context.Background()
+	draft := storeDraft(t, h, domain.Draft{Subject: "先删本地"})
+	if err := h.supervisor.SyncDraft(ctx, draft.ID); err != nil {
+		t.Fatalf("sync draft: %v", err)
+	}
+	if remote := remoteMessages(t, h, "Drafts"); len(remote) != 1 {
+		t.Fatalf("setup left %d messages in Drafts, want 1", len(remote))
+	}
+	located, _, err := h.repo.GetDraft(ctx, draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.repo.DeleteDraft(ctx, draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.supervisor.DeleteRemoteDraftCopy(ctx, located); err != nil {
+		t.Fatalf("delete remote copy: %v", err)
+	}
+	// Expunged where the server supports UIDPLUS, flagged \Deleted otherwise.
+	for _, message := range remoteMessages(t, h, "Drafts") {
+		if !hasFlag(message.flags, goimap.FlagDeleted) {
+			t.Errorf("UID %d survived without \\Deleted: %v", message.uid, message.flags)
+		}
+	}
+}
+
 // A draft that was never mirrored has nothing to remove, and asking the provider
 // about a UID it never issued is how a delete turns into an error on a send that
 // otherwise succeeded.

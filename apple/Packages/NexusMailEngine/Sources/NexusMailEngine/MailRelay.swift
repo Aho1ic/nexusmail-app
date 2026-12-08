@@ -49,8 +49,11 @@ public struct MailRelayRouteStatus: Sendable, Equatable {
     /// Connections going through the Mac now.
     public var tunnels: Int
     public var lastUsedAt: Date?
+    /// Why the last tunnel through the Mac did not open, for the diagnostics record; empty after one that did.
+    public var lastFailure: String
 
-    public init(isConfigured: Bool, tunnels: Int, lastUsedAt: Date?) {
+    public init(isConfigured: Bool, tunnels: Int, lastUsedAt: Date?, lastFailure: String = "") {
+        self.lastFailure = lastFailure
         self.isConfigured = isConfigured
         self.tunnels = tunnels
         self.lastUsedAt = lastUsedAt

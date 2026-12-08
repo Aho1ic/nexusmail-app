@@ -34,7 +34,7 @@ func TestNoPendingDeletesOnACleanMailbox(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	safe, err := noPendingDeletes(client)
+	safe, err := noPendingDeletes(client, 0)
 	if err != nil {
 		t.Fatalf("noPendingDeletes: %v", err)
 	}
@@ -67,11 +67,49 @@ func TestNoPendingDeletesRefusesWhenAnotherDeleteIsPending(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	safe, err := noPendingDeletes(client)
+	safe, err := noPendingDeletes(client, 0)
 	if err != nil {
 		t.Fatalf("noPendingDeletes: %v", err)
 	}
 	if safe {
 		t.Error("a pending \\Deleted message did not block the expunge: archiving would destroy another client's deletion, unrecoverably and with no error")
+	}
+}
+
+// 2026-12-01 R03: just before the EXPUNGE, the message this move flagged is the
+// only \Deleted one allowed; any other makes the answer false.
+func TestNoPendingDeletesAllowsOnlyTheCallersOwnFlag(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	client := h.connect(t, ctx)
+	t.Cleanup(func() { _ = client.Close() })
+
+	h.deliver(t, "the one being moved")
+	h.deliver(t, "another client's")
+	if _, err := client.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	uids := remoteUIDsSelected(t, client)
+	if len(uids) != 2 {
+		t.Fatalf("setup holds %d messages", len(uids))
+	}
+	flag := func(uid goimap.UID) {
+		if _, err := client.Store(goimap.UIDSetNum(uid), &goimap.StoreFlags{
+			Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted},
+		}, nil).Collect(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flag(uids[0])
+	if safe, err := noPendingDeletes(client, uint32(uids[0])); err != nil || !safe {
+		t.Fatalf("own flag only: safe=%v err=%v, want true", safe, err)
+	}
+	if safe, err := noPendingDeletes(client, 0); err != nil || safe {
+		t.Fatalf("own flag without naming it: safe=%v err=%v, want false", safe, err)
+	}
+	flag(uids[1])
+	if safe, err := noPendingDeletes(client, uint32(uids[0])); err != nil || safe {
+		t.Fatalf("another flag beside ours: safe=%v err=%v, want false", safe, err)
 	}
 }

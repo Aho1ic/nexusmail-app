@@ -175,6 +175,48 @@ func TestDetectOTP(t *testing.T) {
 			text: "动态密码：12 34 56",
 			want: "123456",
 		},
+		// 2026-12-01 R04: the subject check behind lock-screen previews runs on
+		// this detector, so every language the app extracts in must be here.
+		{
+			name:    "japanese subject with a letter-and-digit code",
+			subject: "【サービス】認証コード K7Q2P9",
+			want:    "K7Q2P9",
+		},
+		{
+			name:    "korean subject",
+			subject: "[서비스] 인증번호 [482913]",
+			want:    "482913",
+		},
+		{
+			name:    "korean phrase with a space",
+			subject: "로그인 코드: 3J8K2M",
+			want:    "3J8K2M",
+		},
+		{
+			name:    "traditional chinese subject",
+			subject: "您的登入碼為 551204",
+			want:    "551204",
+		},
+		{
+			name:    "german subject",
+			subject: "Ihr Bestätigungscode lautet 730016",
+			want:    "730016",
+		},
+		{
+			name:    "french subject",
+			subject: "Votre code de vérification : 902134",
+			want:    "902134",
+		},
+		{
+			name:    "spanish subject",
+			subject: "Tu código de verificación es 845201",
+			want:    "845201",
+		},
+		{
+			name:    "portuguese subject",
+			subject: "Seu código de verificação: 128525",
+			want:    "128525",
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
