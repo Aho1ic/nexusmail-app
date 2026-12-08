@@ -210,8 +210,23 @@ func RunQuota(t *testing.T, store ports.GatewayTenantStore) {
 		if err != nil {
 			t.Fatalf("first free create: %v", err)
 		}
-		if !first.Created || first.QuotaUsed != 1 {
-			t.Fatalf("first create created=%v used=%d, want true/1", first.Created, first.QuotaUsed)
+		if !first.Created || first.QuotaUsed != 1 || first.FreeUsed != 1 {
+			t.Fatalf("first create created=%v used=%d free=%d, want true/1/1", first.Created, first.QuotaUsed, first.FreeUsed)
+		}
+
+		// R96: a paid create the same day reports the free counter as it stands, not its own counter.
+		paid, err := store.CreateMailboxWithEntitlement(ctx, domain.CreateMailboxRequest{
+			Mailbox:           mailboxFor(owner, fmt.Sprintf("qp-%d@temp.example", now), now),
+			Source:            domain.EntitlementSubscription,
+			Day:               day,
+			SubscriptionLimit: 5,
+			NowMs:             now,
+		})
+		if err != nil {
+			t.Fatalf("paid create: %v", err)
+		}
+		if paid.QuotaUsed != 1 || paid.FreeUsed != 1 {
+			t.Fatalf("paid create used=%d free=%d, want 1/1", paid.QuotaUsed, paid.FreeUsed)
 		}
 
 		_, err = store.CreateMailboxWithEntitlement(ctx, domain.CreateMailboxRequest{

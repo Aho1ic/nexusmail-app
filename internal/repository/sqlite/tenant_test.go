@@ -6,6 +6,7 @@ import (
 	"context"
 	"testing"
 
+	"nexusmail/internal/ports"
 	"nexusmail/internal/repository/gatewaycontract"
 )
 
@@ -84,11 +85,18 @@ func TestGatewayPaidSourceContractSQLite(t *testing.T) {
 	gatewaycontract.RunPaidSource(t, openTestStore(t))
 }
 
+// TestGatewayAppliedConfigContractSQLite runs the applied-configuration cases the PostgreSQL store runs too, because
+// the allocation gate reads this record on both backends (§17.3, §13.5).
+func TestGatewayAppliedConfigContractSQLite(t *testing.T) {
+	gatewaycontract.RunAppliedConfig(t, func(t *testing.T) ports.ConfigApplier { return openTestStore(t) })
+}
+
 // TestGatewayCommandApplyContractSQLite covers the control-plane command protocol (§11.7, §13.5) on this
 // backend. The same suite runs against PostgreSQL, because the official deployment uses that one and a grant
 // that applies differently depending on where it was deployed is an entitlement nobody can reason about.
 func TestGatewayCommandApplyContractSQLite(t *testing.T) {
 	gatewaycontract.RunCommandApply(t, openTestStore(t))
+	gatewaycontract.RunGrantWindows(t, openTestStore(t))
 }
 
 // TestGatewayOutboxConcurrentClaimSQLite races several dispatchers against one queue. On this

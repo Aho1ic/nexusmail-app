@@ -22,6 +22,17 @@ import "encoding/json"
 // so a rename cannot make the issuer and the applier disagree about what a row means.
 const CommandKindGrantMailboxCredit = "grant.mailbox_credit"
 
+// CommandKindRevokeGrant tells the gateway that a manual grant was revoked: its unspent units stop paying for new
+// mailboxes (2026-12-01 R38).
+const CommandKindRevokeGrant = "grant.revoke"
+
+// RevokeGrantPayload is the body of a grant revocation. The owner is also the command's target.
+type RevokeGrantPayload struct {
+	GrantID     string `json:"grant_id"`
+	UserID      string `json:"user_id"`
+	RevokedAtMs int64  `json:"revoked_at_ms"`
+}
+
 // CommandKindPurgeOwner tells the gateway that an account was deleted: its content is removed and it may
 // not create new mailboxes (§10.3).
 const CommandKindPurgeOwner = "owner.purge"
@@ -151,6 +162,9 @@ const (
 	ConfigRouteBasePath = "/internal/v1/config"
 	// ConfigAckRouteBasePath is where a node reports the version it applied.
 	ConfigAckRouteBasePath = "/internal/v1/config/acks"
+	// CodeVersionNotFound is the error code of a fetch for a kind with no published version. A node reads it to
+	// tell "nothing has been published" from a 404 the router answered because the route is not mounted there.
+	CodeVersionNotFound = "version_not_found"
 )
 
 // CurrentConfigResponse is the version a node should be running.

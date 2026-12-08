@@ -151,6 +151,9 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
     public let htmlBody: String
     public let snippet: String
     public let otpCode: String?
+    /// The domain whose DKIM signature verified on the device and vouches for `from`; checked only for a message
+    /// with a code, nil when unchecked, unsigned or not verified (the bridge's `SignedBy`).
+    public let signedBy: String?
     public let attachmentCount: Int
     public let attachments: [AttachmentInfoDTO]
     public let remoteImagesHTML: String?
@@ -170,6 +173,7 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         htmlBody: String,
         snippet: String = "",
         otpCode: String? = nil,
+        signedBy: String? = nil,
         attachmentCount: Int = 0,
         attachments: [AttachmentInfoDTO] = [],
         remoteImagesHTML: String? = nil,
@@ -188,6 +192,7 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         self.htmlBody = htmlBody
         self.snippet = snippet
         self.otpCode = otpCode
+        self.signedBy = signedBy
         self.attachmentCount = attachmentCount
         self.attachments = attachments
         self.remoteImagesHTML = remoteImagesHTML
@@ -209,6 +214,7 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         htmlBody = try c.decode(String.self, forKey: .htmlBody)
         snippet = try c.decode(String.self, forKey: .snippet)
         otpCode = try c.decodeIfPresent(String.self, forKey: .otpCode)
+        signedBy = try c.decodeIfPresent(String.self, forKey: .signedBy)
         attachmentCount = try c.decode(Int.self, forKey: .attachmentCount)
         // Bodies cached before attachments were listed decode with none; the next fetch fills them in.
         attachments = try c.decodeIfPresent([AttachmentInfoDTO].self, forKey: .attachments) ?? []
@@ -286,6 +292,9 @@ public protocol MailEngineSession: Sendable {
     /// The newest `limit` headers the server finds for `query` in headers or body (IMAP SEARCH TEXT), in a mailbox
     /// whose UIDVALIDITY must still be `uidvalidity`.
     func search(folder: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO]
+    /// The newest `limit` headers of mail starred on the server (IMAP SEARCH FLAGGED), in a mailbox whose UIDVALIDITY
+    /// must still be `uidvalidity`.
+    func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO]
     /// One message's parsed body by UID. Throws `.invalidRequest` when the UID
     /// is not in the mailbox, rather than returning an empty body that would
     /// render as a blank message.
@@ -332,6 +341,9 @@ extension MailEngineSession {
     }
     public func search(folder: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO] {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持服务器搜索。"))
+    }
+    public func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
+        throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持加载更早的邮件。"))
     }
     /// A session without a batch command archives one UID at a time.
     public func archiveMessages(folder: String, uidvalidity: UInt32, uids: [UInt32]) async throws {

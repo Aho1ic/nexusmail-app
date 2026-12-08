@@ -493,3 +493,180 @@ func TestRelayKeepsShowingADeviceAfterItsTunnelCloses(t *testing.T) {
 		t.Fatalf("a device gone for longer than the window is still shown: %+v", status)
 	}
 }
+
+// TestRemovingTheRouteClosesTheOpenTunnels pins 2026-12-01 R80: turning the relay off on the phone ends the
+// connections still running through the Mac, instead of leaving them until they close on their own.
+func TestRemovingTheRouteClosesTheOpenTunnels(t *testing.T) {
+	relay := startTestRelay(t, map[string][]string{"imap.gmail.com": {"142.250.0.108"}}, startGreetingServer(t))
+	withFailingDirectPath(t)
+	if err := SetMailRelayRoute(relay.address, base64.StdEncoding.EncodeToString(relay.key), "iPhone"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = SetMailRelayRoute("", "", "") })
+	conn, err := mailDial(context.Background(), "imap.gmail.com:993", time.Second)
+	if err != nil {
+		t.Fatalf("mailDial: %v", err)
+	}
+	defer conn.Close()
+	readGreeting(t, conn)
+	if err := SetMailRelayRoute("", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("a NOOP\r\n")); err == nil {
+		if _, err := conn.Read(make([]byte, 64)); err == nil {
+			t.Fatal("the tunnel still carried traffic after the route was removed")
+		}
+	}
+	if open := GetMailRelayRouteStatus().Tunnels; open != 0 {
+		t.Fatalf("tunnels after removal = %d, want 0", open)
+	}
+}
+
+// A network that drops packets never answers a connect. The Mac is asked after the head start, not after the timeout.
+func TestMailDialAsksTheMacBesideASilentOwnPath(t *testing.T) {
+	relay := startTestRelay(t, map[string][]string{"imap.gmail.com": {"142.250.0.108"}}, startGreetingServer(t))
+	original := directDial
+	cancelled := make(chan struct{})
+	directDial = func(ctx context.Context, _ string, _ time.Duration) (net.Conn, error) {
+		<-ctx.Done()
+		close(cancelled)
+		return nil, ctx.Err()
+	}
+	t.Cleanup(func() {
+		directDial = original
+		_ = SetMailRelayRoute("", "", "")
+	})
+	if err := SetMailRelayRoute(relay.address, base64.StdEncoding.EncodeToString(relay.key), "iPhone"); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	conn, err := mailDial(context.Background(), "imap.gmail.com:993", tcpConnectTimeout)
+	if err != nil {
+		t.Fatalf("mailDial: %v", err)
+	}
+	if took := time.Since(started); took > relayHeadStart+3*time.Second {
+		t.Fatalf("the relay was asked only after %v", took)
+	}
+	readGreeting(t, conn)
+	_ = conn.Close()
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the losing attempt was left running")
+	}
+}
+
+// A VPN app accepts every connection itself, so the own path connects and then stays silent or is cut. The app's one
+// request gets its answer through the Mac, with the hello it already sent.
+func TestRelayLoopbackResendsAnUnansweredHelloThroughTheMac(t *testing.T) {
+	received := make(chan []byte, 1)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	hello := append([]byte{22, 3, 1, 0, 4}, "ping"...)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		got := make([]byte, len(hello))
+		_, _ = io.ReadFull(conn, got)
+		received <- got
+		_, _ = conn.Write([]byte("* OK ready\r\n"))
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	relay := startTestRelay(t, map[string][]string{"oauth2.googleapis.com": {"142.250.0.95"}}, listener.Addr().String())
+	original := directDial
+	directDial = func(context.Context, string, time.Duration) (net.Conn, error) {
+		phone, cut := net.Pipe()
+		go func() {
+			_, _ = io.ReadFull(cut, make([]byte, len(hello)))
+			_ = cut.Close()
+		}()
+		return phone, nil
+	}
+	t.Cleanup(func() {
+		directDial = original
+		_ = SetMailRelayRoute("", "", "")
+	})
+	if err := SetMailRelayRoute(relay.address, base64.StdEncoding.EncodeToString(relay.key), "iPhone"); err != nil {
+		t.Fatal(err)
+	}
+	loopback, err := StartMailRelayLoopback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer, _ := proxy.SOCKS5("tcp", net.JoinHostPort(loopback.Host, strconv.Itoa(loopback.Port)),
+		&proxy.Auth{User: loopback.Username, Password: loopback.Password}, &net.Dialer{Timeout: 5 * time.Second})
+	conn, err := dialer.Dial("tcp", "oauth2.googleapis.com:443")
+	if err != nil {
+		t.Fatalf("loopback dial: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	readGreeting(t, conn)
+	if got := <-received; string(got) != string(hello) {
+		t.Fatalf("the Mac's server received %q", got)
+	}
+}
+
+// iOS takes a suspended app's listening socket away. The next caller gets an entry that answers, not the old port.
+func TestRelayLoopbackIsReopenedWhenItsSocketIsGone(t *testing.T) {
+	relay := startTestRelay(t, map[string][]string{"oauth2.googleapis.com": {"142.250.0.95"}}, startGreetingServer(t))
+	withFailingDirectPath(t)
+	if err := SetMailRelayRoute(relay.address, base64.StdEncoding.EncodeToString(relay.key), "iPhone"); err != nil {
+		t.Fatal(err)
+	}
+	first, err := StartMailRelayLoopback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayLoopback.Lock()
+	_ = relayLoopback.listener.Close()
+	relayLoopback.Unlock()
+	if relayLoopbackAnswers(first) {
+		t.Fatal("the closed entry still answers")
+	}
+	second, err := StartMailRelayLoopback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer, _ := proxy.SOCKS5("tcp", net.JoinHostPort(second.Host, strconv.Itoa(second.Port)),
+		&proxy.Auth{User: second.Username, Password: second.Password}, &net.Dialer{Timeout: 5 * time.Second})
+	conn, err := dialer.Dial("tcp", "oauth2.googleapis.com:443")
+	if err != nil {
+		t.Fatalf("loopback dial: %v", err)
+	}
+	readGreeting(t, conn)
+	_ = conn.Close()
+}
+
+// The caller sees the own path's error; the status says why the Mac did not help, and forgets it after a success.
+func TestRouteStatusSaysWhyTheRelayFailed(t *testing.T) {
+	relay := startTestRelay(t, map[string][]string{"imap.gmail.com": {"142.250.0.108"}}, startGreetingServer(t))
+	withFailingDirectPath(t)
+	key := base64.StdEncoding.EncodeToString(relay.key)
+	if err := SetMailRelayRoute(relay.address, key, "iPhone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mailDial(context.Background(), "imap.unknown.example:993", tcpConnectTimeout); err == nil {
+		t.Fatal("a name the Mac cannot resolve connected")
+	}
+	if got := GetMailRelayRouteStatus().LastFailure; got != errRelayUnreachable.Error() {
+		t.Fatalf("last failure = %q", got)
+	}
+	conn, err := mailDial(context.Background(), "imap.gmail.com:993", tcpConnectTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if got := GetMailRelayRouteStatus().LastFailure; got != "" {
+		t.Fatalf("last failure after a success = %q", got)
+	}
+}

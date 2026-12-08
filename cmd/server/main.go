@@ -15,6 +15,7 @@ import (
 
 	"nexusmail/internal/config"
 	"nexusmail/internal/platform/cryptobox"
+	"nexusmail/internal/platform/mailnet"
 	"nexusmail/internal/ports"
 	imapprovider "nexusmail/internal/provider/imap"
 	"nexusmail/internal/provider/oauth"
@@ -53,6 +54,24 @@ func run(rootCtx context.Context) error {
 	if err != nil {
 		return err
 	}
+	mailDial, err := mailnet.NewDialer(cfg.MailProxyURL, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	var imapOptions []imapprovider.Option
+	var smtpOptions []smtpprovider.Option
+	var oauthOptions []oauth.Option
+	if cfg.MailProxyURL != "" {
+		imapOptions = append(imapOptions, imapprovider.WithDialContext(mailDial))
+		smtpOptions = append(smtpOptions, smtpprovider.WithDialContext(mailDial))
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		// This client uses exactly the mail proxy. Do not chain it through an
+		// unrelated HTTP_PROXY or change transports used by webhook SSRF guards.
+		transport.Proxy = nil
+		transport.DialContext = mailDial
+		defer transport.CloseIdleConnections()
+		oauthOptions = append(oauthOptions, oauth.WithHTTPClient(&http.Client{Transport: transport, Timeout: 45 * time.Second}))
+	}
 	level := slog.LevelInfo
 	if cfg.LogLevel == "debug" {
 		level = slog.LevelDebug
@@ -80,7 +99,7 @@ func run(rootCtx context.Context) error {
 	// tenant's event to every socket.
 	gatewayEvents := realtime.NewOwnedHub()
 	accountSvc := accountservice.New(repo, box)
-	oauthManager := oauth.New(cfg)
+	oauthManager := oauth.New(cfg, oauthOptions...)
 	// The account service and the OAuth manager would form a cycle if either took the
 	// other at construction, so the manager is handed its credential store here.
 	// Without it a rotated refresh token lives only in the manager's cache and the
@@ -96,11 +115,11 @@ func run(rootCtx context.Context) error {
 		return err
 	}
 	oauthManager.SetClientStore(oauthClientSvc)
-	syncer := imapprovider.NewSupervisor(repo, blobStore, accountSvc, oauthManager, hub)
+	syncer := imapprovider.NewSupervisor(repo, blobStore, accountSvc, oauthManager, hub, imapOptions...)
 	messageSvc := messageservice.New(repo, syncer, hub)
 	draftSvc := draftservice.New(repo, hub, syncer)
 	sessionSvc := sessionservice.New(repo, cfg.APIKey, cfg.SessionIdleTTL, cfg.SessionMaxTTL)
-	smtpClient := smtpprovider.New(45 * time.Second)
+	smtpClient := smtpprovider.New(45*time.Second, smtpOptions...)
 	sender := sendservice.New(repo, blobStore, accountSvc, oauthManager, smtpClient, hub, cfg.MaxOutboundBytes, syncer)
 	if err := syncer.Start(rootCtx); err != nil {
 		return err

@@ -19,6 +19,13 @@ import (
 const (
 	// relayLANConnectTimeout bounds reaching the Mac itself, which is on the same network.
 	relayLANConnectTimeout = 3 * time.Second
+	// relayHeadStart is how long the phone's own path has to connect before the relay is tried beside it. A network that
+	// drops packets to the server answers nothing, and waiting out the connect timeout used up the time its callers
+	// have (2026-12-07: the Gmail token request gave up before the Mac was asked).
+	relayHeadStart = time.Second
+	// relayHelloTimeout is how long a server on the phone's own path has to answer a TLS hello from the loopback entry
+	// before the hello goes to it through the relay instead.
+	relayHelloTimeout = 5 * time.Second
 	// relayPreferFor is how long a server that failed on the phone's own path goes through the relay first.
 	relayPreferFor = 30 * time.Minute
 )
@@ -44,7 +51,28 @@ var relayClient struct {
 var (
 	relayTunnelCount atomic.Int64
 	relayLastUsed    atomic.Int64
+	// relayLastFailure is why the last tunnel through the Mac did not open; empty after one that did. The error a caller
+	// sees is the own path's, so this is the only trace of the relay's.
+	relayLastFailure atomic.Value
 )
+
+// relayTunnels holds the tunnels open now, so turning the relay off can close them: a connection left open (an
+// IDLE above all) kept carrying mail through the Mac after the person turned it off (2026-12-01 R80).
+var relayTunnels struct {
+	sync.Mutex
+	open map[*relayTunnelConn]struct{}
+}
+
+// closeRelayTunnels closes every tunnel open now. Their mail reconnects on the path the route now gives.
+func closeRelayTunnels() {
+	relayTunnels.Lock()
+	open := relayTunnels.open
+	relayTunnels.open = nil
+	relayTunnels.Unlock()
+	for tunnel := range open {
+		_ = tunnel.Close()
+	}
+}
 
 // directDial is a direct connection; a variable only so tests can make the phone's own path fail.
 var directDial = func(ctx context.Context, address string, timeout time.Duration) (net.Conn, error) {
@@ -58,12 +86,14 @@ type MailRelayRouteStatus struct {
 	Tunnels int
 	// LastUsedMs is when a connection last went through it, in Unix milliseconds; 0 before the first.
 	LastUsedMs int64
+	// LastFailure is a fixed phrase for why the last tunnel through the relay did not open; empty after one that did.
+	LastFailure string
 }
 
 // SetMailRelayRoute lets later mail connections fall back to the person's Mac when their own path fails. addresses
 // are host:port pairs (newline or comma separated) where Bonjour found the Mac's relay; keyBase64 is the pairing key;
-// deviceName is how this device appears on the Mac. No addresses or no key removes the route. Connections already
-// open keep their path.
+// deviceName is how this device appears on the Mac. No addresses or no key removes the route and closes the
+// tunnels still open through it; a changed route leaves open connections on their path.
 func SetMailRelayRoute(addresses string, keyBase64 string, deviceName string) error {
 	var list []string
 	for _, field := range strings.FieldsFunc(addresses, func(r rune) bool { return r == '\n' || r == ',' }) {
@@ -81,6 +111,7 @@ func SetMailRelayRoute(addresses string, keyBase64 string, deviceName string) er
 		relayClient.Lock()
 		relayClient.route = nil
 		relayClient.Unlock()
+		closeRelayTunnels()
 		return nil
 	}
 	key, err := decodeRelayKey(keyBase64)
@@ -132,8 +163,27 @@ func GetMailRelayRouteStatus() *MailRelayRouteStatus {
 	relayClient.RLock()
 	configured := relayClient.route != nil
 	relayClient.RUnlock()
+	failure, _ := relayLastFailure.Load().(string)
 	return &MailRelayRouteStatus{
-		Configured: configured, Tunnels: int(relayTunnelCount.Load()), LastUsedMs: relayLastUsed.Load(),
+		Configured: configured, Tunnels: int(relayTunnelCount.Load()), LastUsedMs: relayLastUsed.Load(), LastFailure: failure,
+	}
+}
+
+// noteRelayResult keeps the outcome of one attempt for GetMailRelayRouteStatus. An attempt that was cancelled (the own
+// path won the race) says nothing about the relay.
+func noteRelayResult(err error) {
+	var timeout net.Error
+	switch {
+	case err == nil:
+		relayLastFailure.Store("")
+	case errors.Is(err, context.Canceled):
+	case errors.Is(err, errRelayUnauthenticated), errors.Is(err, errRelayNotAllowed), errors.Is(err, errRelayUnreachable),
+		errors.Is(err, errRelayBusy), errors.Is(err, errRelayBadRequest):
+		relayLastFailure.Store(err.Error())
+	case errors.As(err, &timeout) && timeout.Timeout():
+		relayLastFailure.Store("the Mac did not answer in time")
+	default:
+		relayLastFailure.Store("the Mac could not be reached")
 	}
 }
 
@@ -161,7 +211,8 @@ func (r *relayRoute) prefer(host string) {
 }
 
 // mailDial is mailDial with a route: the phone's own path first, unless that server already failed on it; the relay
-// when the own path fails before the server answered. Targets the relay would refuse never try it.
+// as soon as the own path fails, or beside it when it has not connected within relayHeadStart. The first to connect
+// is used. Targets the relay would refuse never try it.
 func (r *relayRoute) mailDial(ctx context.Context, address string, directTimeout time.Duration) (net.Conn, error) {
 	host, portText, err := net.SplitHostPort(address)
 	port, _ := strconv.Atoi(portText)
@@ -179,24 +230,78 @@ func (r *relayRoute) mailDial(ctx context.Context, address string, directTimeout
 		// Leaves the caller's deadline room for the relay after a direct attempt that never connects.
 		directTimeout = tcpConnectTimeout
 	}
-	conn, err := primaryDial(ctx, address, directTimeout)
-	if err == nil {
-		return &relayWatchConn{Conn: conn, onSilentFailure: func() { r.prefer(host) }}, nil
+	type attempt struct {
+		conn    net.Conn
+		err     error
+		relayed bool
 	}
-	if ctx.Err() != nil {
-		return nil, err
+	raceCtx, cancel := context.WithCancel(ctx)
+	results := make(chan attempt, 2)
+	pending := 1
+	go func() {
+		conn, err := primaryDial(raceCtx, address, directTimeout)
+		results <- attempt{conn: conn, err: err}
+	}()
+	relayStarted := false
+	startRelay := func() {
+		if relayStarted || ctx.Err() != nil {
+			return
+		}
+		relayStarted = true
+		pending++
+		go func() {
+			conn, err := r.dial(raceCtx, address)
+			results <- attempt{conn: conn, err: err, relayed: true}
+		}()
 	}
-	relayed, relayErr := r.dial(ctx, address)
-	if relayErr != nil {
-		// The own path's failure says more about the server than the relay's.
-		return nil, err
+	// The loser is cancelled, and closed if it connected meanwhile. A connection already made outlives the context.
+	finish := func() {
+		cancel()
+		go func(left int) {
+			for ; left > 0; left-- {
+				if late := <-results; late.conn != nil {
+					_ = late.conn.Close()
+				}
+			}
+		}(pending)
 	}
-	r.prefer(host)
-	return relayed, nil
+	headStart := time.NewTimer(relayHeadStart)
+	defer headStart.Stop()
+	var directErr error
+	for pending > 0 {
+		select {
+		case <-headStart.C:
+			startRelay()
+		case result := <-results:
+			pending--
+			switch {
+			case result.err == nil && result.relayed:
+				finish()
+				r.prefer(host)
+				return result.conn, nil
+			case result.err == nil:
+				finish()
+				return &relayWatchConn{Conn: result.conn, onSilentFailure: func() { r.prefer(host) }}, nil
+			case !result.relayed:
+				directErr = result.err
+				startRelay()
+			}
+		}
+	}
+	cancel()
+	// The own path's failure says more about the server than the relay's.
+	return nil, directErr
 }
 
-// dial opens a tunnel to address through the Mac, trying the address that worked last first.
+// dial opens a tunnel to address through the Mac and notes how that went.
 func (r *relayRoute) dial(ctx context.Context, address string) (net.Conn, error) {
+	conn, err := r.openTunnel(ctx, address)
+	noteRelayResult(err)
+	return conn, err
+}
+
+// openTunnel tries the Mac's addresses, the one that worked last first.
+func (r *relayRoute) openTunnel(ctx context.Context, address string) (net.Conn, error) {
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -242,7 +347,14 @@ func (r *relayRoute) dial(ctx context.Context, address string) (net.Conn, error)
 		r.mu.Unlock()
 		relayTunnelCount.Add(1)
 		relayLastUsed.Store(time.Now().UnixMilli())
-		return &relayTunnelConn{Conn: conn}, nil
+		tunnel := &relayTunnelConn{Conn: conn}
+		relayTunnels.Lock()
+		if relayTunnels.open == nil {
+			relayTunnels.open = map[*relayTunnelConn]struct{}{}
+		}
+		relayTunnels.open[tunnel] = struct{}{}
+		relayTunnels.Unlock()
+		return tunnel, nil
 	}
 	return nil, lastErr
 }
@@ -254,7 +366,12 @@ type relayTunnelConn struct {
 }
 
 func (c *relayTunnelConn) Close() error {
-	c.once.Do(func() { relayTunnelCount.Add(-1) })
+	c.once.Do(func() {
+		relayTunnelCount.Add(-1)
+		relayTunnels.Lock()
+		delete(relayTunnels.open, c)
+		relayTunnels.Unlock()
+	})
 	return c.Conn.Close()
 }
 
@@ -281,7 +398,7 @@ func (c *relayWatchConn) Read(p []byte) (int, error) {
 // MailRelayLoopback is a SOCKS5 entry on this device's loopback interface for the app's own HTTPS requests (OAuth
 // token refresh, server discovery): URLSession takes a SOCKS5 proxy but not the relay's handshake. What it receives
 // takes the same path as every mail connection, the relay included. The user name and password are new for every
-// process, so other apps on the device cannot use it.
+// entry, so other apps on the device cannot use it.
 type MailRelayLoopback struct {
 	Host     string
 	Port     int
@@ -289,18 +406,29 @@ type MailRelayLoopback struct {
 	Password string
 }
 
+// relayLoopbackProbeTimeout bounds asking the entry whether it still answers. A dead one refuses at once.
+const relayLoopbackProbeTimeout = 500 * time.Millisecond
+
 var relayLoopback struct {
 	sync.Mutex
-	info *MailRelayLoopback
+	info     *MailRelayLoopback
+	listener net.Listener
 }
 
-// StartMailRelayLoopback starts the loopback entry once per process and returns where it is.
+// StartMailRelayLoopback returns where the loopback entry is, opening it when there is none or the one there no longer
+// answers: iOS takes a suspended app's listening sockets away, and every request sent to the old port then failed at
+// once until the app was started again (2026-12-08). Callers ask before each use instead of keeping the answer.
 func StartMailRelayLoopback() (*MailRelayLoopback, error) {
 	relayLoopback.Lock()
 	defer relayLoopback.Unlock()
 	if info := relayLoopback.info; info != nil {
-		copied := *info
-		return &copied, nil
+		if relayLoopbackAnswers(info) {
+			copied := *info
+			return &copied, nil
+		}
+		// Connections it accepted earlier are their own sockets and stay open.
+		_ = relayLoopback.listener.Close()
+		relayLoopback.info, relayLoopback.listener = nil, nil
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -316,14 +444,33 @@ func StartMailRelayLoopback() (*MailRelayLoopback, error) {
 		Username: hex.EncodeToString(secret[:16]), Password: hex.EncodeToString(secret[16:]),
 	}
 	go serveRelayLoopback(listener, info.Username, info.Password)
-	relayLoopback.info = info
+	relayLoopback.info, relayLoopback.listener = info, listener
 	copied := *info
 	return &copied, nil
+}
+
+// relayLoopbackAnswers runs the first exchange of SOCKS5 with the entry, which also proves its accept loop runs.
+func relayLoopbackAnswers(info *MailRelayLoopback) bool {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(info.Host, strconv.Itoa(info.Port)), relayLoopbackProbeTimeout)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(relayLoopbackProbeTimeout))
+	if _, err := conn.Write([]byte{5, 1, 2}); err != nil {
+		return false
+	}
+	answer := make([]byte, 2)
+	_, err = io.ReadFull(conn, answer)
+	return err == nil && answer[0] == 5 && answer[1] == 2
 }
 
 func serveRelayLoopback(listener net.Listener, user, password string) {
 	for {
 		conn, err := listener.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return // replaced by a new entry
+		}
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
@@ -422,14 +569,72 @@ func handleRelayLoopback(conn net.Conn, user, password string) {
 		reply(7)
 		return
 	}
+	// The request is read; connecting has a time limit of its own, and the reply must still be writable after it.
+	_ = conn.SetDeadline(time.Time{})
+	address := net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(portBytes))))
 	ctx, cancel := context.WithTimeout(context.Background(), proxyConnectTimeout+relayHandshakeTimeout)
-	upstream, err := mailDial(ctx, net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(portBytes)))), tcpConnectTimeout)
-	cancel()
+	defer cancel()
+	upstream, err := mailDial(ctx, address, tcpConnectTimeout)
 	if err != nil {
 		reply(5)
 		return
 	}
 	reply(0)
-	_ = conn.SetDeadline(time.Time{})
+	if upstream = relayAnsweredUpstream(ctx, conn, upstream, address); upstream == nil {
+		return
+	}
 	relayPipe(conn, upstream)
+}
+
+// relayAnsweredUpstream passes the client's TLS hello on and makes sure something answers it. A path that connects and
+// then stays silent or is reset (a filtering network, or a VPN app that accepts every connection itself) gets
+// relayHelloTimeout; the same hello then goes through the relay, so the app's one request succeeds instead of
+// timing out. Nothing but the hello has been sent by then, so nothing is sent twice. Connections the relay could not
+// take over are returned as they are. Nil means both ends are closed.
+func relayAnsweredUpstream(ctx context.Context, client, upstream net.Conn, address string) net.Conn {
+	route := currentRelayRoute()
+	if _, direct := upstream.(*relayWatchConn); !direct || route == nil || !strings.HasSuffix(address, ":443") {
+		return upstream
+	}
+	fail := func() net.Conn {
+		_ = upstream.Close()
+		return nil
+	}
+	_ = client.SetReadDeadline(time.Now().Add(relayHandshakeTimeout))
+	hello := make([]byte, 5)
+	if _, err := io.ReadFull(client, hello); err != nil {
+		return fail()
+	}
+	if hello[0] == 22 { // a TLS handshake record: its length is in the last two bytes
+		body := make([]byte, int(binary.BigEndian.Uint16(hello[3:])))
+		if _, err := io.ReadFull(client, body); err != nil {
+			return fail()
+		}
+		hello = append(hello, body...)
+	}
+	_ = client.SetReadDeadline(time.Time{})
+	answer := make([]byte, 4096)
+	n := 0
+	_, err := upstream.Write(hello)
+	if err == nil {
+		_ = upstream.SetReadDeadline(time.Now().Add(relayHelloTimeout))
+		n, err = upstream.Read(answer)
+	}
+	if n == 0 && err != nil {
+		relayed, relayErr := route.dial(ctx, address)
+		if relayErr != nil {
+			return fail()
+		}
+		_ = upstream.Close()
+		if _, err := relayed.Write(hello); err != nil {
+			_ = relayed.Close()
+			return nil
+		}
+		return relayed
+	}
+	_ = upstream.SetReadDeadline(time.Time{})
+	if _, err := client.Write(answer[:n]); err != nil {
+		return fail()
+	}
+	return upstream
 }

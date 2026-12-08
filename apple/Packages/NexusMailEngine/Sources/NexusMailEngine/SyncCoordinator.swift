@@ -25,6 +25,8 @@ public actor SyncCoordinator {
     /// first, the first screen first"; the newest 50 is the metadata page that
     /// satisfies it without downloading a mailbox.
     public static let firstScreenLimit = 50
+    /// Starred mail is fetched in one go rather than page by page; this is the most one bridge request returns.
+    public static let starredLimit = 500
 
     private let db: SQLiteDatabase
     public let profileId: ProfileID
@@ -86,7 +88,7 @@ public actor SyncCoordinator {
                     try db.executeStatement(sql: purgeMsgs, bindings: [folderId])
 
                     // Invariant: Drafts and Outbox are NEVER touched!
-                    let updateFolder = "UPDATE folders SET uidvalidity = ? WHERE id = ?;"
+                    let updateFolder = "UPDATE folders SET uidvalidity = ?, paged_to_uid = 0 WHERE id = ?;"
                     try db.executeStatement(sql: updateFolder, bindings: [Int64(serverUIDValidity), folderId])
                 }
             }
@@ -110,6 +112,7 @@ public actor SyncCoordinator {
         let remoteHeaders = try await session.latestHeaders(folder: folderName, limit: Self.firstScreenLimit)
         try Task.checkCancellation()
         let addedCount = try store(remoteHeaders, folderId: folderId)
+        try extendPaging(to: remoteHeaders, folderId: folderId)
         let removedCount = try removeExpunged(remoteHeaders, limit: Self.firstScreenLimit, folderId: folderId)
         var summary = SyncSummary(folder: folderName, messagesAdded: addedCount, uidvalidityReset: uidvalidityReset, uidValidity: serverUIDValidity, headers: remoteHeaders)
         summary.messagesRemoved = removedCount
@@ -149,27 +152,50 @@ public actor SyncCoordinator {
         return gone.count
     }
 
-    /// Fetches the page of headers just older than the oldest one cached for this folder and returns how many the
-    /// server sent: zero means the start of the mailbox. A folder never synchronized gets its first page instead.
+    /// Records how far back this folder has been read page by page. The oldest cached UID does not say that: server
+    /// search and the starred view also cache single old messages, and paging from one of those would skip
+    /// everything between.
+    private func extendPaging(to page: [MessageHeaderDTO], folderId: String) throws {
+        guard let oldest = page.map(\.uid).min() else { return }
+        try db.executeStatement(
+            sql: "UPDATE folders SET paged_to_uid = ? WHERE id = ? AND (paged_to_uid = 0 OR paged_to_uid > ?);",
+            bindings: [Int64(oldest), folderId, Int64(oldest)]
+        )
+    }
+
+    /// Fetches the page of headers just older than the last one read for this folder and returns how many the server
+    /// sent: zero means the start of the mailbox. A folder never synchronized gets its first page instead.
     public func syncOlder(folderName: String, limit: Int = firstScreenLimit) async throws -> Int {
         let rows = try db.query(sql: """
-            SELECT f.id, f.uidvalidity, (SELECT MIN(uid) FROM messages WHERE folder_id = f.id) AS oldest
-            FROM folders f WHERE f.profile_id = ? AND f.account_id = ? AND f.remote_folder = ?;
+            SELECT id, uidvalidity, paged_to_uid FROM folders WHERE profile_id = ? AND account_id = ? AND remote_folder = ?;
             """, bindings: [profileId.rawValue, accountId.rawValue, folderName])
         guard let folder = rows.first, let folderId = folder["id"] as? String,
               let validity = UInt32(exactly: folder["uidvalidity"] as? Int64 ?? 0), validity > 0,
-              let oldest = UInt32(exactly: folder["oldest"] as? Int64 ?? 0), oldest > 0 else {
+              let oldest = UInt32(exactly: folder["paged_to_uid"] as? Int64 ?? 0), oldest > 0 else {
             return try await syncFolder(folderName: folderName).headers.count
         }
         let headers = try await session.headers(folder: folderName, uidvalidity: validity, before: oldest, limit: limit)
         try Task.checkCancellation()
         _ = try store(headers, folderId: folderId)
+        try extendPaging(to: headers, folderId: folderId)
         return headers.count
     }
 
-    /// Asks the server to search one folder, caches what it finds like any other page, and returns the cached
-    /// message ids, newest first. A folder never synchronized gets its first page first, for its UIDVALIDITY.
-    public func searchServer(folderName: String, query: String, limit: Int) async throws -> [String] {
+    /// Caches the mail starred on the server in one folder, the newest `limit` of it, and returns how many of those
+    /// the starred view did not already show.
+    public func syncStarred(folderName: String, limit: Int = starredLimit) async throws -> Int {
+        guard let target = try await knownFolder(folderName) else { return 0 }
+        let headers = try await session.flaggedHeaders(folder: folderName, uidvalidity: target.validity, limit: limit)
+        try Task.checkCancellation()
+        let shown = Set(try db.query(
+            sql: "SELECT uid FROM messages WHERE folder_id = ? AND is_starred != 0;", bindings: [target.id]
+        ).compactMap { $0["uid"] as? Int64 })
+        _ = try store(headers, folderId: target.id)
+        return headers.filter { !shown.contains(Int64($0.uid)) }.count
+    }
+
+    /// The folder's row and UIDVALIDITY. A folder never synchronized gets its first page first, which brings them.
+    private func knownFolder(_ folderName: String) async throws -> (id: String, validity: UInt32)? {
         func folder() throws -> (id: String, validity: UInt32)? {
             guard let row = try db.query(sql: """
                 SELECT id, uidvalidity FROM folders WHERE profile_id = ? AND account_id = ? AND remote_folder = ?;
@@ -178,12 +204,15 @@ public actor SyncCoordinator {
                   let validity = UInt32(exactly: row["uidvalidity"] as? Int64 ?? 0), validity > 0 else { return nil }
             return (id, validity)
         }
-        var target = try folder()
-        if target == nil {
-            _ = try await syncFolder(folderName: folderName)
-            target = try folder()
-        }
-        guard let target else { return [] }
+        if let known = try folder() { return known }
+        _ = try await syncFolder(folderName: folderName)
+        return try folder()
+    }
+
+    /// Asks the server to search one folder, caches what it finds like any other page, and returns the cached
+    /// message ids, newest first.
+    public func searchServer(folderName: String, query: String, limit: Int) async throws -> [String] {
+        guard let target = try await knownFolder(folderName) else { return [] }
         let headers = try await session.search(folder: folderName, uidvalidity: target.validity, query: query, limit: limit)
         try Task.checkCancellation()
         _ = try store(headers, folderId: target.id)

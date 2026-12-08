@@ -41,8 +41,10 @@ func RunPaidSource(t *testing.T, store ports.GatewayTenantStore) {
 
 	create := func(t *testing.T, owner, day, address string, limit int, key string) (domain.CreateMailboxResult, error) {
 		t.Helper()
+		mailbox := mailboxFor(owner, address, now)
+		mailbox.EntitlementSource = string(domain.EntitlementSubscription)
 		return store.CreateMailboxWithEntitlement(ctx, domain.CreateMailboxRequest{
-			Mailbox:           mailboxFor(owner, address, now),
+			Mailbox:           mailbox,
 			Source:            domain.EntitlementSubscription,
 			Day:               day,
 			SubscriptionLimit: limit,
@@ -67,6 +69,10 @@ func RunPaidSource(t *testing.T, store ports.GatewayTenantStore) {
 			}
 			if !result.Created {
 				t.Fatalf("paid create %d reported Created=false", i+1)
+			}
+			// R96: the paid counter is the source's, not the free allowance's. No free create happened today.
+			if result.QuotaUsed != i+1 || result.FreeUsed != 0 {
+				t.Fatalf("paid create %d: quota used = %d, free used = %d, want %d and 0", i+1, result.QuotaUsed, result.FreeUsed, i+1)
 			}
 		}
 
@@ -127,6 +133,103 @@ func RunPaidSource(t *testing.T, store ports.GatewayTenantStore) {
 		}
 		if replay.Mailbox.ID != first.Mailbox.ID {
 			t.Errorf("replay returned mailbox %d, want the original %d", replay.Mailbox.ID, first.Mailbox.ID)
+		}
+	})
+
+	// 2026-12-01 R53: each creation is one unit in the ledger. The writer recorded the day's counter after the
+	// increment, so three creations summed to 1+2+3 = 6.
+	t.Run("the ledger counts each creation once", func(t *testing.T) {
+		owner, day := seed(t, "ledger-sum")
+		const allowance = 3
+		for i := range allowance {
+			if _, err := create(t, owner, day, fmt.Sprintf("paids%d-%d@temp.example", i, time.Now().UnixNano()), allowance,
+				fmt.Sprintf("paid-sum-%d", i)); err != nil {
+				t.Fatalf("paid create %d: %v", i+1, err)
+			}
+		}
+		ledger, err := store.QuotaLedger(ctx, owner, day)
+		if err != nil {
+			t.Fatalf("quota ledger: %v", err)
+		}
+		for _, row := range ledger {
+			if row.Source == domain.EntitlementSubscription && row.Used != allowance {
+				t.Fatalf("paid ledger = %d after %d creations, want %d", row.Used, allowance, allowance)
+			}
+		}
+	})
+
+	// 2026-12-01 R52: a key already used answers only a request with the same terms. Reused for another source or
+	// domain it is a conflict, not the earlier mailbox, and it consumes nothing.
+	t.Run("a key reused with other terms is a conflict", func(t *testing.T) {
+		owner, day := seed(t, "reuse")
+		first, err := create(t, owner, day, fmt.Sprintf("paidr-%d@temp.example", time.Now().UnixNano()), 5, "paid-reuse-1")
+		if err != nil {
+			t.Fatalf("first paid create: %v", err)
+		}
+		free := domain.CreateMailboxRequest{
+			Mailbox: mailboxFor(owner, fmt.Sprintf("paidr2-%d@temp.example", time.Now().UnixNano()), now),
+			Source:  domain.EntitlementFreeDaily, Day: day, FreeLimit: 1, IdempotencyKey: "paid-reuse-1", NowMs: now,
+		}
+		if _, err := store.CreateMailboxWithEntitlement(ctx, free); !errors.Is(err, ports.ErrConflict) {
+			t.Fatalf("the key reused for the free source: err = %v, want ErrConflict", err)
+		}
+		other := domain.CreateMailboxRequest{
+			Mailbox: mailboxFor(owner, fmt.Sprintf("paidr3-%d@temp.example", time.Now().UnixNano()), now),
+			Source:  domain.EntitlementSubscription, Day: day, SubscriptionLimit: 5, IdempotencyKey: "paid-reuse-1", NowMs: now,
+		}
+		other.Mailbox.DomainID = first.Mailbox.DomainID + 1
+		if _, err := store.CreateMailboxWithEntitlement(ctx, other); !errors.Is(err, ports.ErrConflict) {
+			t.Fatalf("the key reused for another domain: err = %v, want ErrConflict", err)
+		}
+		ledger, err := store.QuotaLedger(ctx, owner, day)
+		if err != nil {
+			t.Fatalf("quota ledger: %v", err)
+		}
+		for _, row := range ledger {
+			if row.Used != 1 || row.Source != domain.EntitlementSubscription {
+				t.Fatalf("ledger row %+v: a refused reuse consumed something", row)
+			}
+		}
+	})
+
+	// 2026-12-01 R51: a create retried after its mailbox was deleted is answered as gone, not with a second mailbox
+	// and a second unit of quota; the record still compares terms, and it goes once it is past the §9.3 window.
+	t.Run("a key outlives its mailbox for the idempotency window", func(t *testing.T) {
+		owner, day := seed(t, "gone")
+		first, err := create(t, owner, day, fmt.Sprintf("paidg-%d@temp.example", time.Now().UnixNano()), 5, "paid-gone-1")
+		if err != nil {
+			t.Fatalf("first paid create: %v", err)
+		}
+		if err := store.DeleteTenantMailbox(ctx, owner, first.Mailbox.ID); err != nil {
+			t.Fatalf("delete mailbox: %v", err)
+		}
+		if _, err := create(t, owner, day, fmt.Sprintf("paidg2-%d@temp.example", time.Now().UnixNano()), 5, "paid-gone-1"); !errors.Is(err, ports.ErrGone) {
+			t.Fatalf("the retry after the mailbox went: err = %v, want ErrGone", err)
+		}
+		if _, err := store.LookupIdempotentMailbox(ctx, owner, "paid-gone-1"); !errors.Is(err, ports.ErrGone) {
+			t.Fatalf("lookup of the key: err = %v, want ErrGone", err)
+		}
+		free := domain.CreateMailboxRequest{
+			Mailbox: mailboxFor(owner, fmt.Sprintf("paidg3-%d@temp.example", time.Now().UnixNano()), now),
+			Source:  domain.EntitlementFreeDaily, Day: day, FreeLimit: 1, IdempotencyKey: "paid-gone-1", NowMs: now,
+		}
+		if _, err := store.CreateMailboxWithEntitlement(ctx, free); !errors.Is(err, ports.ErrConflict) {
+			t.Fatalf("the key reused for the free source after the mailbox went: err = %v, want ErrConflict", err)
+		}
+		ledger, err := store.QuotaLedger(ctx, owner, day)
+		if err != nil {
+			t.Fatalf("quota ledger: %v", err)
+		}
+		for _, row := range ledger {
+			if row.Used != 1 || row.Source != domain.EntitlementSubscription {
+				t.Fatalf("ledger row %+v: a retry after the mailbox went consumed something", row)
+			}
+		}
+		if _, err := store.PurgeExpiredMailboxes(ctx, now+domain.IdempotencyRetentionMs+1, 0, 100); err != nil {
+			t.Fatalf("expiry sweep: %v", err)
+		}
+		if _, err := store.LookupIdempotentMailbox(ctx, owner, "paid-gone-1"); !errors.Is(err, ports.ErrNotFound) {
+			t.Fatalf("lookup past the window: err = %v, want ErrNotFound", err)
 		}
 	})
 

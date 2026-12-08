@@ -183,6 +183,10 @@ func (f *fakeProvider) DeleteRemoteDraft(_ context.Context, id int64) error {
 	return f.deleteRemErr
 }
 
+func (f *fakeProvider) DeleteRemoteDraftCopy(_ context.Context, draft domain.Draft) error {
+	return f.DeleteRemoteDraft(context.Background(), draft.ID)
+}
+
 func (f *fakeProvider) counts() (started, mailbox, body, attach int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

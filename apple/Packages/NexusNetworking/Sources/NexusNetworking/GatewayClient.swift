@@ -291,7 +291,7 @@ extension APIClient: GatewayTransport {
     }
 
     public func webSocketTask(for request: URLRequest) async throws -> URLSessionWebSocketTask {
-        try authorizedWebSocketTask(for: request)
+        try await authorizedWebSocketTask(for: request)
     }
 }
 

@@ -179,6 +179,7 @@ type entitlementResponse struct {
 	} `json:"free_daily"`
 	Subscription struct {
 		Status      string `json:"status"`
+		PaidUntilMs int64  `json:"paid_until_ms"`
 		PlanVersion string `json:"plan_version"`
 		ExpiresAtMs int64  `json:"expires_at_ms"`
 	} `json:"subscription"`
@@ -246,6 +247,9 @@ func snapshotFromResponse(payload entitlementResponse, ownerID string) domain.En
 		FreeLimit:          payload.FreeDaily.Limit,
 		SubscriptionActive: active,
 		PlanVersionID:      payload.Plan.VersionID,
+	}
+	if active {
+		snapshot.SubscriptionPaidUntilMs = payload.Subscription.PaidUntilMs
 	}
 	if !active && status != "" {
 		// A non-granting state is worth a line, because the user's experience (a 403 on a paid

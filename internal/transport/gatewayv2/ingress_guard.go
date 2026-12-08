@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"nexusmail/internal/control/calllog"
 )
 
 // IngressGuard bounds what a caller who cannot sign can cost the ingress (§15.4: "入站签名失败 每来源/key
@@ -125,6 +127,7 @@ func (g *IngressGuard) Middleware() gin.HandlerFunc {
 func (g *IngressGuard) admit(c *gin.Context, source string, authenticated bool) (release func(), ok bool) {
 	if !authenticated {
 		if wait, blocked := g.blocked(source); blocked {
+			calllog.MarkRuleHit(c, "ingress_signature_failures")
 			c.Header("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 			fail(c, http.StatusTooManyRequests, "signature_failures_exceeded",
 				"too many unverifiable deliveries from this source")
@@ -166,6 +169,7 @@ func (g *IngressGuard) acquire(authenticated bool) (func(), bool) {
 }
 
 func busy(c *gin.Context) {
+	calllog.MarkRuleHit(c, "ingress_concurrency")
 	c.Header("Retry-After", "1")
 	fail(c, http.StatusServiceUnavailable, "ingress_busy", "the ingress is at capacity; retry shortly")
 }

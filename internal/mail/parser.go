@@ -548,8 +548,19 @@ func parseAddressList(input string) ([]*mail.Address, error) {
 		return nil, nil
 	}
 	parser := &mail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: messagecharset.Reader}}
-	return parser.ParseList(input)
+	list, err := parser.ParseList(input)
+	for _, address := range list {
+		// Many Chinese senders put the encoded word inside quotes ("=?utf-8?B?...?=" <a@b>). RFC 2047 says that is
+		// literal text and the parser keeps it, but every mail client shows the name it stands for.
+		if strings.Contains(address.Name, "=?") {
+			address.Name = decodeHeader(address.Name)
+		}
+	}
+	return list, err
 }
+
+// DecodeHeaderText decodes the RFC 2047 encoded words in header text.
+func DecodeHeaderText(input string) string { return decodeHeader(input) }
 
 func normalizeText(input string) string {
 	input = strings.ReplaceAll(input, "\r\n", "\n")

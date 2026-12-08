@@ -24,6 +24,9 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         MobilebridgeOTPScanText(detail.subject, detail.textBody, detail.htmlBody)
     }
 
+    /// Header text with its RFC 2047 encoded words decoded; text without any comes back as it is.
+    public static func decodedHeader(_ text: String) -> String { MobilebridgeDecodeHeaderText(text) }
+
     public func connect(config: MailAccountConfig) async throws -> any MailEngineSession {
         guard !config.host.isEmpty, config.port > 0, !config.username.isEmpty else {
             throw PlatformError(code: .invalidRequest, message: "Invalid mail account configuration")
@@ -73,6 +76,8 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         case "auth_failed": return PlatformError(code: .authenticationRequired, message: text)
         case "invalid_argument": return PlatformError(code: .invalidRequest, message: text)
         case "canceled", "timeout", "network", "protocol": return PlatformError(code: .capacityUnavailable, message: text)
+        // A message over the size the device parses (2026-12-01 R49): its own code, so a prefetch passes it by.
+        case "too_large": return PlatformError(code: .messageTooLarge, message: text)
         default: return PlatformError(code: .unknown, message: text)
         }
     }
@@ -254,6 +259,15 @@ actor MailCoreSession: MailEngineSession {
         return try decode([BridgeMessage].self, from: json).map(\.dto)
     }
 
+    func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
+        try ensureOpen()
+        guard limit > 0, uidvalidity > 0 else { return [] }
+        let json = try await bridge { session, error in
+            session.listFlaggedJSON(folder, uidValidity: Int64(uidvalidity), limit: limit, error: &error)
+        }
+        return try decode([BridgeMessage].self, from: json).map(\.dto)
+    }
+
     func fetchMessage(folder: String, uid: UInt32) async throws -> MessageDetailDTO {
         try ensureOpen()
         guard uid > 0 else {
@@ -303,6 +317,7 @@ actor MailCoreSession: MailEngineSession {
             htmlBody: parsed.html,
             snippet: parsed.snippet,
             otpCode: parsed.hasOTP ? parsed.otpCode : nil,
+            signedBy: parsed.hasOTP ? parsed.signedBy.flatMap { $0.isEmpty ? nil : $0 } : nil,
             attachmentCount: parsed.attachmentNo,
             attachments: attachments,
             remoteImagesHTML: parsed.remoteImagesHTML,
@@ -530,6 +545,7 @@ private struct BridgeParsed: Decodable {
     let snippet: String
     let otpCode: String
     let hasOTP: Bool
+    let signedBy: String?
     let attachmentNo: Int
     let attachmentsJSON: String?
     let remoteImagesHTML: String?
@@ -554,6 +570,7 @@ private struct BridgeParsed: Decodable {
         case snippet = "Snippet"
         case otpCode = "OTPCode"
         case hasOTP = "HasOTP"
+        case signedBy = "SignedBy"
         case attachmentNo = "AttachmentNo"
         case attachmentsJSON = "AttachmentsJSON"
         case remoteImagesHTML = "RemoteImagesHTML"

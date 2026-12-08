@@ -69,6 +69,29 @@ func TestResolverMapsOnlyGrantingStatusesToActive(t *testing.T) {
 	}
 }
 
+// 2026-12-01 R37: the resolver carries Control's paid-until for a granting status, so the create path can refuse a
+// paid mailbox once it passes even while the status is cached; a non-granting status carries none.
+func TestResolverCarriesThePaidUntilOfAGrantingStatus(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	for status, want := range map[string]int64{"grace": 1_700_000_900_000, "expired": 0} {
+		t.Run(status, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"user_id":"user-1","plan":{"version_id":"v1"},` +
+					`"subscription":{"status":"` + status + `","paid_until_ms":1700000900000}}`))
+			}))
+			defer server.Close()
+			resolver := testResolver(t, server.URL, time.Minute, func() time.Time { return now })
+			snapshot, err := resolver.Entitlement(context.Background(), "user-1", now.UnixMilli())
+			if err != nil {
+				t.Fatalf("resolve: %v", err)
+			}
+			if snapshot.SubscriptionPaidUntilMs != want {
+				t.Errorf("paid until = %d, want %d", snapshot.SubscriptionPaidUntilMs, want)
+			}
+		})
+	}
+}
+
 // TestResolverCachesWithinItsTTLAndRefreshesAfter pins the cache bound, which is also the worst-case
 // revocation delay: a subscription cancelled at the control plane must stop authorizing paid
 // creations within the TTL, so a cache that never expired would be an unapproved grace period.

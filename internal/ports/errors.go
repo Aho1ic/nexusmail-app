@@ -27,6 +27,13 @@ var (
 	ErrTooLarge     = errors.New("too large")
 )
 
+// ErrDraftIncomplete is a conflict with its own machine code: the draft was imported
+// from the provider's Drafts folder without everything its copy there holds
+// (attachments, or a body too large to fetch inline), so saving or sending it from
+// here would replace or send a version with content missing (2026-12-01 R02). Raise
+// it through Conflictf with %w so it is a 409.
+var ErrDraftIncomplete = errors.New("draft incomplete")
+
 // ErrActiveMailboxExists is a conflict with its own machine code: the account already holds as
 // many receiving mailboxes as it may (§9.1). Raise it through Conflictf with %w so it is a 409.
 var ErrActiveMailboxExists = errors.New("active mailbox exists")

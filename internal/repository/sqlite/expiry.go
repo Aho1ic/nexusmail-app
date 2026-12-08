@@ -199,6 +199,13 @@ func (s *Store) PurgeExpiredMailboxes(ctx context.Context, nowMs, graceMs int64,
 	); err != nil {
 		return nil, err
 	}
+	// Idempotency records whose mailbox is gone go once they are past the §9.3 window (2026-12-01 R51).
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM gw_idempotency WHERE mailbox_id IS NULL AND created_at_ms <= ?`,
+		nowMs-domain.IdempotencyRetentionMs,
+	); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}

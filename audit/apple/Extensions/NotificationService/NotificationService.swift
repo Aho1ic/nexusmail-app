@@ -29,17 +29,15 @@ final class NotificationService: UNNotificationServiceExtension {
             // without the code, and the app or the next sync fills in the rest. Nothing at all within the budget
             // leaves the neutral text, which already names the mailbox.
             let known = KnownHeader()
-            let full = await withTaskGroup(of: PersonalPushContent.Arrival?.self) { group in
-                group.addTask {
-                    await PersonalPushContent.newestArrival(
-                        accountID: accountID, announced: announcements.marks(), onHeader: { known.set($0) }
-                    )
-                }
-                group.addTask { try? await Task.sleep(for: Self.firstDisplayBudget); return nil }
-                let first = await group.next() ?? nil
-                group.cancelAll()
-                return first
+            // Raced against the budget without waiting for the read to wind down: a task group returns only once
+            // every child has, so a token renewal or body read that did not stop at once held the first display past
+            // its budget (2026-12-01 R82).
+            let fetch = Task {
+                await PersonalPushContent.newestArrival(
+                    accountID: accountID, announced: announcements.marks(), onHeader: { known.set($0) }
+                )
             }
+            let full = await Self.value(of: fetch, within: Self.firstDisplayBudget)
             let arrival = full ?? known.get()?.headerOnly
             let elapsed = ContinuousClock.now - started
             PersonalMailDiagnostics.note(
@@ -60,12 +58,24 @@ final class NotificationService: UNNotificationServiceExtension {
             if decision == .silent {
                 delivery.finish(with: nil, quiet: true); return
             }
-            let reference = await PushCodeIngest.store(arrival)
-            // The message's key, so the app takes this notification back once the mail is read on any device.
-            var info = reference ?? [:]
-            info[PersonalMailNotificationKey.userInfoKey] = PersonalMailNotificationKey.make(
+            // The mail's own notification, without the code, is ready now: should the system end the extension while
+            // the code is being stored, that goes out instead of the neutral text (2026-12-01 R82).
+            let messageKey = PersonalMailNotificationKey.make(
                 accountID: arrival.entry.accountID, uidValidity: arrival.uidValidity, uid: arrival.header.uid
             )
+            delivery.prepare(
+                PersonalPushContent.text(for: arrival, previewsOnlyWhenUnlocked: unlockedOnly, copyable: false),
+                userInfo: [PersonalMailNotificationKey.userInfoKey: messageKey], quiet: decision == .quiet
+            )
+            // The code is stored for AutoFill whatever the notification preferences say; the notification carries its
+            // copy action only while "验证码通知" is on, as the app's own notifications do (2026-12-01 R75). An
+            // unreadable preference counts as on, the default.
+            let stored = await PushCodeIngest.store(arrival)
+            let codeNotifications = (try? PersonalKeychainPushPreferences().load())?.codeNotifications ?? true
+            let reference = codeNotifications ? stored : nil
+            // The message's key, so the app takes this notification back once the mail is read on any device.
+            var info = reference ?? [:]
+            info[PersonalMailNotificationKey.userInfoKey] = messageKey
             delivery.finish(
                 with: PersonalPushContent.text(for: arrival, previewsOnlyWhenUnlocked: unlockedOnly, copyable: reference != nil),
                 userInfo: info, quiet: decision == .quiet
@@ -79,8 +89,34 @@ final class NotificationService: UNNotificationServiceExtension {
 
     override func serviceExtensionTimeWillExpire() {
         delivery.work?.cancel()
-        delivery.finish(with: nil)
+        delivery.finishPrepared()
     }
+
+    /// The task's value, or nil once `budget` has passed, whichever comes first. It returns at the budget even when
+    /// the task does not stop at once on cancellation.
+    static func value<Value: Sendable>(of task: Task<Value?, Never>, within budget: Duration) async -> Value? {
+        let settled = Settled()
+        return await withCheckedContinuation { continuation in
+            Task {
+                let value = await task.value
+                if settled.claim() { continuation.resume(returning: value) }
+            }
+            Task {
+                try? await Task.sleep(for: budget)
+                if settled.claim() {
+                    task.cancel()
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+}
+
+/// Lets exactly one of two racers resume a continuation.
+private final class Settled: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool { lock.withLock { defer { done = true }; return !done } }
 }
 
 /// The header the extension has read so far, set from the engine's task and read when the budget runs out.
@@ -97,9 +133,25 @@ private final class Delivery: @unchecked Sendable {
     private var content: UNMutableNotificationContent?
     private var handler: ((UNNotificationContent) -> Void)?
     var work: Task<Void, Never>?
+    private var prepared: (text: PersonalPushContent.Text, userInfo: [String: String], quiet: Bool)?
 
     func start(content: UNMutableNotificationContent, handler: @escaping (UNNotificationContent) -> Void) {
         lock.withLock { self.content = content; self.handler = handler }
+    }
+
+    /// What the expiry delivers instead of the neutral text, once the mail's own notification is known.
+    func prepare(_ text: PersonalPushContent.Text, userInfo: [String: String], quiet: Bool) {
+        lock.withLock { prepared = (text, userInfo, quiet) }
+    }
+
+    /// The expiry: the prepared notification if there is one, the neutral text otherwise.
+    func finishPrepared() {
+        let ready = lock.withLock { prepared }
+        if let ready {
+            finish(with: ready.text, userInfo: ready.userInfo, quiet: ready.quiet)
+        } else {
+            finish(with: nil)
+        }
     }
 
     func finish(with text: PersonalPushContent.Text?, userInfo: [String: String]? = nil, quiet: Bool = false) {

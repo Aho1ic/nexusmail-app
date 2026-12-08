@@ -46,7 +46,8 @@ type Manager struct {
 	// clients resolves the OAuth application configured at runtime. Optional for
 	// the same reason: it is built on the repository this manager knows nothing
 	// about, and nil means the environment alone decides.
-	clients ClientStore
+	clients    ClientStore
+	httpClient *http.Client
 }
 
 // ClientStore resolves the OAuth client id and secret a provider was configured
@@ -92,8 +93,27 @@ func (m *Manager) credentialStore() CredentialStore {
 	return m.credentials
 }
 
-func New(cfg config.Config) *Manager {
-	return &Manager{cfg: cfg, states: make(map[string]stateEntry), tokens: make(map[int64]*cachedToken)}
+type Option func(*Manager)
+
+// WithHTTPClient supplies the transport used for code exchange, profile lookup
+// and refresh. It is fixed at construction so workers and handlers share it safely.
+func WithHTTPClient(client *http.Client) Option {
+	return func(m *Manager) { m.httpClient = client }
+}
+
+func New(cfg config.Config, options ...Option) *Manager {
+	m := &Manager{cfg: cfg, states: make(map[string]stateEntry), tokens: make(map[int64]*cachedToken)}
+	for _, option := range options {
+		option(m)
+	}
+	return m
+}
+
+func (m *Manager) transportContext(ctx context.Context) context.Context {
+	if m.httpClient != nil {
+		return context.WithValue(ctx, oauth2.HTTPClient, m.httpClient)
+	}
+	return ctx
 }
 
 // Start issues an authorization URL and returns the opaque state it is bound to.
@@ -130,6 +150,7 @@ func (m *Manager) Start(provider, displayName string) (authURL, state string, er
 }
 
 func (m *Manager) Exchange(ctx context.Context, provider, state, code string) (email, displayName, refreshToken string, err error) {
+	ctx = m.transportContext(ctx)
 	m.mu.Lock()
 	entry, ok := m.states[state]
 	delete(m.states, state)
@@ -164,6 +185,7 @@ func (m *Manager) Exchange(ctx context.Context, provider, state, code string) (e
 }
 
 func (m *Manager) AccessToken(ctx context.Context, account domain.Account, refreshToken string) (string, error) {
+	ctx = m.transportContext(ctx)
 	m.mu.Lock()
 	entry := m.tokens[account.ID]
 	if entry == nil {

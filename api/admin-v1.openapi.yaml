@@ -1,76 +1,557 @@
 openapi: 3.1.0
 info:
   title: NexusMail Admin API v1
-  version: 1.0.0
+  version: 1.1.0
   description: >-
-    Independent administration and operations API.
-    Complies with spec_ios_tempmail_subscription_platform.md §12.4, §14.
+    Independent administration and operations API (spec_ios_tempmail_subscription_platform.md §12.4, §14).
+    Every path here is mounted by cmd/admin, and every mounted path is here: cmd/admin's
+    TestTheOpenAPIDescribesEveryMountedRoute compares the two.
+
+    Authentication: a session is the HttpOnly cookie `__Host-nexusmail_admin_session`, issued by bootstrap, login
+    or recovery together with the readable cookie `nexusmail_admin_csrf`. A state-changing request carries that
+    value in `X-CSRF-Token` and an allowed `Origin`. Each route needs one capability; a route marked
+    "fresh second factor" also needs a login, reauthentication or recovery within the reauthentication window.
+    Authorization failures answer 401 `unauthenticated`, or 403 `capability_missing`, `reauth_required`,
+    `origin_mismatch` or `csrf_missing`.
+
+    Routes whose data source this deployment lacks answer 501 with a machine code and a reason naming what is
+    missing, after the same authorization.
 servers:
   - url: /api/admin/v1
 paths:
-  /auth/challenge:
+  /auth/bootstrap:
     post:
-      summary: Request admin authentication challenge
-      responses:
-        '201':
-          description: Challenge issued
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [challenge_id, nonce, expires_at_ms]
-                properties:
-                  challenge_id: { type: string }
-                  nonce: { type: string }
-                  expires_at_ms: { type: integer, format: int64 }
-
-  /auth/login:
-    post:
-      summary: Admin login with MFA verification
+      summary: Create the owner with the one-time token from the process log, and sign in
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [username, password, challenge_id]
+              required: [token, password, totp_secret, recovery_codes]
               properties:
-                username: { type: string }
+                token: { type: string, description: Single-use; consumed by the first bootstrap that succeeds. }
                 password: { type: string }
-                challenge_id: { type: string }
-                mfa_code: { type: string }
+                totp_secret: { type: string, description: Base32 secret the operator enrolled; stored encrypted, never returned. }
+                recovery_codes:
+                  type: array
+                  items: { type: string }
+                  description: Plaintext codes shown once by whoever generated them; stored hashed.
+      responses:
+        '201':
+          description: Owner created; the session and CSRF cookies are set
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400':
+          description: invalid_request, weak_password or mfa_required (no TOTP secret)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401':
+          description: bootstrap_invalid
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '409':
+          description: already_bootstrapped
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '410':
+          description: bootstrap_expired — restart the process to mint a new token
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '429': { $ref: '#/components/responses/SignInLimited' }
+        '503': { $ref: '#/components/responses/AuthenticationBusy' }
+
+  /auth/login:
+    post:
+      summary: Sign in with the owner's password and a TOTP code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, totp_code]
+              properties:
+                password: { type: string }
+                totp_code: { type: string }
       responses:
         '200':
-          description: Admin session established
+          description: Signed in; the session and CSRF cookies are set
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401':
+          description: >-
+            credential_rejected — a rejected password, a rejected code and a replayed code all answer the same,
+            so the response does not reveal which factor was wrong.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '409':
+          description: not_bootstrapped
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '429': { $ref: '#/components/responses/SignInLimited' }
+        '503': { $ref: '#/components/responses/AuthenticationBusy' }
+
+  /auth/reauth:
+    post:
+      summary: Renew the second factor for the reauthentication window (needs a session and CSRF)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, totp_code]
+              properties:
+                password: { type: string }
+                totp_code: { type: string }
+      responses:
+        '200':
+          description: The session with its new mfa_at_ms
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/SignInLimited' }
+        '503': { $ref: '#/components/responses/AuthenticationBusy' }
+
+  /auth/recover:
+    post:
+      summary: Sign in with a one-time recovery code; every other session is revoked
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recovery_code]
+              properties:
+                recovery_code: { type: string }
+      responses:
+        '200':
+          description: Signed in; the session and CSRF cookies are set
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401':
+          description: recovery_code_invalid
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '429': { $ref: '#/components/responses/SignInLimited' }
+        '503': { $ref: '#/components/responses/AuthenticationBusy' }
+
+  /auth/passkey/options:
+    post:
+      summary: Start a passkey sign-in (no session). The passkey is discoverable, so no credential ids are listed
+      responses:
+        '200':
+          description: The challenge and relying party for navigator.credentials.get
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '409':
+          description: no_passkey — the owner has not enrolled one
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '503': { $ref: '#/components/responses/AuthenticationBusy' }
+
+  /auth/passkey:
+    post:
+      summary: Sign in with a passkey assertion; user verification (Touch ID) stands in for the password and TOTP code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyAssertion' }
+      responses:
+        '200':
+          description: Signed in; the session and CSRF cookies are set
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401':
+          description: credential_rejected
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '429': { $ref: '#/components/responses/SignInLimited' }
+
+  /auth/passkey/reauth/options:
+    post:
+      summary: Start a passkey re-authentication inside the current session
+      responses:
+        '200':
+          description: The challenge for navigator.credentials.get
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /auth/passkey/reauth:
+    post:
+      summary: Renew the second factor for the reauthentication window with a passkey assertion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasskeyAssertion' }
+      responses:
+        '200':
+          description: The second factor is fresh
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/SignInLimited' }
+
+  /auth/passkeys:
+    get:
+      summary: The enrolled passkeys (any live session)
+      responses:
+        '200':
+          description: Labels and dates; no key material
           content:
             application/json:
               schema:
                 type: object
-                required: [admin_id, role, expires_at_ms]
+                required: [items, server_time_ms]
                 properties:
-                  admin_id: { type: string }
-                  role: { type: string, enum: [owner, security_admin, support] }
-                  expires_at_ms: { type: integer, format: int64 }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Passkey' }
+                  server_time_ms: { type: integer, format: int64 }
         '401': { $ref: '#/components/responses/Error' }
-        '429':
-          description: >-
-            Too many failed sign-ins from this source (five in fifteen minutes); honor Retry-After. A rejected
-            password, a rejected code and a replayed code all answer 401 credential_rejected, so the response
-            does not reveal which factor was wrong. Each attempt reserves its failure before it is checked, so
-            concurrent attempts cannot exceed the budget.
-        '503':
-          description: >-
-            authentication_busy — too many password checks are in progress; retry after Retry-After. It does
-            not count against the source's failure budget. Reauthentication and recovery answer the same way.
+    post:
+      summary: Finish enrolling a passkey (owner.recovery, a second factor from the last 5 minutes, CSRF)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_data_json, attestation_object]
+              properties:
+                client_data_json: { type: string, description: base64url }
+                attestation_object: { type: string, description: base64url }
+                name: { type: string, maxLength: 64 }
+      responses:
+        '201':
+          description: Enrolled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Passkey' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
 
-  /plans/versions/{id}/preview:
-    get:
-      summary: Preview what publishing a plan version changes (requires plans.write and a fresh second factor)
+  /auth/passkeys/options:
+    post:
+      summary: Start enrolling a passkey (owner.recovery, a second factor from the last 5 minutes, CSRF)
+      responses:
+        '200':
+          description: The challenge, relying party and user for navigator.credentials.create
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasskeyOptions' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /auth/passkeys/{id}:
+    delete:
+      summary: Remove a passkey (owner.recovery, a second factor from the last 5 minutes, CSRF)
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
+        '204': { description: Removed }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /auth/logout:
+    post:
+      summary: End the session and clear its cookies (needs CSRF)
+      responses:
+        '204': { description: Signed out }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /me:
+    get:
+      summary: The current session, which is how the console learns who it is after a reload
+      responses:
         '200':
-          description: The preview, and the token a publication of this version needs
+          description: The session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /context:
+    get:
+      summary: Server time, environment and time zone for the console shell (metrics.read)
+      responses:
+        '200':
+          description: The shell context
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [server_time_ms, environment, timezone]
+                properties:
+                  server_time_ms: { type: integer, format: int64 }
+                  environment: { type: string }
+                  timezone: { type: string }
+                  data_delay_ms: { type: integer, format: int64, description: Omitted when unmeasured. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /overview:
+    get:
+      summary: Platform figures for a window (metrics.read)
+      parameters:
+        - $ref: '#/components/parameters/Window'
+        - name: bucket
+          in: query
+          schema: { type: string, enum: [hour, day] }
+          description: Defaults to hour for 24h and day otherwise.
+      responses:
+        '200':
+          description: Cards, series, request outcomes, latency and coverage for the window
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window, bucket, from_ms, to_ms, cards, series, requests, latency, coverage, server_time_ms, data_delay_ms]
+                properties:
+                  window: { type: string }
+                  bucket: { type: string }
+                  from_ms: { type: integer, format: int64 }
+                  to_ms: { type: integer, format: int64 }
+                  cards:
+                    type: array
+                    items: { $ref: '#/components/schemas/Card' }
+                  series:
+                    type: array
+                    items: { $ref: '#/components/schemas/NamedSeries' }
+                  requests: { $ref: '#/components/schemas/RequestOutcomes' }
+                  latency:
+                    type: array
+                    items: { $ref: '#/components/schemas/StageLatency' }
+                  coverage: { $ref: '#/components/schemas/Coverage' }
+                  server_time_ms: { type: integer, format: int64 }
+                  data_delay_ms: { type: integer, format: int64 }
+        '400':
+          description: invalid_window or invalid_bucket
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '502':
+          description: metrics_unavailable or metrics_composition_failed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+
+  /users:
+    get:
+      summary: Official accounts (users.read)
+      parameters:
+        - { name: status, in: query, schema: { type: string } }
+        - { name: entitlement, in: query, schema: { type: string } }
+        - { name: app_version, in: query, schema: { type: string } }
+        - { name: platform, in: query, schema: { type: string } }
+        - { name: region, in: query, schema: { type: string } }
+        - { name: risk_label, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit100'
+      responses:
+        '200':
+          description: A page of accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/UserSummary' }
+                  next_cursor: { type: string, description: Empty on the last page. }
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /users/{id}:
+    get:
+      summary: One account's devices, entitlement, usage, subscription and security events (users.read)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The account
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserDetail' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /users/{id}/grants:
+    get:
+      summary: The account's manual grants and their delivery state (billing.read)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The grants
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Grant' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+    post:
+      summary: Issue a manual grant (grants.write, fresh second factor)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [units, policy_version, duration_days, reason, command_id]
+              properties:
+                units: { type: integer, minimum: 1 }
+                policy_version: { type: string }
+                duration_days: { type: integer, minimum: 1 }
+                reason: { type: string }
+                command_id:
+                  type: string
+                  description: >-
+                    Idempotency key. A retry with the same key answers the grant already issued and is not
+                    audited again; the console keeps one key until the grant is answered.
+      responses:
+        '201':
+          description: The grant, issued now or by an earlier request with the same command_id
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Grant' }
+        '400':
+          description: invalid_request or invalid_grant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+
+  /grants/{id}/revoke:
+    post:
+      summary: Stop a grant being spent further (grants.write, fresh second factor)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+
+  /plans:
+    get:
+      summary: Plans and their versions (billing.read)
+      responses:
+        '200':
+          description: The plans
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, production_purchase_enabled, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Plan' }
+                  production_purchase_enabled:
+                    type: [boolean, 'null']
+                    description: >-
+                      Control's production-purchase switch, read only. Null when this console cannot read it, which
+                      is not the same as off.
+                  server_time_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /plans/{key}/versions:
+    post:
+      summary: Create a draft version of a plan (plans.write, fresh second factor)
+      parameters:
+        - { name: key, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [effective_from_ms, terms]
+              properties:
+                effective_from_ms: { type: integer, format: int64 }
+                terms: { $ref: '#/components/schemas/Terms' }
+      responses:
+        '201':
+          description: The draft
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlanVersion' }
+        '400':
+          description: invalid_request, invalid_terms or effective_point_in_past
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+
+  /plans/versions/{id}/preview:
+    get:
+      summary: What publishing a draft changes, and the token a publication of it needs (plans.write, fresh second factor)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The preview
           content:
             application/json:
               schema:
@@ -86,13 +567,15 @@ paths:
                     type: string
                     description: Present when publishable; binds a publication to this preview, session and version.
                   preview_expires_at_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
 
   /plans/versions/{id}/publish:
     post:
-      summary: Publish a plan version (requires plans.write, a fresh second factor and the preview's token)
+      summary: Publish a draft (plans.write, fresh second factor, the preview's token)
       parameters:
-        - { name: id, in: path, required: true, schema: { type: string } }
+        - $ref: '#/components/parameters/ID'
       requestBody:
         required: true
         content:
@@ -103,233 +586,1038 @@ paths:
               properties:
                 preview_token: { type: string }
       responses:
-        '200': { description: Published }
+        '200':
+          description: The published version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlanVersion' }
+        '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
         '409':
-          description: preview_required — the preview token is missing, expired or for another version
-
-  /auth/logout:
-    post:
-      summary: Terminate admin session
-      responses:
-        '204': { description: Session terminated }
-        '401': { $ref: '#/components/responses/Error' }
-
-  /overview:
-    get:
-      summary: Get platform aggregate status and operational health
-      responses:
-        '200':
-          description: Operational overview
+          description: preview_required (the token is missing, expired or for another version) or version_not_draft
           content:
             application/json:
-              schema:
-                type: object
-                required: [active_mailboxes, active_users, subscriber_count, server_time_ms]
-                properties:
-                  active_mailboxes: { type: integer }
-                  active_users: { type: integer }
-                  subscriber_count: { type: integer }
-                  server_time_ms: { type: integer, format: int64 }
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+
+  /plans/versions/{id}/retire:
+    post:
+      summary: Retire a draft (plans.write, fresh second factor)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The retired version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlanVersion' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409':
+          description: version_not_draft or version_immutable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
 
-  /metrics:
+  /subscriptions:
     get:
-      summary: Retrieve time-series metrics
+      summary: Verified App Store subscription lineages (billing.read)
       parameters:
-        - name: metric
-          in: query
-          required: true
-          schema: { type: string }
-        - name: from_ms
-          in: query
-          required: true
-          schema: { type: integer, format: int64 }
-        - name: to_ms
-          in: query
-          required: true
-          schema: { type: integer, format: int64 }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: product_id, in: query, schema: { type: string } }
+        - { name: group, in: query, schema: { type: string } }
+        - { name: environment, in: query, schema: { type: string, enum: [production, sandbox] } }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit100'
       responses:
         '200':
-          description: Metric points
+          description: A page of lineages
           content:
             application/json:
               schema:
                 type: object
-                required: [metric, points]
-                properties:
-                  metric: { type: string }
-                  points:
-                    type: array
-                    items:
-                      type: object
-                      required: [timestamp_ms, value]
-                      properties:
-                        timestamp_ms: { type: integer, format: int64 }
-                        value: { type: number }
-        '401': { $ref: '#/components/responses/Error' }
-
-  /users:
-    get:
-      summary: List registered users
-      parameters:
-        - name: cursor
-          in: query
-          schema: { type: string }
-        - name: limit
-          in: query
-          schema: { type: integer, default: 50, maximum: 100 }
-      responses:
-        '200':
-          description: User list
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [items, server_time_ms]
+                required: [items, next_cursor, server_time_ms]
                 properties:
                   items:
                     type: array
-                    items: { $ref: '#/components/schemas/AdminUserSummary' }
+                    items: { $ref: '#/components/schemas/Subscription' }
                   next_cursor: { type: string }
                   server_time_ms: { type: integer, format: int64 }
         '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
-  /users/{id}:
-    get:
-      summary: Get user details and administrative state
+  /subscriptions/{id}/reconcile:
+    post:
+      summary: Re-verify a lineage against Apple (billing.reconcile, fresh second factor)
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/ID'
+        - { name: environment, in: query, required: true, schema: { type: string, enum: [production, sandbox] } }
       responses:
-        '200':
-          description: User detail
+        '202': { description: Reconciled; read the lineage again for the result }
+        '400':
+          description: invalid_environment
           content:
             application/json:
-              schema:
-                $ref: '#/components/schemas/AdminUserDetail'
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
         '401': { $ref: '#/components/responses/Error' }
-        '404': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '503':
+          description: apple_unavailable — the stored facts are unchanged
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
 
-  /users/{id}/grants:
-    post:
-      summary: Issue manual quota grant
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [units, duration_days, reason]
-              properties:
-                units: { type: integer, minimum: 1 }
-                duration_days: { type: integer, minimum: 1 }
-                reason: { type: string }
+  /payment-assessment:
+    get:
+      summary: Revenue and conversion assessment (billing.read); not available in this deployment
       responses:
-        '201':
-          description: Grant issued
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /platform-matrix:
+    get:
+      summary: Platform verification matrix (metrics.read), read from docs/verification/platform-matrix.md as built
+      responses:
+        '200':
+          description: The gates, what is verified, what is not and what it needs, and the known limitations
           content:
             application/json:
               schema:
                 type: object
-                required: [grant_id, remaining, expires_at_ms]
+                required: [gates, verified, notVerified, limitations]
                 properties:
-                  grant_id: { type: string }
-                  remaining: { type: integer }
-                  expires_at_ms: { type: integer, format: int64 }
-        '400': { $ref: '#/components/responses/Error' }
+                  gates:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, command, proves]
+                      properties:
+                        name: { type: string }
+                        command: { type: string }
+                        proves: { type: string }
+                  verified:
+                    type: array
+                    items: { type: string }
+                  notVerified:
+                    type: array
+                    items:
+                      type: object
+                      required: [item, needs]
+                      properties:
+                        item: { type: string }
+                        needs: { type: string }
+                  limitations:
+                    type: array
+                    items: { type: string }
         '401': { $ref: '#/components/responses/Error' }
-        '404': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
 
-  /users/{id}/restrictions:
-    post:
-      summary: Restrict or suspend a user account
+  /security:
+    get:
+      summary: Protection counters and the measures in force (security.read)
       parameters:
-        - name: id
-          in: path
-          required: true
-          schema: { type: string }
+        - $ref: '#/components/parameters/Window'
+      responses:
+        '200':
+          description: The posture for the window
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from_ms, to_ms, counts, measures, server_time_ms]
+                properties:
+                  from_ms: { type: integer, format: int64 }
+                  to_ms: { type: integer, format: int64 }
+                  counts:
+                    type: array
+                    items: { $ref: '#/components/schemas/SecurityCount' }
+                  measures:
+                    type: array
+                    items: { $ref: '#/components/schemas/Measure' }
+                  server_time_ms: { type: integer, format: int64 }
+        '400':
+          description: invalid_window
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /security/measures/preview:
+    post:
+      summary: What a measure would affect (security.write, fresh second factor)
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [action, reason]
+              required: [kind, scope, level]
               properties:
-                action: { type: string, enum: [restrict, suspend, clear] }
-                reason: { type: string }
+                kind: { type: string }
+                scope: { type: string }
+                level: { type: string }
       responses:
-        '200': { description: Restriction updated }
+        '200':
+          description: The measure's reach
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [affected_requests, affected_subjects, affected_actions, protected_actions_covered, notes, applies]
+                properties:
+                  affected_requests: { type: integer, format: int64 }
+                  affected_subjects: { type: integer, format: int64 }
+                  affected_actions: { type: array, items: { type: string } }
+                  protected_actions_covered: { type: array, items: { type: string } }
+                  notes: { type: string }
+                  applies: { type: boolean }
+        '400':
+          description: invalid_request or invalid_measure
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
         '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /security/measures:
+    post:
+      summary: Apply a measure for a bounded time (security.write, fresh second factor)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, scope, level, ttl_duration_ms, reason, confirmed_impact]
+              properties:
+                kind: { type: string }
+                scope: { type: string }
+                level: { type: string }
+                rate: { type: integer }
+                burst: { type: integer }
+                ttl_duration_ms: { type: integer, format: int64 }
+                reason: { type: string }
+                confirmed_impact: { type: boolean, description: The operator read the preview. }
+      responses:
+        '201':
+          description: The measure in force
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Measure' }
+        '400':
+          description: invalid_request or invalid_measure
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409':
+          description: protected_action or confirmation_required
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+
+  /security/measures/{id}:
+    delete:
+      summary: Lift a measure early (security.write, fresh second factor)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '204': { description: Lifted }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+
+  /calls:
+    get:
+      summary: The request log for a window (audit.read)
+      parameters:
+        - $ref: '#/components/parameters/Window'
+        - { name: route_template, in: query, schema: { type: string } }
+        - { name: method, in: query, schema: { type: string } }
+        - { name: error_code, in: query, schema: { type: string } }
+        - { name: outcome, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Cursor'
+        - { name: limit, in: query, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: A page of requests, with the window's outcome counts and the routes seen
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [from_ms, to_ms, items, next_cursor, total, server_time_ms, outcomes, routes]
+                properties:
+                  from_ms: { type: integer, format: int64 }
+                  to_ms: { type: integer, format: int64 }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Call' }
+                  next_cursor: { type: string }
+                  total: { type: integer, format: int64, description: Counted before the cursor. }
+                  server_time_ms: { type: integer, format: int64 }
+                  outcomes: { $ref: '#/components/schemas/RequestOutcomes' }
+                  routes: { type: array, items: { type: string } }
+        '400':
+          description: invalid_window, invalid_limit or invalid_cursor
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
   /audit:
     get:
-      summary: Query admin audit log
+      summary: The newest audit entries and whether their hash chain verifies (audit.read)
       parameters:
-        - name: cursor
-          in: query
-          schema: { type: string }
-        - name: limit
-          in: query
-          schema: { type: integer, default: 50, maximum: 100 }
+        - { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }
       responses:
         '200':
-          description: Audit log entries
+          description: The entries, oldest first
           content:
             application/json:
               schema:
                 type: object
-                required: [items, server_time_ms]
+                required: [items, chain_ok, server_time_ms]
                 properties:
                   items:
                     type: array
                     items: { $ref: '#/components/schemas/AuditEntry' }
-                  next_cursor: { type: string }
+                  chain_ok: { type: boolean }
                   server_time_ms: { type: integer, format: int64 }
         '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /exports/columns:
+    get:
+      summary: The columns a dataset may export, and the bounds (exports.create)
+      parameters:
+        - { name: dataset, in: query, required: true, schema: { $ref: '#/components/schemas/Dataset' } }
+      responses:
+        '200':
+          description: The allowlist
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dataset, columns, max_rows, max_window_ms, server_time_ms]
+                properties:
+                  dataset: { type: string }
+                  columns: { type: array, items: { type: string } }
+                  max_rows: { type: integer }
+                  max_window_ms: { type: integer, format: int64 }
+                  server_time_ms: { type: integer, format: int64 }
+        '400':
+          description: invalid_dataset
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /exports:
+    post:
+      summary: Request an export (exports.create, fresh second factor)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dataset, columns, from_ms, to_ms]
+              properties:
+                dataset: { $ref: '#/components/schemas/Dataset' }
+                columns: { type: array, items: { type: string } }
+                from_ms: { type: integer, format: int64 }
+                to_ms: { type: integer, format: int64 }
+                est_rows: { type: integer, format: int64 }
+      responses:
+        '202':
+          description: The job
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExportJob' }
+        '400':
+          description: invalid_request, invalid_dataset, column_not_allowed, no_columns, too_many_rows or window_too_wide
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /exports/{id}:
+    get:
+      summary: An export job's state (exports.create)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ExportJob' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /exports/{id}/download:
+    get:
+      summary: The export's CSV (exports.download, fresh second factor); each download is audited
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The file, served `Cache-Control private, no-store` as an attachment
+          content:
+            text/csv:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409':
+          description: export_not_ready
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '410':
+          description: export_expired or export_download_limit
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+
+  /config/{kind}:
+    get:
+      summary: The configuration version in force (config.write); version 0 with an empty body when none was published
+      parameters:
+        - $ref: '#/components/parameters/ConfigKind'
+      responses:
+        '200':
+          description: The version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigVersion' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /config/{kind}/versions:
+    get:
+      summary: Published versions of a kind (config.write)
+      parameters:
+        - $ref: '#/components/parameters/ConfigKind'
+        - { name: limit, in: query, schema: { type: integer, default: 20, maximum: 100 } }
+      responses:
+        '200':
+          description: The versions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, server_time_ms]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/ConfigVersion' }
+                  server_time_ms: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /config/{kind}/dry-run:
+    post:
+      summary: Estimate a draft's effect and issue the token its publication needs (config.write, fresh second factor)
+      parameters:
+        - $ref: '#/components/parameters/ConfigKind'
+      requestBody:
+        required: true
+        description: The draft document itself.
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200':
+          description: >-
+            The estimate, with preview_token and preview_expires_at_ms. The token vouches for this document (by its
+            canonical JSON, so key order and spacing do not matter) against the version in force now.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [preview_token, preview_expires_at_ms]
+                additionalProperties: true
+                properties:
+                  preview_token: { type: string }
+                  preview_expires_at_ms: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422':
+          description: executable_config or unsafe_url
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /config/{kind}/publish:
+    post:
+      summary: Publish the dry-run document (config.write, fresh second factor, the dry run's token)
+      parameters:
+        - $ref: '#/components/parameters/ConfigKind'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body, cohort, dry_run, confirmed, preview_token]
+              properties:
+                body: { type: object }
+                cohort: { $ref: '#/components/schemas/Cohort' }
+                dry_run:
+                  type: object
+                  description: The estimate the operator read, without its token; recorded with the version.
+                confirmed: { type: boolean }
+                preview_token: { type: string }
+      responses:
+        '201':
+          description: The published version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigVersion' }
+        '400':
+          description: invalid_request, invalid_config or invalid_cohort
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409':
+          description: >-
+            preview_required (no token, or one for another document, an expired one, or one issued before another
+            version was published), confirmation_required or version_superseded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '422':
+          description: executable_config or unsafe_url
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorPayload' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /config/versions/{version}/rollback:
+    post:
+      summary: Publish an earlier version again as a new version (config.write, fresh second factor)
+      parameters:
+        - { name: version, in: path, required: true, schema: { type: integer, format: int64, minimum: 1 } }
+      responses:
+        '201':
+          description: The new version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigVersion' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /config/{kind}/nodes:
+    get:
+      summary: Each node's newest acknowledgement of a kind, and whether it is current, behind or silent (config.write)
+      description: >-
+        Nodes acknowledge through control's internal surface; the console only reads them. A node is silent when it
+        has not acknowledged for longer than silent_after_ms, which takes precedence over behind.
+      parameters:
+        - $ref: '#/components/parameters/ConfigKind'
+      responses:
+        '200':
+          description: The nodes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kind, in_force_version, silent_after_ms, nodes, server_time_ms]
+                properties:
+                  kind: { type: string }
+                  in_force_version: { type: integer, format: int64, description: 0 when nothing is published }
+                  silent_after_ms: { type: integer, format: int64 }
+                  nodes:
+                    type: array
+                    items:
+                      type: object
+                      required: [node_id, version, acked_at_ms, state]
+                      properties:
+                        node_id: { type: string }
+                        version: { type: integer, format: int64 }
+                        acked_at_ms: { type: integer, format: int64 }
+                        state: { type: string, enum: [current, behind, silent] }
+                  server_time_ms: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
 
 components:
-  schemas:
-    AdminUserSummary:
-      type: object
-      required: [id, status, tier, created_at_ms]
-      properties:
-        id: { type: string }
-        status: { type: string, enum: [active, restricted, suspended] }
-        tier: { type: string, enum: [free, subscriber] }
-        created_at_ms: { type: integer, format: int64 }
+  parameters:
+    ID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+    Limit100:
+      name: limit
+      in: query
+      schema: { type: integer, default: 50, maximum: 100 }
+    Window:
+      name: window
+      in: query
+      schema: { type: string, enum: ['24h', '7d', '14d', '30d'], default: '24h' }
+    ConfigKind:
+      name: kind
+      in: path
+      required: true
+      schema: { type: string, enum: [routes, budgets, features, apps, alerts] }
 
-    AdminUserDetail:
+  schemas:
+    PasskeyOptions:
       type: object
-      required: [id, status, tier, created_at_ms, device_count]
+      required: [challenge, rp_id, timeout_ms]
+      properties:
+        challenge: { type: string, description: base64url; single use, valid for timeout_ms }
+        rp_id: { type: string }
+        timeout_ms: { type: integer, format: int64 }
+        user_id: { type: string, description: base64url; enrolment only }
+        user_name: { type: string, description: enrolment only }
+        exclude_ids: { type: array, items: { type: string }, description: enrolment only }
+    PasskeyAssertion:
+      type: object
+      required: [credential_id, client_data_json, authenticator_data, signature]
+      properties:
+        credential_id: { type: string, description: base64url }
+        client_data_json: { type: string, description: base64url }
+        authenticator_data: { type: string, description: base64url }
+        signature: { type: string, description: base64url }
+        user_handle: { type: string, description: base64url }
+    Passkey:
+      type: object
+      required: [id, name, created_at_ms, last_used_at_ms]
       properties:
         id: { type: string }
-        status: { type: string, enum: [active, restricted, suspended] }
-        tier: { type: string, enum: [free, subscriber] }
-        device_count: { type: integer }
+        name: { type: string }
         created_at_ms: { type: integer, format: int64 }
-        active_grant_units: { type: integer }
+        last_used_at_ms: { type: integer, format: int64, nullable: true }
+    Session:
+      type: object
+      required: [actor, capabilities, mfa_at_ms, server_time_ms]
+      properties:
+        actor: { type: string }
+        capabilities:
+          type: array
+          items:
+            type: string
+            enum: [metrics.read, users.read, billing.read, billing.reconcile, plans.write, grants.write, security.read, security.write, config.write, exports.create, exports.download, audit.read, owner.recovery]
+        mfa_at_ms:
+          type: [integer, 'null']
+          format: int64
+          description: When the second factor was last satisfied; null when it has not been in this session.
+        server_time_ms: { type: integer, format: int64 }
+
+    Normality:
+      type: object
+      description: A figure that may be unknown; value is omitted when known is false or the value is zero.
+      required: [known]
+      properties:
+        known: { type: boolean }
+        value: { type: integer, format: int64 }
+
+    Card:
+      type: object
+      description: >-
+        One overview figure. `official_new_accounts` and `active_subscriptions` are composed from the control ledger;
+        `mailbox_creations` and `messages_received` are the daily totals the gateway computes from its own ledger
+        and reports to the control plane. A day nothing measured (or the gateway has not reported) is unknown
+        (`value.known` false), never zero.
+      required: [key, label, value, change, note]
+      properties:
+        key: { type: string, enum: [mailbox_creations, messages_received, official_new_accounts, active_subscriptions] }
+        label: { type: string }
+        value: { $ref: '#/components/schemas/Normality' }
+        change:
+          type: object
+          required: [current, previous, has_previous, is_new, description]
+          properties:
+            current: { type: integer, format: int64 }
+            previous: { type: integer, format: int64 }
+            has_previous: { type: boolean }
+            is_new: { type: boolean }
+            percent_change: { type: number }
+            description: { type: string }
+        note: { type: string }
+
+    SeriesPoint:
+      type: object
+      description: One bucket. The field names are the Go names, as the console reads them.
+      required: [StartMs, Value, SubscriptionSplit, FreeSplit]
+      properties:
+        StartMs: { type: integer, format: int64 }
+        Value: { $ref: '#/components/schemas/Normality' }
+        SubscriptionSplit: { $ref: '#/components/schemas/Normality' }
+        FreeSplit: { $ref: '#/components/schemas/Normality' }
+
+    NamedSeries:
+      type: object
+      required: [key, label, unit, points]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        unit: { type: string }
+        points:
+          type: array
+          items: { $ref: '#/components/schemas/SeriesPoint' }
+
+    RequestOutcomes:
+      type: object
+      required: [success, client_refusal, rate_limited, quota_exceeded, server_failure]
+      properties:
+        success: { $ref: '#/components/schemas/Normality' }
+        client_refusal: { $ref: '#/components/schemas/Normality' }
+        rate_limited: { $ref: '#/components/schemas/Normality' }
+        quota_exceeded: { $ref: '#/components/schemas/Normality' }
+        server_failure: { $ref: '#/components/schemas/Normality' }
+
+    StageLatency:
+      type: object
+      required: [stage, p50_ms, p95_ms]
+      properties:
+        stage: { type: string }
+        p50_ms: { $ref: '#/components/schemas/Normality' }
+        p95_ms: { $ref: '#/components/schemas/Normality' }
+
+    Coverage:
+      type: object
+      required: [observed, population, population_known, description]
+      properties:
+        observed: { type: integer, format: int64 }
+        population: { type: integer, format: int64 }
+        population_known: { type: boolean }
+        description: { type: string }
+
+    UserSummary:
+      type: object
+      required: [user_id, registered_at_ms, last_activity_at_ms, status, device_count, entitlement_source, subscription_status, mailboxes_created, messages_received, risk_labels]
+      properties:
+        user_id: { type: string }
+        registered_at_ms: { type: integer, format: int64 }
+        last_activity_at_ms: { $ref: '#/components/schemas/Normality' }
+        status: { type: string }
+        device_count: { type: integer }
+        entitlement_source: { type: string, enum: [free_daily, manual_grant, subscription] }
+        subscription_status: { type: string }
+        mailboxes_created: { $ref: '#/components/schemas/Normality' }
+        messages_received: { $ref: '#/components/schemas/Normality' }
+        risk_labels: { type: array, items: { type: string }, description: Coarse tags, never a score. }
+        coarse_region: { type: string }
+
+    UserDetail:
+      type: object
+      required: [summary, devices, entitlement, usage, subscription, security, available_actions]
+      properties:
+        summary: { $ref: '#/components/schemas/UserSummary' }
+        devices:
+          type: array
+          items:
+            type: object
+            required: [device_id, app_id, environment, attest_state, label, created_at_ms, last_seen_at_ms, revoked]
+            properties:
+              device_id: { type: string }
+              app_id: { type: string }
+              environment: { type: string }
+              attest_state: { type: string }
+              label: { type: string }
+              created_at_ms: { type: integer, format: int64 }
+              last_seen_at_ms: { type: integer, format: int64 }
+              revoked: { type: boolean }
+        entitlement:
+          type: object
+          required: [source, plan_version_id, expires_at_ms, applied_revision, pending_apply]
+          properties:
+            source: { type: string }
+            plan_version_id: { type: string }
+            expires_at_ms: { $ref: '#/components/schemas/Normality' }
+            applied_revision: { type: integer, format: int64 }
+            pending_apply: { type: boolean }
+        usage:
+          type: object
+          required: [mailboxes_created, messages_received, storage_bytes]
+          properties:
+            mailboxes_created: { $ref: '#/components/schemas/Normality' }
+            messages_received: { $ref: '#/components/schemas/Normality' }
+            storage_bytes: { $ref: '#/components/schemas/Normality' }
+        subscription:
+          type: object
+          required: [status, product_id, expires_at_ms, will_renew, environment, reconcile_history]
+          properties:
+            status: { type: string }
+            product_id: { type: string }
+            expires_at_ms: { $ref: '#/components/schemas/Normality' }
+            will_renew: { $ref: '#/components/schemas/Normality' }
+            environment: { type: string }
+            reconcile_history:
+              type: array
+              items:
+                type: object
+                required: [at_ms, status, description]
+                properties:
+                  at_ms: { type: integer, format: int64 }
+                  status: { type: string }
+                  description: { type: string }
+        security:
+          type: object
+          required: [events, notes]
+          properties:
+            events:
+              type: array
+              items:
+                type: object
+                required: [reason, occurred_at_ms, count]
+                properties:
+                  reason: { type: string }
+                  occurred_at_ms: { type: integer, format: int64 }
+                  count: { type: integer }
+            notes: { type: string }
+        available_actions: { type: array, items: { type: string } }
+
+    Grant:
+      type: object
+      required: [grant_id, units, remaining, policy_version, starts_at_ms, expires_at_ms, reason, created_by, command_id, command_status]
+      properties:
+        grant_id: { type: string }
+        units: { type: integer }
+        remaining: { type: integer }
+        policy_version: { type: string }
+        starts_at_ms: { type: integer, format: int64 }
+        expires_at_ms: { type: integer, format: int64 }
+        reason: { type: string }
+        created_by: { type: string }
+        revoked_at_ms: { type: integer, format: int64 }
+        command_id: { type: string }
+        command_status: { type: string, description: The grant is effective only once the gateway has applied it. }
+        command_receipt: { type: object, description: The gateway's own record of the application, verbatim. }
+        command_error: { type: string }
+
+    Terms:
+      type: object
+      properties:
+        mailbox_credits_per_day: { type: integer }
+        mailbox_credits_per_cycle: { type: integer }
+        cycle_days: { type: integer }
+        accept_window_minutes: { type: integer }
+        messages_per_mailbox: { type: integer }
+        concurrent_mailboxes: { type: integer }
+        max_attachment_bytes: { type: integer, format: int64 }
+        max_message_bytes: { type: integer, format: int64 }
+        storage_bytes: { type: integer, format: int64 }
+        daily_traffic_bytes: { type: integer, format: int64 }
+        allowed_domains: { type: array, items: { type: string } }
+        allow_extension: { type: boolean }
+        max_lifetime_minutes: { type: integer }
+        max_devices: { type: integer }
+        allow_export: { type: boolean }
+        allow_share: { type: boolean }
+        allow_outbound: { type: boolean }
+        existing_resource_policy: { type: string }
+
+    PlanVersion:
+      type: object
+      required: [id, version, status, effective_from_ms, editable, terms]
+      properties:
+        id: { type: string }
+        version: { type: integer }
+        status: { type: string }
+        effective_from_ms: { type: integer, format: int64 }
+        published_at_ms: { type: integer, format: int64 }
+        retired_at_ms: { type: integer, format: int64 }
+        editable: { type: boolean }
+        terms: { $ref: '#/components/schemas/Terms' }
+
+    Plan:
+      type: object
+      required: [key, current_version_id, versions]
+      properties:
+        key: { type: string }
+        current_version_id: { type: string }
+        versions:
+          type: array
+          items: { $ref: '#/components/schemas/PlanVersion' }
+
+    Subscription:
+      type: object
+      required: [original_transaction_id, environment, product_id, status, verified_at_ms, expires_at_ms, will_renew, app_account_token_bound, last_reconcile_at_ms, last_notification_at_ms, reconcile_available]
+      properties:
+        original_transaction_id: { type: string }
+        environment: { type: string }
+        product_id: { type: string }
+        group: { type: string }
+        status: { type: string }
+        verified_at_ms: { type: integer, format: int64 }
+        expires_at_ms: { $ref: '#/components/schemas/Normality' }
+        will_renew: { $ref: '#/components/schemas/Normality' }
+        app_account_token_bound: { type: boolean }
+        last_reconcile_at_ms: { $ref: '#/components/schemas/Normality' }
+        last_notification_at_ms: { $ref: '#/components/schemas/Normality' }
+        reconcile_available: { type: boolean }
+
+    SecurityCount:
+      type: object
+      required: [kind, requests, distinct_subjects, rule_hits, trend, first_at_ms, last_at_ms, still_in_force, subject_label]
+      properties:
+        kind: { type: string }
+        requests: { $ref: '#/components/schemas/Normality' }
+        distinct_subjects: { $ref: '#/components/schemas/Normality' }
+        rule_hits: { $ref: '#/components/schemas/Normality' }
+        trend:
+          type: array
+          items: { $ref: '#/components/schemas/SeriesPoint' }
+        first_at_ms: { $ref: '#/components/schemas/Normality' }
+        last_at_ms: { $ref: '#/components/schemas/Normality' }
+        still_in_force: { type: boolean }
+        subject_label: { type: string }
+
+    Measure:
+      type: object
+      required: [id, kind, scope, level, reason, created_by, created_at_ms, expires_at_ms, expires_in_ms, active]
+      properties:
+        id: { type: string }
+        kind: { type: string }
+        scope: { type: string }
+        level: { type: string }
+        reason: { type: string }
+        created_by: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        expires_at_ms: { type: integer, format: int64 }
+        expires_in_ms: { type: integer, format: int64 }
+        active: { type: boolean }
+
+    Call:
+      type: object
+      description: >-
+        One request served by the control plane or the gateway (§14.8). Rows are written off the request path by
+        each process's request-log middleware, so a row can be missing (a full queue or a failed write drops it) but
+        never carries a path, a query string, a header, a body, an address or a token.
+      required: [occurred_at_ms, request_id, route_template, method, status, error_code, latency_bucket, latency_ms, bytes_transferred, subject_reference, app_version, node_id, rule_hit, outcome]
+      properties:
+        occurred_at_ms: { type: integer, format: int64 }
+        request_id: { type: string, description: The serving process's correlation id (ctl-… or gw-…). }
+        route_template:
+          type: string
+          description: The matched route template (e.g. /api/gateway/v2/mailboxes/:id), or "(unmatched)" when no route matched. Never the request path.
+        method: { type: string, description: 'A standard HTTP method, or OTHER.' }
+        status: { type: integer }
+        error_code: { type: string, description: The stable code from the error envelope; empty on success or when the body had none. }
+        latency_bucket: { type: string, enum: ['<50ms', '<100ms', '<250ms', '<500ms', '<1s', '<2.5s', '<5s', '>=5s'] }
+        latency_ms: { type: integer }
+        bytes_transferred: { type: integer, format: int64, description: Not recorded; always 0. }
+        subject_reference: { type: string, description: Not recorded; always empty. }
+        app_version: { type: string, description: Not recorded; always empty. }
+        node_id: { type: string, description: 'The serving process: NEXUSMAIL_NODE_ID, "control" or the gateway''s mode by default.' }
+        rule_hit: { type: string, description: 'The protective rule that acted on the request, e.g. auth_attempt_limit, ingress_signature_failures.' }
+        ip_reference: { type: string, description: Not recorded by the current writers; omitted. }
+        outcome:
+          type: string
+          enum: ['', business_success, client_refusal, rate_limited, quota_exceeded, server_failure]
+          description: >-
+            Classified by the control plane from status and error code: quota_exhausted and capacity_unavailable are
+            quota_exceeded, other 429s rate_limited, other 4xx client_refusal, 5xx server_failure.
 
     AuditEntry:
       type: object
-      required: [id, admin_id, action, target_type, timestamp_ms]
+      required: [seq, at_ms, actor, capability, target_type, target_id, reason, result, request_id, reauth, diff]
       properties:
-        id: { type: string }
-        admin_id: { type: string }
-        action: { type: string }
+        seq: { type: integer, format: int64 }
+        at_ms: { type: integer, format: int64 }
+        actor: { type: string }
+        capability: { type: string }
         target_type: { type: string }
         target_id: { type: string }
-        timestamp_ms: { type: integer, format: int64 }
+        reason: { type: string }
+        result: { type: string }
+        request_id: { type: string }
+        reauth: { type: boolean }
+        diff:
+          type: object
+          additionalProperties:
+            type: object
+            required: [before, after, redacted]
+            properties:
+              before: { type: string }
+              after: { type: string }
+              redacted: { type: boolean }
+
+    Dataset:
+      type: string
+      enum: [calls, audit, users, security]
+
+    ExportJob:
+      type: object
+      required: [id, dataset, columns, from_ms, to_ms, state, row_count, downloads, expires_at_ms, server_time_ms]
+      properties:
+        id: { type: string }
+        dataset: { type: string }
+        columns: { type: array, items: { type: string } }
+        from_ms: { type: integer, format: int64 }
+        to_ms: { type: integer, format: int64 }
+        state: { type: string }
+        row_count: { type: integer, format: int64 }
+        file_sha256: { type: string }
+        downloads: { type: integer }
+        expires_at_ms: { type: integer, format: int64 }
+        downloadable_at_ms: { type: integer, format: int64 }
+        error: { type: string }
+        server_time_ms: { type: integer, format: int64 }
+
+    Cohort:
+      type: object
+      required: [percentage, subject_kind]
+      properties:
+        percentage: { type: integer, minimum: 0, maximum: 100 }
+        subject_kind: { type: string, enum: [gateway, region, tenant] }
+
+    ConfigVersion:
+      type: object
+      required: [kind, version, schema_version, body, signature, cohort, published_at_ms, created_by, server_time_ms]
+      properties:
+        kind: { type: string }
+        version: { type: integer, format: int64 }
+        schema_version: { type: integer }
+        body: { type: object }
+        signature: { type: string }
+        cohort: { $ref: '#/components/schemas/Cohort' }
+        published_at_ms: { type: integer, format: int64 }
+        created_by: { type: string }
+        server_time_ms: { type: integer, format: int64 }
 
     ErrorPayload:
       type: object
@@ -347,6 +1635,34 @@ components:
   responses:
     Error:
       description: Error response structure
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'
+    AuditFailed:
+      description: audit_failed — the change was made but could not be recorded in the audit trail
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'
+    NotImplemented:
+      description: The data source this route needs is not configured in this deployment; the message names it
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'
+    SignInLimited:
+      description: >-
+        Too many failed sign-ins from this source (five in fifteen minutes); honor Retry-After. Each attempt
+        reserves its failure before it is checked, so concurrent attempts cannot exceed the budget.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorPayload'
+    AuthenticationBusy:
+      description: >-
+        authentication_busy — too many password checks are in progress; retry after Retry-After. It does not count
+        against the source's failure budget.
       content:
         application/json:
           schema:

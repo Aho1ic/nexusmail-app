@@ -191,3 +191,49 @@ func TestDeletingAMailboxEndsItsActivityNow(t *testing.T) {
 		t.Error("the token was kept after the mailbox was deleted")
 	}
 }
+
+// TestADeliveryThatClosesTheMailboxMovesTheEnd pins 2026-12-01 R16: the last permitted message shortens the read
+// window, and the island ends at the new deadline instead of the one it was registered with.
+func TestADeliveryThatClosesTheMailboxMovesTheEnd(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	sender := &fakeLiveSender{done: make(chan struct{}, 4)}
+	live := NewLiveActivities(sender, func() time.Time { return now })
+	type timed struct {
+		delay time.Duration
+		fire  func()
+		timer *time.Timer
+	}
+	var scheduled []timed
+	live.after = func(d time.Duration, f func()) *time.Timer {
+		timer := time.NewTimer(time.Hour)
+		scheduled = append(scheduled, timed{d, f, timer})
+		return timer
+	}
+	mailbox := testMailbox(now)
+	if err := live.Register(mailbox, "abcdef0123456789abcdef0123456789", "sandbox", LiveActivityState{}); err != nil {
+		t.Fatal(err)
+	}
+	registered := len(scheduled)
+
+	mailbox.AcceptedMessageCount = 1
+	mailbox.ReadUntilMs = now.Add(10 * time.Minute).UnixMilli()
+	live.Arrived(mailbox, "noreply@example.com", "482913")
+	sender.wait(t)
+	var end *timed
+	for i := registered; i < len(scheduled); i++ {
+		if scheduled[i].delay == 10*time.Minute {
+			end = &scheduled[i]
+		}
+	}
+	if end == nil {
+		t.Fatalf("no push at the new deadline; scheduled %v", scheduled)
+	}
+	if scheduled[registered-1].timer.Stop() {
+		t.Fatal("the end at the old deadline is still armed")
+	}
+	end.fire()
+	push := sender.wait(t)
+	if aps := push.payload["aps"].(map[string]any); aps["event"] != "end" {
+		t.Fatalf("push at the new deadline = %v, want end", aps)
+	}
+}

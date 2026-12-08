@@ -18,6 +18,14 @@ const CommandKindPurgeOwner = "owner.purge"
 // `internalapi.CommandKindEndSessions`; a test pins the two together.
 const CommandKindEndSessions = "session.end"
 
+// CommandKindRevokeGrant tells the gateway that Control revoked a manual grant: its unspent units stop being
+// spendable (2026-12-01 R38). It is the same string as `internalapi.CommandKindRevokeGrant`; a test pins the two
+// together.
+const CommandKindRevokeGrant = "grant.revoke"
+
+// GrantNoExpiryMs is the expiry recorded for a grant delivered without one.
+const GrantNoExpiryMs int64 = 1<<63 - 1
+
 // OwnerPurgeResult is the gateway's record of a purge.
 type OwnerPurgeResult struct {
 	// Mailboxes is how many mailboxes the purge removed; zero on a replay.
@@ -64,8 +72,9 @@ type GrantCommandResult struct {
 	// a second time. A redelivery is answered with Applied=false rather than an error: the command is
 	// satisfied, and reporting a failure would make the control plane retry a delivery that worked.
 	Applied bool
-	// Remaining is the owner's grant balance after the call, so the receipt can state the observed
-	// result rather than a number the applier computed and did not check.
+	// Remaining is the owner's units spendable at the call — from grants that started, have not expired and
+	// were not revoked — so the receipt states the observed result rather than a number the applier computed
+	// and did not check.
 	Remaining int
 	// AppliedAtMs is when the effect was first recorded. On a redelivery it is the original time, which
 	// is what makes the receipt for a replay say the same thing the first one did.

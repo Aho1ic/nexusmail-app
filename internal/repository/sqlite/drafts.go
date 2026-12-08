@@ -71,12 +71,18 @@ func (s *Store) ReconcileRemoteDraft(ctx context.Context, remote *domain.Draft) 
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var local domain.Draft
 		err := tx.Where("account_id = ? AND rfc_message_id = ?", remote.AccountID, remote.RFCMessageID).First(&local).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) && remote.RemoteMailboxID != nil && remote.RemoteUID != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) && remote.RemoteMailboxID != nil && remote.RemoteUID != nil && remote.RemoteUIDValidity != nil {
 			// Some providers drop or rewrite Message-Id on APPEND, so a draft we
 			// uploaded comes back under a different RFC id and looks new. The
 			// remote UID still identifies the row and carries a unique index, so
 			// match on it before inserting a duplicate that cannot be stored.
-			err = tx.Where("remote_mailbox_id = ? AND remote_uid = ?", *remote.RemoteMailboxID, *remote.RemoteUID).First(&local).Error
+			//
+			// Only within the same UIDVALIDITY: after the folder is rebuilt a UID
+			// names a different message, and matching on it alone let a new draft
+			// overwrite an unrelated one's recipients and text while that row kept
+			// its own identity and attachments (2026-12-01 R10).
+			err = tx.Where("remote_mailbox_id = ? AND remote_uid_validity = ? AND remote_uid = ?",
+				*remote.RemoteMailboxID, *remote.RemoteUIDValidity, *remote.RemoteUID).First(&local).Error
 		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			if err := tx.Create(remote).Error; err != nil {
@@ -126,6 +132,7 @@ func (s *Store) ReconcileRemoteDraft(ctx context.Context, remote *domain.Draft) 
 			"subject": remote.Subject, "body_text": remote.BodyText,
 			"remote_mailbox_id": remote.RemoteMailboxID, "remote_uid_validity": remote.RemoteUIDValidity,
 			"remote_uid": remote.RemoteUID, "remote_updated_at": remote.RemoteUpdatedAt,
+			"remote_incomplete": remote.RemoteIncomplete,
 			"remote_sync_state": "synced", "revision": local.Revision + 1, "updated_at": remoteTime,
 		}
 		if err := tx.Model(&local).Updates(updates).Error; err != nil {
@@ -519,15 +526,20 @@ func (s *Store) SetDraftDelivery(ctx context.Context, id int64, status string, a
 func (s *Store) QueueDraftDelivery(ctx context.Context, id int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	var count int64
-	if err := s.db.WithContext(ctx).Model(&domain.Draft{}).Where("id = ?", id).Count(&count).Error; err != nil {
+	var found []domain.Draft
+	if err := s.db.WithContext(ctx).Select("id", "remote_incomplete").Where("id = ?", id).Limit(1).Find(&found).Error; err != nil {
 		return err
 	}
-	if count == 0 {
+	if len(found) == 0 {
 		return ports.NotFoundf("draft %d not found", id)
 	}
+	if found[0].RemoteIncomplete {
+		// Sent from here it would go without the attachments or body the provider's
+		// copy holds (2026-12-01 R02).
+		return ports.Conflictf("%w: this draft has content the web client cannot send; send it from the mail client it came from", ports.ErrDraftIncomplete)
+	}
 	result := s.db.WithContext(ctx).Model(&domain.Draft{}).
-		Where("id = ? AND status IN ('draft', 'failed', 'unknown')", id).
+		Where("id = ? AND status IN ('draft', 'failed', 'unknown') AND remote_incomplete = 0", id).
 		Updates(map[string]any{"status": "queued", "attempt_count": 0, "next_attempt_at": nil, "updated_at": time.Now().UnixMilli()})
 	if result.Error != nil {
 		return result.Error

@@ -88,6 +88,19 @@ describe('composer prefill', () => {
     expect(sendButton()).toBeEnabled()
   })
 
+  // 2026-12-01 R12: lists and support desks set Reply-To; a reply goes there, and to
+  // the structured From before any address dug out of the sender text.
+  it('addresses a reply to Reply-To, then to From', () => {
+    open({ replyTo: message({ reply_to: JSON.stringify(['Support <help@desk.example>']), from: JSON.stringify(['Ada <ada@example.com>']) }) })
+    expect(field('收件人').value).toBe('help@desk.example')
+    cleanup()
+    open({ replyTo: message({ reply_to: '[]', from: JSON.stringify(['"Lovelace, Ada" <ada@example.com>']), sender: 'Ada' }) })
+    expect(field('收件人').value).toBe('ada@example.com')
+    cleanup()
+    open({ replyTo: message({ reply_to: JSON.stringify(['a@list.example', 'b@list.example']) }) })
+    expect(field('收件人').value).toBe('a@list.example, b@list.example')
+  })
+
   it('does not stack Re: when replying to a reply', () => {
     cleanup()
     open({ replyTo: message({ subject: 'Re: 发布计划' }) })
@@ -275,6 +288,45 @@ describe('composer attachments', () => {
     expect(screen.getByPlaceholderText('写点什么…')).toBeInTheDocument()
   })
 
+  // 2026-12-01 R13: a send clicked while a file is still uploading waits for it, so
+  // the worker cannot claim the draft without the file.
+  it('holds the send until a running upload has finished', async () => {
+    let release: () => void = () => undefined
+    const uploaded = new Promise<void>(resolve => { release = resolve })
+    const calls = stubAPI(async call => {
+      if (call.method === 'PATCH') return json(draft({ id: 501, revision: 4, to: '["a@example.com"]' }))
+      if (call.url === '/api/v1/drafts/501/attachments') { await uploaded; return json({ id: 2 }, 201) }
+      if (call.url === '/api/v1/drafts/501/send') return json({ id: 501, status: 'queued' }, 202)
+      return json({})
+    })
+    open({ initialDraft: draft({ to: '["a@example.com"]' }) })
+    pick('slow.pdf')
+    await waitFor(() => expect(calls.some(call => call.url === '/api/v1/drafts/501/attachments')).toBe(true))
+    // The button is closed while the upload runs; a click that raced the render
+    // still waits rather than sending.
+    expect(sendButton()).toBeDisabled()
+    release()
+    await screen.findByText('已添加 slow.pdf')
+    fireEvent.click(sendButton())
+    await waitFor(() => expect(calls.some(call => call.url === '/api/v1/drafts/501/send')).toBe(true))
+    const order = calls.map(call => call.url)
+    expect(order.indexOf('/api/v1/drafts/501/attachments')).toBeLessThan(order.indexOf('/api/v1/drafts/501/send'))
+  })
+
+  it('refuses to send while a chosen file failed to upload', async () => {
+    const calls = stubAPI(call => {
+      if (call.method === 'PATCH') return json(draft({ id: 501, revision: 4, to: '["a@example.com"]' }))
+      if (call.url === '/api/v1/drafts/501/attachments') return json({ error: { code: 'internal', message: '上传中断' } }, 500)
+      return json({})
+    })
+    open({ initialDraft: draft({ to: '["a@example.com"]' }) })
+    pick('lost.pdf')
+    await screen.findByText('上传中断')
+    fireEvent.click(sendButton())
+    expect(await screen.findByText('附件 lost.pdf 没有上传成功，请重新添加后再发送')).toBeInTheDocument()
+    expect(calls.some(call => call.url.endsWith('/send'))).toBe(false)
+  })
+
   it('reports a failure to create the draft the upload needed', async () => {
     stubAPI(() => json({ error: { code: 'internal', message: '保存草稿失败' } }, 500))
     open()
@@ -429,6 +481,30 @@ describe('composer autosave feedback', () => {
     fireEvent.change(field('收件人'), { target: { value: 'a@example.com' } })
     await vi.advanceTimersByTimeAsync(2100)
     expect(await screen.findByText('自动保存失败')).toBeInTheDocument()
+  })
+
+  // 2026-12-01 R02: opening a draft is not an edit. Saving it two seconds later
+  // replaced the provider's copy (with its attachments) by the text held here.
+  it('does not save a reopened draft that was not edited', async () => {
+    const calls = stubAPI(() => json(draft({ revision: 4 })))
+    open({ initialDraft: draft({ to: '["a@example.com"]', subject: '周报', body_text: '正文' }) })
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(calls).toHaveLength(0)
+    fireEvent.change(field('主题'), { target: { value: '周报（改）' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(calls.map(call => call.method)).toEqual(['PATCH'])
+  })
+
+  it('shows a draft imported without its attachments read-only', async () => {
+    const calls = stubAPI(() => json({}))
+    open({ initialDraft: draft({ to: '["a@example.com"]', subject: '带附件', remote_incomplete: true }) })
+    expect(screen.getByRole('note')).toHaveTextContent('网页版无法完整保存')
+    expect(field('主题').readOnly).toBe(true)
+    expect(screen.getByPlaceholderText('写点什么…')).toHaveAttribute('readonly')
+    expect(sendButton()).toBeDisabled()
+    expect(screen.getByLabelText('添加附件')).toBeDisabled()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(calls).toHaveLength(0)
   })
 
   it('does not autosave when no account can own the draft', async () => {

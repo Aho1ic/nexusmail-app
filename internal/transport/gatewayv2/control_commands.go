@@ -206,6 +206,8 @@ func (c *ControlCommandClient) perform(ctx context.Context, command internalapi.
 	switch command.Kind {
 	case domain.CommandKindGrantMailboxCredit:
 		return c.applyGrant(ctx, command)
+	case domain.CommandKindRevokeGrant:
+		return c.applyRevokeGrant(ctx, command)
 	case domain.CommandKindPurgeOwner:
 		return c.applyPurge(ctx, command)
 	case domain.CommandKindEndSessions:
@@ -261,6 +263,33 @@ func (c *ControlCommandClient) applyGrant(ctx context.Context, command internala
 		"applied_at_ms": result.AppliedAtMs,
 		"replayed":      !result.Applied,
 	})
+	if err != nil {
+		return internalapi.CommandStatusApplied, nil, ""
+	}
+	return internalapi.CommandStatusApplied, body, ""
+}
+
+// applyRevokeGrant stops a revoked grant's unspent units from paying (R38). The revocation is idempotent at the
+// store, so a store failure leaves the command pending for the next poll rather than failing it for good: a
+// failed receipt is final at Control, and a grant that stayed spendable is the defect this command exists for.
+func (c *ControlCommandClient) applyRevokeGrant(ctx context.Context, command internalapi.PendingCommand) (string, json.RawMessage, string) {
+	var payload internalapi.RevokeGrantPayload
+	if err := json.Unmarshal(command.Payload, &payload); err != nil {
+		return internalapi.CommandStatusFailed, nil, "the revocation payload is not decodable"
+	}
+	ownerID := command.TargetUserID
+	if ownerID == "" || payload.GrantID == "" || (payload.UserID != "" && payload.UserID != ownerID) {
+		return internalapi.CommandStatusFailed, nil, "the revocation does not name one owner and one grant"
+	}
+	revoker, ok := c.applier.(ports.GrantRevoker)
+	if !ok {
+		return internalapi.CommandStatusFailed, nil, "this gateway store cannot revoke a grant"
+	}
+	if err := revoker.RevokeGrantCommand(ctx, ownerID, payload.GrantID, payload.RevokedAtMs); err != nil {
+		slog.Error("applying a grant revocation failed; it stays pending", "command_id", command.ID, "err", err)
+		return statusRetryLater, nil, ""
+	}
+	body, err := json.Marshal(map[string]any{"grant_id": payload.GrantID, "owner_id": ownerID, "revoked": true})
 	if err != nil {
 		return internalapi.CommandStatusApplied, nil, ""
 	}

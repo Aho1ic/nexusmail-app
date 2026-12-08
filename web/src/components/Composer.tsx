@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { LoaderCircle, Paperclip, Send, X } from 'lucide-react'
 import { APIError, api } from '../lib/api'
 import { Dialog } from './shared'
-import { decodeAddressList, messageOf, splitEmails } from '../lib/format'
+import { decodeAddressList, messageOf, replyAddresses, splitEmails } from '../lib/format'
 import type { Account, Draft, DraftInput, Message } from '../types'
 
 type Props = { accounts: Account[]; replyTo: Message | null; initialDraft: Draft | null; onClose: () => void; onSent: () => void }
@@ -19,12 +19,22 @@ export function Composer({ accounts, replyTo, initialDraft, onClose, onSent }: P
   const [accountID, setAccountID] = useState(initialDraft?.account_id
     ?? (replyTo && accounts.some(account => account.id === replyTo.account_id) ? replyTo.account_id : accounts[0]?.id)
     ?? 0)
-  const [to, setTo] = useState(initialDraft ? decodeAddressList(initialDraft.to).join(', ') : replyTo?.sender.match(/[\w.+-]+@[\w.-]+/)?.[0] ?? '')
+  const [to, setTo] = useState(initialDraft ? decodeAddressList(initialDraft.to).join(', ') : replyTo ? replyAddresses(replyTo).join(', ') : '')
   const [cc, setCC] = useState(initialDraft ? decodeAddressList(initialDraft.cc).join(', ') : '')
   const [bcc, setBCC] = useState(initialDraft ? decodeAddressList(initialDraft.bcc).join(', ') : '')
   const [subject, setSubject] = useState(initialDraft?.subject ?? (replyTo ? `Re: ${replyTo.subject.replace(/^Re:\s*/i, '')}` : ''))
   const [body, setBody] = useState(initialDraft?.body_text ?? (replyTo ? `\n\n--- 原邮件 ---\n${replyTo.snippet}` : ''))
   const [busy, setBusy] = useState(false)
+  // A draft imported without its attachments or full body is shown, not edited:
+  // saving it would replace the provider's copy with a text-only one (2026-12-01 R02).
+  const readOnly = Boolean(initialDraft?.remote_incomplete)
+  // Uploads still running. Send waits for them, so a slow upload cannot be overtaken
+  // by the worker claiming the draft without the file (2026-12-01 R13).
+  const uploads = useRef(new Set<Promise<void>>())
+  const [uploading, setUploading] = useState(0)
+  // The name of a file whose upload failed and has not been followed by one that
+  // succeeded: sending then would leave out a file the person chose.
+  const failedUpload = useRef<string | null>(null)
   const [status, setStatus] = useState('尚未保存')
   const timer = useRef<number | undefined>(undefined)
   // True from a user edit until the save that carries it starts. Closing the
@@ -92,6 +102,11 @@ export function Composer({ accounts, replyTo, initialDraft, onClose, onSent }: P
     // permanent empty draft locally and at the provider. attach() is unaffected: it
     // calls persist() directly and has a file to justify the draft.
     if (isBlank(input)) return
+    // Only an edit is saved. Opening a draft that came from the provider used to save
+    // it two seconds later, replacing the provider's copy (with its attachments and
+    // formatting) by the text this client holds, though nothing was changed
+    // (2026-12-01 R02). A reply's prefilled fields are not an edit either.
+    if (!unsaved.current) return
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(async () => {
       unsaved.current = false
@@ -123,6 +138,12 @@ export function Composer({ accounts, replyTo, initialDraft, onClose, onSent }: P
     window.clearTimeout(timer.current)
     unsaved.current = false
     try {
+      // Every file chosen so far is on the server before the send is queued (R13).
+      if (uploads.current.size) {
+        setStatus('等待附件上传完成…')
+        await Promise.allSettled([...uploads.current])
+      }
+      if (failedUpload.current) throw new Error(`附件 ${failedUpload.current} 没有上传成功，请重新添加后再发送`)
       const saved = await persist()
       await api.sendDraft(saved.id); onSent()
     } catch (err) { setStatus(messageOf(err)); setBusy(false) }
@@ -131,21 +152,36 @@ export function Composer({ accounts, replyTo, initialDraft, onClose, onSent }: P
   const edited = <T,>(set: (value: T) => void) => (value: T) => { unsaved.current = true; set(value) }
   async function attach(file?: File) {
     if (!file) return
-    try {
-      const saved = await persist()
-      await api.uploadAttachment(saved.id, file); setStatus(`已添加 ${file.name}`)
-    } catch (err) { setStatus(messageOf(err)) }
+    const upload = (async () => {
+      try {
+        setStatus(`正在上传 ${file.name}…`)
+        const saved = await persist()
+        await api.uploadAttachment(saved.id, file)
+        failedUpload.current = null
+        setStatus(`已添加 ${file.name}`)
+      } catch (err) {
+        failedUpload.current = file.name
+        setStatus(messageOf(err))
+      }
+    })()
+    uploads.current.add(upload)
+    setUploading(count => count + 1)
+    try { await upload } finally {
+      uploads.current.delete(upload)
+      setUploading(count => count - 1)
+    }
   }
   return <Dialog label="新邮件" onClose={onClose} className="flex h-[min(92vh,760px)] w-[min(94vw,760px)] flex-col overflow-hidden rounded-panel bg-white shadow-glass-high">
     <header className="flex items-center justify-between border-b border-black/5 px-5 py-4"><div><h2 className="font-serif text-2xl">新邮件</h2><p className="text-[10px] text-black/35">{status}</p></div><button onClick={onClose} aria-label="关闭" className="icon-button"><X size={19} /></button></header>
     <div className="flex-1 overflow-y-auto p-5">
-      <select value={accountID} disabled={Boolean(draft)} onChange={event => edited(setAccountID)(Number(event.target.value))} className="input mb-2 disabled:opacity-60">{accounts.map(account => <option key={account.id} value={account.id}>{account.display_name || account.email}</option>)}</select>
-      <ComposerField label="收件人" value={to} onChange={edited(setTo)} placeholder="name@example.com，多个地址用逗号分隔" />
-      <div className="grid grid-cols-2 gap-2"><ComposerField label="抄送" value={cc} onChange={edited(setCC)} /><ComposerField label="密送" value={bcc} onChange={edited(setBCC)} /></div>
-      <ComposerField label="主题" value={subject} onChange={edited(setSubject)} />
-      <textarea value={body} onChange={event => edited(setBody)(event.target.value)} className="mt-3 min-h-[320px] w-full resize-none rounded-card border border-black/5 bg-paper/50 p-4 text-sm leading-6 outline-none focus:ring-2 focus:ring-pine/20" placeholder="写点什么…" />
+      {readOnly && <p role="note" className="mb-3 rounded-card bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">这封草稿来自邮箱服务商的草稿箱，带有附件或正文过大，网页版无法完整保存。请在原来的邮件客户端里编辑或发送；这里只能查看。</p>}
+      <select value={accountID} disabled={Boolean(draft) || readOnly} onChange={event => edited(setAccountID)(Number(event.target.value))} className="input mb-2 disabled:opacity-60">{accounts.map(account => <option key={account.id} value={account.id}>{account.display_name || account.email}</option>)}</select>
+      <ComposerField label="收件人" value={to} onChange={edited(setTo)} readOnly={readOnly} placeholder="name@example.com，多个地址用逗号分隔" />
+      <div className="grid grid-cols-2 gap-2"><ComposerField label="抄送" value={cc} onChange={edited(setCC)} readOnly={readOnly} /><ComposerField label="密送" value={bcc} onChange={edited(setBCC)} readOnly={readOnly} /></div>
+      <ComposerField label="主题" value={subject} onChange={edited(setSubject)} readOnly={readOnly} />
+      <textarea value={body} readOnly={readOnly} onChange={event => edited(setBody)(event.target.value)} className="mt-3 min-h-[320px] w-full resize-none rounded-card border border-black/5 bg-paper/50 p-4 text-sm leading-6 outline-none focus:ring-2 focus:ring-pine/20" placeholder="写点什么…" />
     </div>
-    <footer className="flex items-center justify-between border-t border-black/5 px-5 py-4"><label className="icon-button cursor-pointer"><Paperclip size={18} /><input type="file" aria-label="添加附件" className="hidden" onChange={event => attach(event.target.files?.[0])} /></label><button disabled={busy || !accountID || !to.trim()} onClick={send} className="button-primary">{busy ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
+    <footer className="flex items-center justify-between border-t border-black/5 px-5 py-4"><label className={readOnly ? 'icon-button cursor-not-allowed opacity-40' : 'icon-button cursor-pointer'}><Paperclip size={18} /><input type="file" aria-label="添加附件" disabled={readOnly} className="hidden" onChange={event => attach(event.target.files?.[0])} /></label><button disabled={busy || readOnly || uploading > 0 || !accountID || !to.trim()} onClick={send} className="button-primary">{busy || uploading > 0 ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
   </Dialog>
 }
 
@@ -153,4 +189,4 @@ function isBlank(input: DraftInput) {
   return !input.to.length && !input.cc.length && !input.bcc.length && !input.subject.trim() && !input.body_text.trim()
 }
 
-function ComposerField({ label, value, onChange, placeholder = '' }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string }) { return <label className="mt-2 flex items-center border-b border-black/5 py-2"><span className="w-16 text-xs font-semibold text-black/40">{label}</span><input value={value} onChange={event => onChange(event.target.value)} placeholder={placeholder} className="min-w-0 flex-1 bg-transparent py-1 text-sm outline-none" /></label> }
+function ComposerField({ label, value, onChange, placeholder = '', readOnly = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; readOnly?: boolean }) { return <label className="mt-2 flex items-center border-b border-black/5 py-2"><span className="w-16 text-xs font-semibold text-black/40">{label}</span><input value={value} readOnly={readOnly} onChange={event => onChange(event.target.value)} placeholder={placeholder} className="min-w-0 flex-1 bg-transparent py-1 text-sm outline-none" /></label> }

@@ -40,8 +40,12 @@ type ProviderBase = {
 // A fallback must explain this app's integration gap and link to official help
 // for the reusable credential; it must not imply the provider lacks authorization.
 export type ProviderOption =
-  | (ProviderBase & { auth: 'password'; credential: string; fallback: { reason: string; helpUrl: string } })
+  | (ProviderBase & { auth: 'password'; credential: string; fallback: { reason: string; helpUrl: string; settings?: ProviderSettingsLink } })
   | (ProviderBase & { auth: 'oauth2' })
+
+// A direct link to the provider page where the credential is generated, beside the help that explains it. QQ's
+// login lands on the inbox whatever page was asked for, so the note says to open the link again once signed in.
+export type ProviderSettingsLink = { url: string; label: string; note: string }
 
 const CODE = '授权码'
 
@@ -51,6 +55,11 @@ export const providerOptions: ProviderOption[] = [
     fallback: {
       reason: 'QQ 邮箱提供官方应用授权；截至 2026-10-15，NexusMail 的接入资格及邮件授权接口尚未验证，暂用客户端授权码。',
       helpUrl: 'https://help.mail.qq.com/detail/0/1087',
+      settings: {
+        url: 'https://wx.mail.qq.com/account/index#/?tab=safety',
+        label: '打开 QQ 邮箱「账号与安全」',
+        note: '在「账号与安全」中开启 POP3/IMAP/SMTP 服务，验证后会显示 16 位授权码。未登录时 QQ 会先回到收件箱，登录后再点一次这个链接。',
+      },
     } },
   { id: '163', label: '163', backend: '163', auth: 'password', hint: `使用${CODE}登录`, credential: CODE,
     officialMailAuthorization: 'exists_eligibility_unverified',

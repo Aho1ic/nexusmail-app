@@ -179,6 +179,12 @@ type CommandApplier interface {
 	ApplyGrantCommand(ctx context.Context, command domain.GrantCommand) (domain.GrantCommandResult, error)
 }
 
+// GrantRevoker stops a delivered grant from being spent (2026-12-01 R38). It is idempotent, and a revocation
+// that arrives before its grant is kept, so the grant's later delivery stays revoked.
+type GrantRevoker interface {
+	RevokeGrantCommand(ctx context.Context, ownerID, grantID string, revokedAtMs int64) error
+}
+
 // AppliedConfig is one kind of control-plane configuration this node has verified and applied (§17.3).
 //
 // It is declared here rather than in the SQLite store because the node's half of §17.3 is a port: the client that

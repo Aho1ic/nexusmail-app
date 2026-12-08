@@ -201,6 +201,11 @@ func TestArchiveKeepsOtherPendingDeletes(t *testing.T) {
 	if !sourceHeld {
 		t.Fatalf("source message left INBOX despite the archive refusing; INBOX UIDs = %v", uids)
 	}
+	// 2026-12-01 R03: the refusal comes before the COPY, so no duplicate waits in
+	// the archive for a move that was reported as not done.
+	if copies := remoteUIDs(t, other, "Archive"); len(copies) != 0 {
+		t.Fatalf("a refused archive left %d copies in Archive", len(copies))
+	}
 }
 
 // remoteUIDsSelected lists the UIDs of the already-selected mailbox.

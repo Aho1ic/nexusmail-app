@@ -86,8 +86,12 @@ func oauthIMAPServer(t *testing.T) (*ConnectConfig, *bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() { _ = server.Serve(listener) }()
-	t.Cleanup(func() { _ = server.Close(); _ = listener.Close() })
+	served := make(chan struct{})
+	go func() { defer close(served); _ = server.Serve(listener) }()
+	// Serve registers itself with the server's WaitGroup; a test that never connects (an unknown auth type) can
+	// reach this cleanup before or while that happens, and Close's Wait racing that Add is a data race. Closing the
+	// listener ends Serve, so joining it first leaves Close only the connections to tear down.
+	t.Cleanup(func() { _ = listener.Close(); <-served; _ = server.Close() })
 	return &ConnectConfig{
 		Host: "localhost", Port: listener.Addr().(*net.TCPAddr).Port, Username: "user@outlook.example",
 		TLSMode: "implicit", AuthType: "oauth2",

@@ -113,6 +113,12 @@ for (const provider of [
     await expect(help).toBeInViewport()
     await expect(help).toHaveAttribute('href', provider.help)
     await expect(help).toHaveAttribute('rel', 'noreferrer')
+    if (provider.label === 'QQ') {
+      // QQ also links straight to the settings that generate the code.
+      const settings = dialog.getByRole('link', { name: '打开 QQ 邮箱「账号与安全」' })
+      await expect(settings).toHaveAttribute('href', 'https://wx.mail.qq.com/account/index#/?tab=safety')
+      await expect(settings).toHaveAttribute('rel', 'noreferrer')
+    }
     await expect(dialog.getByRole('button', { name: '使用网页授权' })).toHaveCount(0)
     await dialog.getByRole('button', { name: '继续' }).scrollIntoViewIfNeeded()
     await expect(dialog.getByRole('button', { name: '继续' })).toBeInViewport()

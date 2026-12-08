@@ -135,8 +135,9 @@ type controlStub struct {
 	version   int64
 	body      []byte
 	signature string
-	// fetchStatus overrides the fetch response when non-zero.
+	// fetchStatus overrides the fetch response when non-zero, with fetchBody as its body.
 	fetchStatus int
+	fetchBody   string
 	// ackStatus overrides the acknowledgement response when non-zero.
 	ackStatus int
 	// acks records what the node reported.
@@ -151,6 +152,7 @@ func newControlStub(t *testing.T, version int64, body string) *controlStub {
 	router.HandleFunc(internalapi.ConfigRouteBasePath, func(w http.ResponseWriter, r *http.Request) {
 		if stub.fetchStatus != 0 {
 			w.WriteHeader(stub.fetchStatus)
+			_, _ = w.Write([]byte(stub.fetchBody))
 			return
 		}
 		if kind := r.URL.Query().Get("kind"); kind != "routes" {
@@ -374,6 +376,7 @@ func TestAnAcknowledgementThatCannotBeDeliveredIsOwedAfterwards(t *testing.T) {
 func TestNothingPublishedLeavesTheNodeAsItWas(t *testing.T) {
 	stub := newControlStub(t, 7, testRoutesBody)
 	stub.fetchStatus = http.StatusNotFound
+	stub.fetchBody = `{"error":{"code":"version_not_found","message":"no version"}}`
 	applier := newFakeApplier()
 	client := newTestConfigClient(t, stub, applier)
 
@@ -381,6 +384,24 @@ func TestNothingPublishedLeavesTheNodeAsItWas(t *testing.T) {
 	// reading of §13.5. Refusing here would make an unpublished configuration look like an instruction to clear one.
 	if _, err := client.SyncOnce(context.Background()); !errors.Is(err, ports.ErrNotFound) {
 		t.Fatalf("sync returned %v, want ErrNotFound", err)
+	}
+	if applier.saveCount() != 0 {
+		t.Fatalf("a 404 caused a version to be written")
+	}
+}
+
+// TestARouterNotFoundIsNotNothingPublished: a 404 the router answers for an unmounted path must surface as an
+// error. Production followed nothing for its first published version because this read as "nothing published".
+func TestARouterNotFoundIsNotNothingPublished(t *testing.T) {
+	stub := newControlStub(t, 7, testRoutesBody)
+	stub.fetchStatus = http.StatusNotFound
+	stub.fetchBody = "404 page not found"
+	applier := newFakeApplier()
+	client := newTestConfigClient(t, stub, applier)
+
+	_, err := client.SyncOnce(context.Background())
+	if err == nil || errors.Is(err, ports.ErrNotFound) {
+		t.Fatalf("sync returned %v, want an error that is not ErrNotFound", err)
 	}
 	if applier.saveCount() != 0 {
 		t.Fatalf("a 404 caused a version to be written")

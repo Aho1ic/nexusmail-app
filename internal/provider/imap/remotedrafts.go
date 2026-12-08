@@ -28,6 +28,11 @@ func (s *Supervisor) SyncDraft(ctx context.Context, draftID int64) error {
 	if draft.Status != "draft" && draft.Status != "failed" && draft.Status != "unknown" {
 		return nil
 	}
+	if draft.RemoteIncomplete {
+		// Its row lacks what the provider's copy holds; replacing the copy with it
+		// would drop that content (2026-12-01 R02).
+		return nil
+	}
 	account, err := s.repo.GetAccount(ctx, draft.AccountID)
 	if err != nil {
 		return err
@@ -174,6 +179,15 @@ func (s *Supervisor) DeleteRemoteDraft(ctx context.Context, draftID int64) error
 	if err != nil {
 		return err
 	}
+	return s.DeleteRemoteDraftCopy(ctx, draft)
+}
+
+// DeleteRemoteDraftCopy removes the provider's copy of a draft described by its
+// row as it was read, so the caller can delete the row first and still reach the
+// copy. Looked up by id after the local delete, the row was gone, the lookup said
+// "not found", and that was taken for "the provider has no copy": the copy stayed
+// in Drafts and the next sync brought the draft back (2026-12-01 R15).
+func (s *Supervisor) DeleteRemoteDraftCopy(ctx context.Context, draft domain.Draft) error {
 	// A draft synced to a server that never reported its UID still has a remote
 	// copy, recorded only by the mailbox; it is found by Message-ID below.
 	if draft.RemoteMailboxID == nil {
@@ -245,13 +259,33 @@ func (s *Supervisor) storeRemoteDraft(ctx context.Context, mailbox domain.Mailbo
 		ToJSON: encodeMailAddresses(to), CCJSON: encodeMailAddresses(cc), BCCJSON: encodeMailAddresses(bcc),
 		Subject: fetched.Envelope.Subject, BodyText: parsed.Text, Status: "draft", RemoteSyncState: "synced",
 		RemoteMailboxID: &mailboxID, RemoteUIDValidity: &validity, RemoteUID: &uid, RemoteUpdatedAt: &remoteTime,
-		CreatedAt: remoteTime, UpdatedAt: remoteTime,
+		// The row holds recipients, subject and text only. A copy with attachments,
+		// or one too large to fetch inline (no body at all), is shown but never
+		// saved over or sent from here (2026-12-01 R02).
+		RemoteIncomplete: (len(raw) == 0 && fetched.RFC822Size > 0) || hasAttachmentParts(fetched.BodyStructure),
+		CreatedAt:        remoteTime, UpdatedAt: remoteTime,
 	}
 	if parsed.Subject != "" {
 		draft.Subject = parsed.Subject
 	}
 	reconciled, changed, err := s.repo.ReconcileRemoteDraft(ctx, &draft)
 	return changed, reconciled.ID, err
+}
+
+// hasAttachmentParts reports whether a message's structure has a part ingest would
+// list as an attachment: one with a filename or a Content-Disposition.
+func hasAttachmentParts(structure goimap.BodyStructure) bool {
+	if structure == nil {
+		return false
+	}
+	found := false
+	structure.Walk(func(_ []int, part goimap.BodyStructure) bool {
+		if single, ok := part.(*goimap.BodyStructureSinglePart); ok && (single.Filename() != "" || single.Disposition() != nil) {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 func (s *Supervisor) AppendSent(ctx context.Context, accountID int64, payload []byte) error {

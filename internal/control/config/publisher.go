@@ -499,6 +499,8 @@ type Store interface {
 	CurrentVersion(ctx context.Context, kind Kind) (SigVersion, error)
 	// SaveVersion records a new version.
 	SaveVersion(ctx context.Context, version SigVersion) error
+	// LatestVersionNumber returns the highest version number of any kind, or 0 when nothing is published.
+	LatestVersionNumber(ctx context.Context) (int64, error)
 	// Version returns one version.
 	Version(ctx context.Context, version int64) (SigVersion, error)
 	// RecordACK records a node's acknowledgement of a version.
@@ -575,14 +577,15 @@ func (p *Publisher) Publish(ctx context.Context, in PublishInput) (SigVersion, e
 	if err != nil {
 		return SigVersion{}, err
 	}
-	current, err := p.store.CurrentVersion(ctx, in.Kind)
-	version := int64(1)
-	switch {
-	case err == nil:
-		version = current.Version + 1
-	case !errors.Is(err, ErrVersionNotFound):
+	// The number is allocated across every kind, not per kind: it is the table's primary key, and a rollback
+	// and a node's acknowledgement name a version by number alone. Counted per kind, the first budgets
+	// document after routes version 1 asked for version 1 again and every retry hit the same key
+	// (2026-12-01 R39).
+	latest, err := p.store.LatestVersionNumber(ctx)
+	if err != nil {
 		return SigVersion{}, err
 	}
+	version := latest + 1
 	signature, err := p.signer.Sign(version, body)
 	if err != nil {
 		return SigVersion{}, err

@@ -49,7 +49,13 @@ func (s *Supervisor) buildFetchedMessage(mailbox domain.Mailbox, fetched *imapcl
 	from := addresses(envelope.From)
 	to := addresses(envelope.To)
 	cc := addresses(envelope.Cc)
+	// Reply-To is kept structured: a reply goes there when it is set, and the
+	// composer used to dig an address out of the sender's display text instead,
+	// so replies to lists and support desks reached the wrong mailbox
+	// (2026-12-01 R12).
+	replyTo := addresses(envelope.ReplyTo)
 	fromJSON, _ := json.Marshal(from)
+	replyToJSON, _ := json.Marshal(replyTo)
 	toJSON, _ := json.Marshal(to)
 	ccJSON, _ := json.Marshal(cc)
 	now := time.Now().UnixMilli()
@@ -60,7 +66,7 @@ func (s *Supervisor) buildFetchedMessage(mailbox domain.Mailbox, fetched *imapcl
 	message := domain.Message{
 		AccountID: mailbox.AccountID, Direction: "incoming", DedupeKey: digest[:], Subject: envelope.Subject,
 		Sender: strings.Join(from, " "), Recipients: strings.Join(append(to, cc...), " "), FromJSON: string(fromJSON), ToJSON: string(toJSON), CCJSON: string(ccJSON),
-		BCCJSON: "[]", ReplyToJSON: "[]", ReferencesJSON: "[]", BodyState: "metadata", SizeBytes: fetched.RFC822Size,
+		BCCJSON: "[]", ReplyToJSON: string(replyToJSON), ReferencesJSON: "[]", BodyState: "metadata", SizeBytes: fetched.RFC822Size,
 		ReceivedAt: received, IsRead: hasFlag(fetched.Flags, goimap.FlagSeen), IsStarred: hasFlag(fetched.Flags, goimap.FlagFlagged), CreatedAt: now, UpdatedAt: now,
 	}
 	if rfcID != "" {

@@ -1,4 +1,16 @@
 export function splitEmails(value: string) { return value.split(/[,;\n]/).map(item => item.trim()).filter(Boolean) }
+// replyAddresses is who a reply goes to: the message's Reply-To when it names
+// anyone, else its From, else the address in the sender text. Lists, support
+// desks and delegated senders set Reply-To to somewhere other than From, and
+// answering From there reaches the wrong mailbox (2026-12-01 R12).
+export function replyAddresses(message: { reply_to?: string; from: string; sender: string }): string[] {
+  const bare = (entries: string[]) => entries.map(entry => entry.match(/<([^<>\s]+@[^<>\s]+)>/)?.[1] ?? entry.match(/[^\s<>"',;]+@[^\s<>"',;]+/)?.[0] ?? '').filter(Boolean)
+  const replyTo = bare(decodeAddressList(message.reply_to ?? '[]'))
+  if (replyTo.length) return replyTo
+  const from = bare(decodeAddressList(message.from))
+  if (from.length) return from
+  return bare([message.sender])
+}
 export function decodeAddressList(value: string) { try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.map(String) : [] } catch { return [] } }
 export function displaySender(value: string) { const decoded = decodeEncodedWords(value); return decoded.replace(/<.*?>/g, '').replace(/["']/g, '').trim() || decoded }
 
