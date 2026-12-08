@@ -1,47 +1,65 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AlertCircle, ArrowLeft } from 'lucide-react'
 import { formatFullDate } from './lib/format'
 import { messageDocument } from './lib/messagehtml'
-import { api } from './lib/api'
+import { api, APIError } from './lib/api'
 import type { PublicShareView, TempMessage } from './types'
 
 export function PublicShareApp() {
   const token = window.location.pathname.replace(/^\/s\//, '')
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  // 'gone' is the server's answer about the link; 'failed' is not getting one.
+  const [error, setError] = useState<'' | 'gone' | 'failed'>('')
   const [shareData, setShareData] = useState<PublicShareView | null>(null)
 
   const [mailboxMessages, setMailboxMessages] = useState<TempMessage[]>([])
+  const [cursor, setCursor] = useState<string | undefined>()
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [moreFailed, setMoreFailed] = useState(false)
   const [selectedMsg, setSelectedMsg] = useState<TempMessage | null>(null)
   // Below md there is room for the list or the reader, not both: a fixed 320px list
   // left the reader about 40px at 375px. A mailbox share opens on its list.
   const [pane, setPane] = useState<'list' | 'detail'>('list')
 
-  useEffect(() => {
-    async function loadShare() {
-      try {
-        setLoading(true)
-        setError('')
-        const res = await api.publicShare(token)
-        setShareData(res)
+  const loadShare = useCallback(async () => {
+    try {
+      setLoading(true)
+      setError('')
+      const res = await api.publicShare(token)
+      setShareData(res)
 
-        if (res.kind === 'temp_message' && res.message) {
-          setSelectedMsg(res.message)
-        } else if (res.kind === 'temp_mailbox') {
-          const listRes = await api.publicShareMessages(token)
-          setMailboxMessages(listRes.items || [])
-          if (listRes.items?.length) {
-            setSelectedMsg(listRes.items[0])
-          }
+      if (res.kind === 'temp_message' && res.message) {
+        setSelectedMsg(res.message)
+      } else if (res.kind === 'temp_mailbox') {
+        const listRes = await api.publicShareMessages(token)
+        setMailboxMessages(listRes.items || [])
+        setCursor(listRes.next_cursor)
+        if (listRes.items?.length) {
+          setSelectedMsg(listRes.items[0])
         }
-      } catch {
-        setError('链接不存在或已过期')
-      } finally {
-        setLoading(false)
       }
+    } catch (err) {
+      setError(err instanceof APIError && err.status === 404 ? 'gone' : 'failed')
+    } finally {
+      setLoading(false)
     }
-    loadShare()
   }, [token])
+  useEffect(() => { loadShare() }, [loadShare])
+
+  async function loadMore() {
+    if (!cursor) return
+    setLoadingMore(true)
+    setMoreFailed(false)
+    try {
+      const page = await api.publicShareMessages(token, new URLSearchParams({ cursor }))
+      setMailboxMessages(items => [...items, ...(page.items || [])])
+      setCursor(page.next_cursor)
+    } catch {
+      setMoreFailed(true)
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   // The frame is a sandboxed opaque origin: contentDocument is null and the old
   // doc.write path silently rendered an empty body in a real browser. srcDoc is
@@ -69,7 +87,10 @@ export function PublicShareApp() {
         <div className="max-w-md rounded-panel border border-black/10 bg-white p-8 text-center shadow-glass-high">
           <AlertCircle size={32} className="mx-auto text-coral" />
           <h1 className="mt-4 font-serif text-xl font-bold text-ink">分享链接不可用</h1>
-          <p className="mt-2 text-sm text-black/60">{error || '该链接不存在、已过期或已被撤回'}</p>
+          <p className="mt-2 text-sm text-black/60">{error === 'failed' ? '暂时无法打开，请检查网络后重试' : '链接不存在或已过期'}</p>
+          {error === 'failed' && (
+            <button type="button" onClick={loadShare} className="mt-4 rounded-2xl bg-pine px-4 py-2 text-xs font-semibold text-white">重试</button>
+          )}
         </div>
       </div>
     )
@@ -111,6 +132,11 @@ export function PublicShareApp() {
                   <span className="mt-1 block text-[10px] text-black/40">{formatFullDate(m.received_at)}</span>
                 </button>
               ))}
+              {cursor && (
+                <button type="button" disabled={loadingMore} onClick={loadMore} className="w-full rounded-2xl py-3 text-xs font-semibold text-pine/70 transition hover:bg-sage/40">
+                  {loadingMore ? '加载中…' : moreFailed ? '加载失败，点击重试' : '加载更多'}
+                </button>
+              )}
             </div>
           </aside>
         )}

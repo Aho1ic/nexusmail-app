@@ -221,6 +221,36 @@ func liveRemote(messages []remoteMessage) []remoteMessage {
 	return live
 }
 
+// A draft is kept for editing, not delivered: one without a recipient must still
+// reach the other devices, and its Bcc must not be lost on the way (2026-12-01 R90).
+func TestSyncDraftKeepsBccAndAllowsNoRecipient(t *testing.T) {
+	h, _ := draftsHarness(t)
+	ctx := context.Background()
+	for _, draft := range []domain.Draft{
+		{Subject: "nobody yet", ToJSON: "[]"},
+		{Subject: "blind copy", BCCJSON: addressJSON("hidden@example.com")},
+	} {
+		stored := storeDraft(t, h, draft)
+		if err := h.supervisor.SyncDraft(ctx, stored.ID); err != nil {
+			t.Fatalf("%s: %v", draft.Subject, err)
+		}
+	}
+	client := h.connect(t, ctx)
+	defer func() { _ = client.Logout().Wait() }()
+	if _, err := client.Select("Drafts", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.Fetch(goimap.SeqSetNum(1, 2), &goimap.FetchOptions{Envelope: true}).Collect()
+	if err != nil || len(items) != 2 {
+		t.Fatalf("remote drafts = %d, %v", len(items), err)
+	}
+	for _, item := range items {
+		if item.Envelope.Subject == "blind copy" && (len(item.Envelope.Bcc) != 1 || item.Envelope.Bcc[0].Addr() != "hidden@example.com") {
+			t.Fatalf("the provider's copy has Bcc %v", item.Envelope.Bcc)
+		}
+	}
+}
+
 // TestSyncDraftWithoutAppendUIDReplacesItsCopy covers a provider that answers
 // APPEND without saying where the message landed. The zero UID that left was
 // stored as if it were real, so the next sync "deleted" UID 0 and every revision

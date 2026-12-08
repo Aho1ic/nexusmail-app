@@ -295,7 +295,7 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
       const loaded = await api.message(messageID)
       // Same reason as the feed guard: this response can land after the user has
       // already opened something else.
-      if (current === detailGeneration.current) setDetails(loaded)
+      if (current === detailGeneration.current) { setDetails(loaded); setDetailError('') }
     } catch { /* the next event or a reopen retries */ }
   }, [selectedID])
 
@@ -322,7 +322,14 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     }
     if (payload.type === 'NEW_EMAIL') notify()
   }, [loadAccounts, preferences.desktopNotifications, preferences.verificationCodeNotifications, refreshOpenMessage])
-  useRealtime(refreshQuietly, handleEvent, loadAccounts)
+  // The body-ready event of a message opened before the socket dropped may have been
+  // missed, and nothing else reaches the reading pane (2026-12-01 R29).
+  const openBodyReady = details?.message.body_state === 'ready'
+  const resync = useCallback(() => {
+    void loadAccounts()
+    if (selectedID && !openBodyReady) void refreshOpenMessage(selectedID)
+  }, [loadAccounts, openBodyReady, refreshOpenMessage, selectedID])
+  useRealtime(refreshQuietly, handleEvent, resync)
 
   async function markViewRead() {
     setMarkingRead(true)

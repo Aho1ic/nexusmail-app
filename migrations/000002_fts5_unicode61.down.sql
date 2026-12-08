@@ -29,3 +29,7 @@ CREATE TRIGGER messages_fts_au AFTER UPDATE OF subject, sender, recipients, body
     INSERT INTO message_fts(rowid, subject, sender, recipients, body_text)
     VALUES (new.id, new.subject, new.sender, new.recipients, new.body_text);
 END;
+
+-- The new index starts empty and the triggers only see later writes, so without this a downgraded database finds no
+-- older mail (2026-12-01 R73).
+INSERT INTO message_fts(message_fts) VALUES('rebuild');

@@ -147,7 +147,7 @@ func (f *Forwarder) Forward(ctx context.Context, input ForwardInput) error {
 		var delErr *smtpprovider.DeliveryError
 		if errors.As(err, &delErr) {
 			if delErr.Unknown {
-				// DATA-phase disconnect: do not retry to prevent duplication
+				// The answer to a complete message was lost: do not retry to prevent duplication
 				return fmt.Errorf("smtp unknown delivery outcome: %w", err)
 			}
 			if !delErr.Temporary {

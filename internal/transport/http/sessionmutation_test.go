@@ -11,7 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"nexusmail/internal/realtime"
 	sessionservice "nexusmail/internal/service/session"
+
+	"github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 )
 
 func TestMarkReadRequiresCSRFFromTheCurrentCookieSession(t *testing.T) {
@@ -121,5 +125,60 @@ func TestWatchSessionExitsWithTheHandler(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the watcher is still running after its context was cancelled")
+	}
+}
+
+// The v2 event socket is served by the gateway router on the request's context. Opened
+// with a session cookie it ends with that session, as the v1 socket does (2026-12-01 R28);
+// opened with the API key it has no session to end with.
+func TestOwnedEventSocketEndsWithItsSession(t *testing.T) {
+	h := newHarness(t)
+	hub := realtime.NewOwnedHub()
+	router := gin.New()
+	router.GET("/events", h.server.authenticate(), h.server.endSocketWithSession(5*time.Millisecond), func(c *gin.Context) {
+		conn, err := websocket.Accept(c.Writer, c.Request, nil)
+		if err != nil {
+			return
+		}
+		hub.ServeOwned(c.Request.Context(), conn, "owner")
+	})
+	server := httptest.NewServer(router)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	token, _, _, err := h.server.sessions.Create(ctx, testAPIKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := func(header http.Header) *websocket.Conn {
+		t.Helper()
+		conn, _, err := websocket.Dial(ctx, server.URL+"/events", &websocket.DialOptions{HTTPHeader: header})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+	byCookie := dial(http.Header{"Cookie": {sessionservice.CookieName + "=" + token}})
+	defer func() { _ = byCookie.CloseNow() }()
+	byKey := dial(http.Header{"X-Api-Key": {testAPIKey}})
+	defer func() { _ = byKey.CloseNow() }()
+	waitForSubscribers := func(want int) {
+		t.Helper()
+		for hub.SubscriberCount("owner") != want {
+			if ctx.Err() != nil {
+				t.Fatalf("subscribers = %d, want %d", hub.SubscriberCount("owner"), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitForSubscribers(2)
+	time.Sleep(50 * time.Millisecond)
+	waitForSubscribers(2)
+	if err := h.server.sessions.Delete(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	waitForSubscribers(1)
+	if _, _, err := byCookie.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("the socket outlived the session it was opened with: %v", err)
 	}
 }

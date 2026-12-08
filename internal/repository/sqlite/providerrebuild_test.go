@@ -207,36 +207,185 @@ func TestForeignKeysSurviveOnEveryPooledConnection(t *testing.T) {
 }
 
 // A migration that leaves a child pointing at a parent row that no longer exists
-// must fail the migration rather than be discovered later as short reads. The
-// runner's post-commit foreign_key_check is what catches it; this drives that
-// check directly, since no shipped migration produces the condition.
-func TestCheckForeignKeysReportsOrphans(t *testing.T) {
+// must fail before it is committed or recorded, so the next start tries it again on
+// intact data instead of running on the damage (2026-12-01 R70). Rows that were
+// orphaned before it ran are not its doing and do not keep the server from starting.
+func TestARebuildThatOrphansRowsIsRolledBack(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
 	account, _ := seedAccountMailbox(t, store)
-
 	conn, err := store.sqlDB.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	if err := store.checkForeignKeys(ctx, conn, "clean.up.sql"); err != nil {
-		t.Fatalf("a consistent database was reported as broken: %v", err)
-	}
-	// Orphan the mailbox the way a rebuild that lost the parent ids would: with
-	// foreign keys off, so the delete is not itself refused or cascaded.
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := conn.ExecContext(ctx, "DELETE FROM accounts WHERE id=?", account.ID); err != nil {
-		t.Fatal(err)
+	count := func(query string) (n int) {
+		t.Helper()
+		if err := conn.QueryRowContext(ctx, query).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
-	err = store.checkForeignKeys(ctx, conn, "broken.up.sql")
+
+	err = store.runMigration(ctx, conn, 9001, "broken.up.sql", []byte("DELETE FROM accounts"), true)
 	if err == nil {
 		t.Fatal("orphaned rows were not reported")
 	}
 	if !strings.Contains(err.Error(), "mailboxes") || !strings.Contains(err.Error(), "broken.up.sql") {
 		t.Errorf("error = %q, want it to name the table and the migration", err)
+	}
+	if count("SELECT count(*) FROM accounts") != 1 || count("SELECT count(*) FROM schema_migrations WHERE version = 9001") != 0 {
+		t.Fatal("the failed migration was kept or recorded")
+	}
+
+	if _, err := conn.ExecContext(ctx, "DELETE FROM accounts WHERE id = ?", account.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.runMigration(ctx, conn, 9002, "harmless.up.sql", []byte("SELECT 1"), true); err != nil {
+		t.Fatalf("an orphan from before the migration stopped it: %v", err)
+	}
+}
+
+// The rebuilds of accounts must not hand a deleted account's id out again: anything
+// that still names the id would then mean a different mailbox (2026-12-01 R42).
+func TestProviderRebuildNeverReissuesAnAccountID(t *testing.T) {
+	for _, keep := range []bool{true, false} {
+		t.Run(fmt.Sprintf("another account left: %v", keep), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mail.db")
+			store, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if keep {
+				first := providerAccount("qq", "first@example.com")
+				if err := store.CreateAccount(ctx, &first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			deleted := providerAccount("qq", "deleted@example.com")
+			if err := store.CreateAccount(ctx, &deleted); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.DeleteAccount(ctx, deleted.ID); err != nil {
+				t.Fatal(err)
+			}
+			revert(t, store, 22)
+			_ = store.Close()
+			if store, err = Open(path); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = store.Close() }()
+			next := providerAccount("qq", "next@example.com")
+			if err := store.CreateAccount(ctx, &next); err != nil {
+				t.Fatal(err)
+			}
+			if next.ID <= deleted.ID {
+				t.Fatalf("the new account got id %d; %d belonged to a deleted one", next.ID, deleted.ID)
+			}
+		})
+	}
+}
+
+func forwardPolicy(t *testing.T, store *Store, name string, accountID int64) domain.MailPolicy {
+	t.Helper()
+	policy := domain.MailPolicy{
+		Name: name, Enabled: true, ConditionMode: "all", ConditionsJSON: "[]",
+		ActionsJSON: fmt.Sprintf(`[{"id":"t","type":"telegram","config":{"chat_ids":[-1001234567890123]}},`+
+			`{"id":"f","type":"forward","config":{"account_id":%d,"to":["her@example.com"],"mode":"inline_text"}}]`, accountID),
+	}
+	if err := store.CreateMailPolicy(context.Background(), &policy); err != nil {
+		t.Fatal(err)
+	}
+	return policy
+}
+
+const forwardWithoutAccount = `[{"id":"t","type":"telegram","config":{"chat_ids":[-1001234567890123]}},` +
+	`{"id":"f","type":"forward","config":{"to":["her@example.com"],"mode":"inline_text"}}]`
+
+// Deleting an account takes it out of the forward actions that send through it and
+// leaves everything else in those rules, and every other rule, as it was.
+func TestDeleteAccountClearsItsForwardActions(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	gone, kept := providerAccount("qq", "gone@example.com"), providerAccount("qq", "kept@example.com")
+	for _, account := range []*domain.Account{&gone, &kept} {
+		if err := store.CreateAccount(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	affected, other := forwardPolicy(t, store, "affected", gone.ID), forwardPolicy(t, store, "other", kept.ID)
+	if _, err := store.sqlDB.ExecContext(ctx, `INSERT INTO mail_policies(name, actions_json, created_at, updated_at)
+		VALUES ('malformed', 'not json', 1, 1), ('not objects', '["forward", 1, null]', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteAccount(ctx, gone.ID); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.GetMailPolicy(ctx, affected.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.ActionsJSON != forwardWithoutAccount || stored.Revision != affected.Revision+1 || !stored.Enabled {
+		t.Errorf("affected rule = %+v", stored)
+	}
+	if stored, err = store.GetMailPolicy(ctx, other.ID); err != nil || stored.ActionsJSON != other.ActionsJSON || stored.Revision != other.Revision {
+		t.Errorf("another account's rule changed: %+v, %v", stored, err)
+	}
+}
+
+// 000028 cleans up rules written before accounts were taken out of them on delete.
+func TestForwardReferenceMigrationKeepsOnlyAccountsTheRuleMeant(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mail.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	meant, reissued := providerAccount("qq", "meant@example.com"), providerAccount("qq", "reissued@example.com")
+	meant.CreatedAt -= 60_000
+	reissued.CreatedAt += 60_000
+	for _, account := range []*domain.Account{&meant, &reissued} {
+		if err := store.CreateAccount(ctx, account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	valid := forwardPolicy(t, store, "valid", meant.ID)
+	missing, later := forwardPolicy(t, store, "missing", 999), forwardPolicy(t, store, "later", reissued.ID)
+	if _, err := store.sqlDB.ExecContext(ctx, `INSERT INTO mail_policies(name, actions_json, created_at, updated_at)
+		VALUES ('malformed', 'not json', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	revert(t, store, 28)
+	_ = store.Close()
+	if store, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	for id, want := range map[int64]string{valid.ID: valid.ActionsJSON, missing.ID: forwardWithoutAccount, later.ID: forwardWithoutAccount} {
+		stored, err := store.GetMailPolicy(ctx, id)
+		if err != nil || stored.ActionsJSON != want {
+			t.Errorf("%s: actions = %s, %v", stored.Name, stored.ActionsJSON, err)
+		}
+	}
+}
+
+// Downgrading past the tokenizer change must leave older mail searchable (2026-12-01 R73).
+func TestTokenizerDowngradeKeepsTheSearchIndex(t *testing.T) {
+	store := openTestStore(t)
+	account, mailbox := seedAccountMailbox(t, store)
+	seedMessage(t, store, account.ID, mailbox.ID, 1, "quarterly invoice", "incoming", false, time.Now().UnixMilli())
+	revert(t, store, 3)
+	revert(t, store, 2)
+	var found int
+	if err := store.db.Raw("SELECT count(*) FROM message_fts WHERE message_fts MATCH 'invoice'").Scan(&found).Error; err != nil {
+		t.Fatal(err)
+	}
+	if found != 1 {
+		t.Fatalf("the downgraded index finds %d messages, want 1", found)
 	}
 }
 

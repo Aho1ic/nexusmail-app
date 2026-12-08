@@ -270,7 +270,7 @@ func (s *Server) routes() *gin.Engine {
 	// every request resolve as the local owner.
 	if s.gateway.TenantStore != nil && s.gateway.SessionOwner != nil {
 		authenticated := router.Group("")
-		authenticated.Use(s.authenticate())
+		authenticated.Use(s.authenticate(), s.endSocketWithSession(wsSessionCheckInterval))
 		gatewayv2.Mount(authenticated, gatewayv2.RouterDeps{
 			Tenants:          s.gateway.TenantStore,
 			Service:          s.gateway.TempService,
@@ -312,6 +312,23 @@ func (s *Server) websocket(c *gin.Context) {
 		}
 	}
 	s.hub.Serve(ctx, conn)
+}
+
+// endSocketWithSession gives the v2 event socket the same bound as the v1 one: the gateway router serves it on the
+// request's context, and a cookie-authenticated socket kept streaming after logout or expiry (2026-12-01 R28).
+func (s *Server) endSocketWithSession(every time.Duration) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		token, err := c.Cookie(sessionservice.CookieName)
+		if err != nil || c.GetString("auth_method") != "session" || !c.IsWebsocket() {
+			c.Next()
+			return
+		}
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		defer cancel()
+		go s.watchSession(ctx, cancel, token, every)
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	}
 }
 
 // watchSession cancels ctx once the session behind a websocket stops validating,

@@ -104,7 +104,21 @@ describe('TempMessageReader', () => {
   ])('preserves non-text image content: %s', body_html => {
     render(reader(message({ body_html, body_text: '' })))
     expect(screen.getByTitle('邮件正文预览')).toBeInTheDocument()
-    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    expect(screen.queryByText(/这封邮件没有正文/)).not.toBeInTheDocument()
+  })
+
+  it('loads remote images for the open message only when asked', () => {
+    const body_html = '<img data-nexusmail-remote-src="https://example.test/image.png">'
+    const { rerender } = render(reader(message({ body_html })))
+    expect(frameDocument().querySelector('img')?.hasAttribute('src')).toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: '加载本封图片' }))
+    expect(frameDocument().querySelector('img')?.getAttribute('src')).toBe('https://example.test/image.png')
+    expect(screen.queryByRole('button', { name: '加载本封图片' })).not.toBeInTheDocument()
+
+    rerender(reader(message({ id: 12, body_html })))
+    expect(frameDocument().querySelector('img')?.hasAttribute('src')).toBe(false)
+    expect(screen.getByRole('button', { name: '加载本封图片' })).toBeInTheDocument()
   })
 
   it('keeps the frame across metadata updates but replaces it when changing messages', () => {

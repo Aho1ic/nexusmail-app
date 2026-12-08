@@ -220,7 +220,7 @@ func (s *Store) applyMigration(ctx context.Context, version int, name string) er
 	defer func() { _ = conn.Close() }()
 
 	if !bytes.HasPrefix(script, []byte(foreignKeysOffDirective)) {
-		return s.runMigration(ctx, conn, version, name, script)
+		return s.runMigration(ctx, conn, version, name, script, false)
 	}
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=OFF"); err != nil {
 		return fmt.Errorf("disable foreign keys for migration %s: %w", name, err)
@@ -230,64 +230,131 @@ func (s *Store) applyMigration(ctx context.Context, version int, name string) er
 	// that runs on it afterwards. A failure to restore is therefore reported even
 	// when the migration itself succeeded — Open is the only caller and it closes
 	// the pool on any error, so the connection never survives to be reused.
-	migrateErr := s.runMigration(ctx, conn, version, name, script)
+	migrateErr := s.runMigration(ctx, conn, version, name, script, true)
 	if _, err := conn.ExecContext(ctx, "PRAGMA foreign_keys=ON"); err != nil {
 		return errors.Join(migrateErr, fmt.Errorf("restore foreign keys after migration %s: %w", name, err))
 	}
-	if migrateErr != nil {
-		return migrateErr
-	}
-	// A rebuild that carried the parent keys over wrongly leaves children pointing
-	// at rows that no longer exist. Nothing else would notice: the reads still
-	// succeed and return short.
-	return s.checkForeignKeys(ctx, conn, name)
+	return migrateErr
 }
 
-func (s *Store) runMigration(ctx context.Context, conn *sql.Conn, version int, name string, script []byte) error {
+// runMigration runs the script and records its version in one transaction. rebuild
+// is set for a script that ran with foreign keys off, which needs two things the
+// script cannot do for itself:
+//
+//   - The orphans it caused are looked for before the commit. Checked afterwards, as
+//     it was, the failure was reported once and the next start skipped the recorded
+//     version and ran on the damaged data (2026-12-01 R70). Orphans that were there
+//     before are not the migration's doing and do not stop the start.
+//   - The AUTOINCREMENT counters are carried over. A rebuilt table starts counting
+//     from the rows it was given, so the id of a deleted account could be handed out
+//     again (2026-12-01 R42).
+func (s *Store) runMigration(ctx context.Context, conn *sql.Conn, version int, name string, script []byte, rebuild bool) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin migration %s: %w", name, err)
 	}
+	defer func() { _ = tx.Rollback() }()
+	var orphansBefore map[string]int
+	var counters map[string]int64
+	if rebuild {
+		if orphansBefore, err = orphanedRows(ctx, tx); err != nil {
+			return fmt.Errorf("foreign key check before migration %s: %w", name, err)
+		}
+		if counters, err = autoincrementCounters(ctx, tx); err != nil {
+			return fmt.Errorf("read id counters before migration %s: %w", name, err)
+		}
+	}
 	if _, err = tx.ExecContext(ctx, string(script)); err != nil {
-		_ = tx.Rollback()
 		return fmt.Errorf("apply migration %s (build with -tags sqlite_fts5): %w", name, err)
 	}
+	if rebuild {
+		if err := checkForeignKeys(ctx, tx, name, orphansBefore); err != nil {
+			return err
+		}
+		if err := restoreAutoincrementCounters(ctx, tx, counters); err != nil {
+			return fmt.Errorf("restore id counters after migration %s: %w", name, err)
+		}
+	}
 	if _, err = tx.ExecContext(ctx, "INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)", version, time.Now().UnixMilli()); err != nil {
-		_ = tx.Rollback()
 		return fmt.Errorf("record migration %s: %w", name, err)
 	}
 	return tx.Commit()
 }
 
-// checkForeignKeys reports the violations foreign_key_check finds. Only the first
-// few are named: a rebuild that went wrong can orphan every row in the database,
-// and the point is to fail with something readable, not to enumerate it.
-func (s *Store) checkForeignKeys(ctx context.Context, conn *sql.Conn, name string) error {
-	rows, err := conn.QueryContext(ctx, "PRAGMA foreign_key_check")
+func autoincrementCounters(ctx context.Context, tx *sql.Tx) (map[string]int64, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT name, seq FROM sqlite_sequence")
 	if err != nil {
-		return fmt.Errorf("foreign key check after migration %s: %w", name, err)
+		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var samples []string
+	counters := map[string]int64{}
+	for rows.Next() {
+		var table string
+		var value int64
+		if err := rows.Scan(&table, &value); err != nil {
+			return nil, err
+		}
+		counters[table] = value
+	}
+	return counters, rows.Err()
+}
+
+// restoreAutoincrementCounters raises each surviving table's counter back to what it
+// was. A table that came through empty has no counter row at all, hence the insert.
+func restoreAutoincrementCounters(ctx context.Context, tx *sql.Tx, counters map[string]int64) error {
+	for table, value := range counters {
+		if _, err := tx.ExecContext(ctx, "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?", value, table); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_sequence(name, seq) SELECT name, ? FROM sqlite_master
+			WHERE type = 'table' AND name = ? AND name NOT IN (SELECT name FROM sqlite_sequence)`, value, table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// orphanedRows counts the rows foreign_key_check reports, by the row and the parent it misses.
+func orphanedRows(ctx context.Context, tx *sql.Tx) (map[string]int, error) {
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	orphans := map[string]int{}
 	for rows.Next() {
 		var table, parent sql.NullString
 		var rowid sql.NullInt64
 		var fkid sql.NullInt64
 		if err := rows.Scan(&table, &rowid, &parent, &fkid); err != nil {
-			return fmt.Errorf("foreign key check after migration %s: %w", name, err)
+			return nil, err
 		}
-		samples = append(samples, fmt.Sprintf("%s.rowid=%d -> %s", table.String, rowid.Int64, parent.String))
-		if len(samples) == 5 {
-			break
-		}
+		orphans[fmt.Sprintf("%s.rowid=%d -> %s", table.String, rowid.Int64, parent.String)]++
 	}
-	if err := rows.Err(); err != nil {
+	return orphans, rows.Err()
+}
+
+// checkForeignKeys fails when the migration left rows orphaned that were not before.
+// A rebuild that carried the parent keys over wrongly leaves children pointing at
+// rows that no longer exist, and nothing else would notice: the reads still succeed
+// and return short. Only the first few are named: a rebuild that went wrong can
+// orphan every row in the database, and the point is to fail with something readable.
+func checkForeignKeys(ctx context.Context, tx *sql.Tx, name string, before map[string]int) error {
+	after, err := orphanedRows(ctx, tx)
+	if err != nil {
 		return fmt.Errorf("foreign key check after migration %s: %w", name, err)
 	}
-	if len(samples) > 0 {
-		return fmt.Errorf("migration %s left orphaned rows: %s", name, strings.Join(samples, ", "))
+	var caused []string
+	for row, count := range after {
+		if count > before[row] {
+			caused = append(caused, row)
+		}
 	}
-	return nil
+	if len(caused) == 0 {
+		return nil
+	}
+	sort.Strings(caused)
+	return fmt.Errorf("migration %s left orphaned rows: %s", name, strings.Join(caused[:min(len(caused), 5)], ", "))
 }
 
 // parseMigrationName extracts the leading integer version from a migration
@@ -355,10 +422,29 @@ func (s *Store) UpdateAccountSecret(ctx context.Context, id int64, secret []byte
 // 000001_init, which configure enables with PRAGMA foreign_keys=ON — deleting
 // the children here by hand would duplicate the schema's rules in Go and drift
 // from them the first time a table is added.
+//
+// The one reference no foreign key covers is the sending account inside a
+// policy's forward action. It is removed in the same transaction, so the rule
+// stops forwarding until someone picks an account, instead of following the id to
+// whatever account might hold it later (2026-12-01 R42).
 func (s *Store) DeleteAccount(ctx context.Context, id int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.db.WithContext(ctx).Delete(&domain.Account{}, id).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&domain.Account{}, id).Error; err != nil {
+			return err
+		}
+		return tx.Exec(`UPDATE mail_policies SET
+			actions_json = (SELECT json_group_array(json(CASE
+				WHEN json_extract(value, '$.type') = 'forward' AND json_extract(value, '$.config.account_id') = @id
+				THEN json_remove(value, '$.config.account_id') ELSE value END)) FROM json_each(actions_json)),
+			revision = revision + 1, updated_at = @now
+			WHERE id IN (SELECT p.id FROM mail_policies p,
+				json_each(CASE WHEN json_valid(p.actions_json) THEN p.actions_json ELSE '[]' END) action
+				WHERE CASE WHEN action.type = 'object' THEN json_extract(action.value, '$.type') = 'forward'
+					AND json_extract(action.value, '$.config.account_id') = @id END)`,
+			sql.Named("id", id), sql.Named("now", time.Now().UnixMilli())).Error
+	})
 }
 
 // UpsertOAuthClient writes the deployment's OAuth application for one provider.

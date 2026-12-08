@@ -101,6 +101,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T
 }
 
+// The public share page has no session: its requests read no stored token, send no
+// cookie, and a refusal never signs the owner out (2026-12-01 R87). A browser that
+// blocks Web Storage could not open a share at all while they shared request().
+async function publicRequest<T>(path: string): Promise<T> {
+  const response = await fetch(path, { credentials: 'omit' })
+  const payload = (response.headers.get('content-type') ?? '').includes('json') ? await response.json() : null
+  if (!response.ok) throw new APIError(response.status, payload?.error?.code ?? 'request_failed', payload?.error?.message ?? `HTTP ${response.status}`)
+  return payload as T
+}
+
 export const api = {
   async login(apiKey: string) {
     const result = await request<{ csrf_token: string; expires_at: number }>(sessionPath, { method: 'POST', body: JSON.stringify({ api_key: apiKey }) })
@@ -202,10 +212,10 @@ export const api = {
   deleteGatewayShare: (id: number) => request(`/api/v1/gateway/shares/${id}`, { method: 'DELETE' }),
   rotateGatewayShare: (id: number) => request<{ share_url: string }>(`/api/v1/gateway/shares/${id}/rotate`, { method: 'POST' }),
   gatewayLogs: (params: URLSearchParams) => request<{ items: GatewayLog[]; next_cursor?: string }>(`/api/v1/gateway/logs?${params}`),
-  publicShare: (token: string) => request<PublicShareView>(`/api/v1/public/shares/${token}`),
+  publicShare: (token: string) => publicRequest<PublicShareView>(`/api/v1/public/shares/${token}`),
   publicShareMessages: (token: string, params?: URLSearchParams) =>
-    request<TempMessagePage>(`/api/v1/public/shares/${token}/messages${params ? `?${params}` : ''}`),
-  publicShareMessage: (token: string, id: number) => request<TempMessage>(`/api/v1/public/shares/${token}/messages/${id}`),
+    publicRequest<TempMessagePage>(`/api/v1/public/shares/${token}/messages${params ? `?${params}` : ''}`),
+  publicShareMessage: (token: string, id: number) => publicRequest<TempMessage>(`/api/v1/public/shares/${token}/messages/${id}`),
 }
 
 export function isAuthenticated() { return Boolean(csrfToken()) && !sessionExpired() && !revokePending() }
