@@ -15,6 +15,9 @@ interface TempMessageListProps {
   onQueryChange: (q: string) => void
   onRefresh: () => void
   onSelect: (msg: TempMessage) => void
+  // Set while the mailbox holds older mail than the list shows.
+  onLoadMore?: () => void
+  loadingMore?: boolean
   onNotice: (text: string) => void
 }
 
@@ -28,6 +31,8 @@ export function TempMessageList({
   onQueryChange,
   onRefresh,
   onSelect,
+  onLoadMore,
+  loadingMore = false,
   onNotice,
 }: TempMessageListProps) {
   return (
@@ -137,6 +142,17 @@ export function TempMessageList({
             </div>
           )
         })}
+
+        {onLoadMore && (
+          <button
+            type="button"
+            disabled={loading || loadingMore}
+            onClick={onLoadMore}
+            className="w-full rounded-2xl py-3 text-xs font-semibold text-pine/60 transition hover:bg-sage/40"
+          >
+            {loadingMore ? '加载中…' : '加载更多'}
+          </button>
+        )}
       </div>
     </div>
   )

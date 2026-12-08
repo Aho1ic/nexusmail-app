@@ -162,7 +162,9 @@ func (c *Client) Send(ctx context.Context, config Config, credential Credential,
 		// Never close a partial DATA writer: Close sends the terminating dot and
 		// could cause the server to accept a truncated message.
 		_ = conn.Close()
-		return &DeliveryError{Stage: "data-write", Temporary: true, Unknown: true, Err: err}
+		// The terminating dot was never sent, so the server has no complete message to accept (RFC 5321 4.1.1.4) and
+		// sending again cannot deliver it twice. Only a lost answer to the dot itself is unknown (2026-12-01 R26).
+		return &DeliveryError{Stage: "data-write", Temporary: true, Err: err}
 	}
 	phase(c.timeout * commitTimeoutFactor)
 	if err := writer.Close(); err != nil {

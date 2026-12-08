@@ -48,6 +48,8 @@ export default function GatewayWorkspace() {
   const [selectedMailboxID, setSelectedMailboxID] = useState<number | null>(null)
   const [domains, setDomains] = useState<TempDomain[]>([])
   const [messages, setMessages] = useState<TempMessage[]>([])
+  const [messageCursor, setMessageCursor] = useState<string | undefined>()
+  const [loadingMore, setLoadingMore] = useState(false)
   const [selectedMessage, setSelectedMessage] = useState<TempMessage | null>(null)
   const [policies, setPolicies] = useState<MailPolicy[]>([])
   const [logs, setLogs] = useState<GatewayLog[]>([])
@@ -77,6 +79,7 @@ export default function GatewayWorkspace() {
     // The previous mailbox's mail must not stand in for this one's while it loads,
     // or under this one's error if the load fails.
     setMessages([])
+    setMessageCursor(undefined)
   }, [activeMailboxID])
 
   const announce = useCallback((text: string) => {
@@ -139,17 +142,38 @@ export default function GatewayWorkspace() {
     }
   }, [reportLoad])
 
+  const messageParams = useCallback((mailboxID?: number) => {
+    const params = new URLSearchParams()
+    if (mailboxID) params.set('mailbox_id', String(mailboxID))
+    if (debouncedMessageQuery) params.set('query', debouncedMessageQuery)
+    params.set('limit', '50')
+    return params
+  }, [debouncedMessageQuery])
+
+  // The list the user has paged down, named by its parameters. A refresh re-reads the
+  // first page only, so for that list the older rows on screen are kept below it;
+  // otherwise every arriving message would collapse the list to one page.
+  const pagedView = useRef('')
+  const shownMessages = useRef(messages)
+  useEffect(() => { shownMessages.current = messages }, [messages])
+
   const loadMessages = useCallback(async (mailboxID?: number) => {
     const current = ++generations.current.messages
     setLoading(true)
     try {
-      const params = new URLSearchParams()
-      if (mailboxID) params.set('mailbox_id', String(mailboxID))
-      if (debouncedMessageQuery) params.set('query', debouncedMessageQuery)
-      params.set('limit', '50')
+      const params = messageParams(mailboxID)
       const res = await api.gatewayMessages(params)
       if (current !== generations.current.messages) return
-      setMessages(res.items || [])
+      const first = res.items || []
+      const last = first[first.length - 1]
+      const overlap = last ? shownMessages.current.findIndex(item => item.id === last.id) : -1
+      if (pagedView.current === params.toString() && res.next_cursor && overlap >= 0) {
+        setMessages([...first, ...shownMessages.current.slice(overlap + 1)])
+      } else {
+        pagedView.current = ''
+        setMessages(first)
+        setMessageCursor(res.next_cursor)
+      }
       reportLoad('messages', null)
     } catch (err) {
       if (current === generations.current.messages) reportLoad('messages', err)
@@ -157,7 +181,30 @@ export default function GatewayWorkspace() {
       // The spinner belongs to the newest load.
       if (current === generations.current.messages) setLoading(false)
     }
-  }, [debouncedMessageQuery, reportLoad])
+  }, [messageParams, reportLoad])
+
+  // Older mail (2026-12-01 R88). A refresh or a switch that starts meanwhile wins: the
+  // page read here may no longer follow what the list then shows, and the button is
+  // still there.
+  async function loadMoreMessages() {
+    if (!messageCursor) return
+    const current = generations.current.messages
+    const params = messageParams(activeMailboxID)
+    const view = params.toString()
+    params.set('cursor', messageCursor)
+    setLoadingMore(true)
+    try {
+      const res = await api.gatewayMessages(params)
+      if (current !== generations.current.messages) return
+      pagedView.current = view
+      setMessages(shown => [...shown, ...(res.items || [])])
+      setMessageCursor(res.next_cursor)
+    } catch (err) {
+      if (current === generations.current.messages) announce(`加载更多失败：${messageOf(err)}`)
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   const loadPolicies = useCallback(async () => {
     try {
@@ -525,6 +572,8 @@ export default function GatewayWorkspace() {
                 onQueryChange={setMessageQuery}
                 onRefresh={() => loadMessages(activeMailbox?.mailbox.id)}
                 onSelect={handleSelectMessage}
+                onLoadMore={messageCursor ? loadMoreMessages : undefined}
+                loadingMore={loadingMore}
                 onNotice={announce}
               />
             </section>

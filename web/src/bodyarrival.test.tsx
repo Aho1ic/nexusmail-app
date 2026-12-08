@@ -81,6 +81,26 @@ describe('a body that arrives after the message was opened', () => {
     expect(screen.queryByText(/正文正在从邮件服务商异步获取/)).not.toBeInTheDocument()
   })
 
+  it('reads a pending message again after a reconnect, and leaves a ready one alone', async () => {
+    let current = { body_state: 'fetching', body_text: undefined as string | undefined }
+    const detailRequests: number[] = []
+    stubAPI(() => current, detailRequests)
+    render(<App />)
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1))
+    const row = await screen.findByText('Slow body')
+    await act(async () => { row.click() })
+    expect(await screen.findByText(/正文正在从邮件服务商异步获取/)).toBeInTheDocument()
+
+    // The body-ready event was sent while the socket was down.
+    current = { body_state: 'ready', body_text: 'the body that arrived while offline' }
+    await act(async () => { FakeSocket.instances[0].onopen?.() })
+    expect(await screen.findByText('the body that arrived while offline')).toBeInTheDocument()
+
+    const read = detailRequests.length
+    await act(async () => { FakeSocket.instances[0].onopen?.() })
+    expect(detailRequests).toHaveLength(read)
+  })
+
   it('ignores events about mail that is not the open message', async () => {
     const current = { body_state: 'ready', body_text: 'already here' }
     const detailRequests: number[] = []

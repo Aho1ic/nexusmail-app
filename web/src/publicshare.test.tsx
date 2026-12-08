@@ -84,4 +84,45 @@ describe('public mailbox share', () => {
     expect((await screen.findAllByText('inbox@mail.example')).length).toBeGreaterThan(0)
     expect(screen.queryByText(/owner private note/)).not.toBeInTheDocument()
   })
+
+  it('loads older messages with the cursor', async () => {
+    const base = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/messages')) return json({ items: [message(22, '较新的邮件')], next_cursor: 'older' })
+      if (String(input).endsWith('/messages?cursor=older')) return json({ items: [message(21, '较早的邮件')] })
+      return base(input, init)
+    })
+    render(<PublicShareApp />)
+    fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+    expect(await screen.findByRole('button', { name: /较早的邮件/ })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /较新的邮件/ })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '加载更多' })).not.toBeInTheDocument()
+  })
+
+  it('opens without Web Storage and sends no credentials', async () => {
+    const blocked = { get() { throw new DOMException('blocked', 'SecurityError') }, configurable: true }
+    const originals = (['localStorage', 'sessionStorage'] as const).map(name => [name, Object.getOwnPropertyDescriptor(window, name)] as const)
+    originals.forEach(([name]) => Object.defineProperty(window, name, blocked))
+    try {
+      render(<PublicShareApp />)
+      expect(await screen.findByRole('button', { name: /第二封分享邮件/ })).toBeInTheDocument()
+      expect(vi.mocked(fetch).mock.calls.every(([, init]) => init?.credentials === 'omit')).toBe(true)
+    } finally {
+      originals.forEach(([name, descriptor]) => { if (descriptor) Object.defineProperty(window, name, descriptor) })
+    }
+  })
+
+  it('tells an expired link from a failed request, which can be retried', async () => {
+    const base = vi.mocked(fetch).getMockImplementation()!
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError('offline'))
+    render(<PublicShareApp />)
+    fireEvent.click(await screen.findByRole('button', { name: '重试' }))
+    expect(await screen.findByRole('button', { name: /第二封分享邮件/ })).toBeInTheDocument()
+    cleanup()
+
+    vi.mocked(fetch).mockImplementation(async (input, init) => String(input).endsWith('token-1') ? json({ error: { code: 'not_found' } }, 404) : base(input, init))
+    render(<PublicShareApp />)
+    expect(await screen.findByText('链接不存在或已过期')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument()
+  })
 })

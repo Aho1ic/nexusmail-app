@@ -75,6 +75,8 @@ func (s *Supervisor) SyncDraft(ctx context.Context, draftID int64) error {
 	payload, err := mailparser.Compose(mailparser.Outgoing{
 		MessageID: draft.RFCMessageID, From: mail.Address{Name: account.DisplayName, Address: account.Email},
 		To: to, CC: cc, BCC: bcc, Subject: draft.Subject, BodyText: draft.BodyText, Attachments: outgoingAttachments,
+		// A draft may have no recipient yet, and its Bcc must survive for the next device to edit it (2026-12-01 R90).
+		Draft: true,
 	})
 	if err != nil {
 		return err

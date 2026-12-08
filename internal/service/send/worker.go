@@ -185,8 +185,8 @@ func (w *Worker) deliver(ctx context.Context, id int64) {
 		if errors.As(err, &deliveryErr) {
 			if deliveryErr.Unknown {
 				text := deliveryErr.Error()
-				// unknown means DATA was sent and the connection dropped before
-				// we got an ack; delivery may have happened. Treat the manual
+				// unknown means the whole message was sent and the connection dropped
+				// before we got an ack; delivery may have happened. Treat the manual
 				// retry as a clean restart: reset attempt_count so a fresh
 				// automatic retry ladder can run instead of falling into
 				// failed on the first temporary blip after recovery.

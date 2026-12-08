@@ -587,10 +587,10 @@ func TestXOAUTH2RefusesEmptyCredentials(t *testing.T) {
 	}
 }
 
-// The body is streamed, not buffered, so a reader that fails mid-transfer has to be
-// reported as unknown: bytes are already on the wire and the server may still
-// accept what it has.
-func TestSendReportsAFailedBodyReadAsUnknown(t *testing.T) {
+// A transfer that breaks before the terminating dot leaves the server without a
+// complete message, so it is retried rather than left for the user to resolve
+// (2026-12-01 R26).
+func TestSendReportsAnInterruptedBodyAsTemporary(t *testing.T) {
 	backend := &scriptedBackend{}
 	account, roots := startServer(t, backend, "implicit")
 	client := NewWithRoots(5*time.Second, roots)
@@ -598,7 +598,7 @@ func TestSendReportsAFailedBodyReadAsUnknown(t *testing.T) {
 	err := client.Send(context.Background(), account, Credential{Password: "secret"},
 		account.Email, []string{"to@example.com"}, 1024, body)
 	delivery := deliveryError(t, err)
-	if delivery.Stage != "data-write" || !delivery.Unknown || !delivery.Temporary {
+	if delivery.Stage != "data-write" || delivery.Unknown || !delivery.Temporary {
 		t.Fatalf("delivery = %#v", delivery)
 	}
 }

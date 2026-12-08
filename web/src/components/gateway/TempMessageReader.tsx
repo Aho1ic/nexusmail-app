@@ -1,10 +1,12 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import { ArrowLeft, Download, Share2, Trash2, File, Paperclip } from 'lucide-react'
 import { formatBytes, formatFullDate, displaySender } from '../../lib/format'
-import { messageDocument } from '../../lib/messagehtml'
+import { messageDocument, prepareMessageHTML } from '../../lib/messagehtml'
 import { Avatar } from '../shared'
 import { OtpChip } from '../OtpChip'
 import type { TempMessage, TempAttachment } from '../../types'
+
+const noInlineSources = new Map<string, string>()
 
 interface TempMessageReaderProps {
   message: TempMessage | null
@@ -36,14 +38,20 @@ export function TempMessageReader({
   const hasHTMLBody = useMemo(() => hasHTMLContent(bodyHTML), [bodyHTML])
   const hasBody = hasHTMLBody || hasTextContent(bodyText)
 
+  // Remote images load for one message at a time, when asked; the choice is keyed on
+  // the message so the next one starts blocked again (2026-12-01 R89).
+  const [imagesAllowedFor, setImagesAllowedFor] = useState<number | null>(null)
+  const loadRemoteImages = message !== null && imagesAllowedFor === message.id
+  const hasRemoteImages = bodyHTML.includes('data-nexusmail-remote-src') || bodyHTML.includes('data-nexusmail-remote-style-bg')
+
   // The frame is a sandboxed opaque origin, so contentDocument is unreachable
   // and doc.write would silently no-op; srcDoc is the same contract MessageDetail
   // uses for the primary mailbox. Memoized: a fresh string per render navigates
   // the frame and resets its scroll on every parent update.
   const frameDoc = useMemo(() => {
-    const body = hasHTMLBody ? bodyHTML : `<pre style="white-space: pre-wrap; font-family: sans-serif; font-size: 14px; line-height: 1.6; color: #1a1a1a;">${escapeHTML(bodyText)}</pre>`
+    const body = hasHTMLBody ? prepareMessageHTML(bodyHTML, noInlineSources, loadRemoteImages) : `<pre style="white-space: pre-wrap; font-family: sans-serif; font-size: 14px; line-height: 1.6; color: #1a1a1a;">${escapeHTML(bodyText)}</pre>`
     return messageDocument(body)
-  }, [bodyHTML, bodyText, hasHTMLBody])
+  }, [bodyHTML, bodyText, hasHTMLBody, loadRemoteImages])
 
   if (!message) {
     return (
@@ -156,6 +164,19 @@ export function TempMessageReader({
               <span className="text-[10px] text-black/40">({formatBytes(att.size_bytes)})</span>
             </button>
           ))}
+        </div>
+      )}
+
+      {hasRemoteImages && !loadRemoteImages && (
+        <div role="status" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-amber-200/80 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 sm:px-6">
+          <span>已阻止远程图片，避免发件人追踪阅读。</span>
+          <button
+            type="button"
+            onClick={() => setImagesAllowedFor(message.id)}
+            className="rounded-xl bg-amber-800 px-3 py-1.5 font-semibold text-white transition hover:bg-amber-900"
+          >
+            加载本封图片
+          </button>
         </div>
       )}
 

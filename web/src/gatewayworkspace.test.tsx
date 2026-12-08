@@ -67,6 +67,27 @@ afterEach(() => {
 const count = (path: string) => calls.filter(call => call.method === 'GET' && call.url === path).length
 const searches = () => calls.filter(call => call.url.startsWith('/api/v1/gateway/messages?')).map(call => new URLSearchParams(call.url.split('?')[1]).get('query'))
 
+describe('older temporary mail', () => {
+  it('loads the next page and keeps it when the first page is refreshed', async () => {
+    let first = [temp(4, 'Fourth'), temp(3, 'Third')]
+    handler = url => {
+      if (!url.startsWith('/api/v1/gateway/messages?')) return undefined
+      const cursor = new URLSearchParams(url.split('?')[1]).get('cursor')
+      return cursor === 'older' ? json({ items: [temp(2, 'Second'), temp(1, 'First')] }) : json({ items: first, next_cursor: 'older' })
+    }
+    render(<GatewayWorkspace />)
+    const list = await screen.findByRole('region', { name: '临时邮件列表' })
+    fireEvent.click(await within(list).findByRole('button', { name: '加载更多' }))
+    await within(list).findByRole('button', { name: 'First' })
+    expect(within(list).queryByRole('button', { name: '加载更多' })).not.toBeInTheDocument()
+
+    first = [temp(5, 'Fifth'), temp(4, 'Fourth')]
+    fireEvent.click(within(list).getByRole('button', { name: '刷新邮件' }))
+    await within(list).findByRole('button', { name: 'Fifth' })
+    expect(within(list).getAllByRole('heading', { level: 3 }).map(row => row.textContent)).toEqual(['Fifth', 'Fourth', 'Third', 'Second', 'First'])
+  })
+})
+
 describe('pinned mailboxes from the server', () => {
   for (const [shape, extra] of [['expires_at omitted', { expires_at: undefined }], ['expires_at: null', { expires_at: null }]] as const) {
     it(`unpins a pinned mailbox delivered with ${shape}`, async () => {
