@@ -34,6 +34,9 @@ public enum OutboxState: Hashable, Sendable, Codable {
     case syncPending
     case conflictCopy
     case queued
+    /// Sent by the person and held until `sendAtMs`: the undo-send window. Withdrawing it before then puts it back in
+    /// Drafts and nothing reaches the provider.
+    case scheduled(sendAtMs: Int64)
     case sending
     case retryWaiting(attempt: Int, nextRetryAtMs: Int64)
     case failed(reason: String)
@@ -45,7 +48,7 @@ public enum OutboxState: Hashable, Sendable, Codable {
     /// Indicates if background worker can automatically attempt dispatch.
     public var canAutoDispatch: Bool {
         switch self {
-        case .queued, .retryWaiting:
+        case .queued, .scheduled, .retryWaiting:
             return true
         case .draftSaved, .syncPending, .conflictCopy, .sending, .failed, .resultUnknown, .sent:
             return false
@@ -62,6 +65,10 @@ public enum OutboxState: Hashable, Sendable, Codable {
         case (.conflictCopy, .draftSaved), (.conflictCopy, .queued):
             return true
         case (.queued, .sending), (.queued, .draftSaved):
+            return true
+        case (.draftSaved, .scheduled), (.syncPending, .scheduled), (.conflictCopy, .scheduled):
+            return true
+        case (.scheduled, .sending), (.scheduled, .draftSaved):
             return true
         case (.sending, .sent):
             return true

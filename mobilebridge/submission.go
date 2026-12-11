@@ -127,8 +127,9 @@ func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectCon
 	defer cancel()
 	result := submissionResult{Outcome: "sent", MessageID: message.MessageID}
 	var options []smtpclient.Option
-	if mailProxied() {
-		// Through the app's mail proxy (SetMailProxy); without one the library dials directly, as before.
+	if mailProxied() || preferIPv4.Load() {
+		// Through the app's mail proxy (SetMailProxy), or IPv4 first once an IPv6 path stalled for IMAP (directDial);
+		// otherwise the library dials directly, as before.
 		options = append(options, smtpclient.WithDialContext(func(ctx context.Context, _, address string) (net.Conn, error) {
 			return mailDial(ctx, address, 0)
 		}))

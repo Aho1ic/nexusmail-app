@@ -1004,6 +1004,24 @@ func TestClassifyMapsStableCodes(t *testing.T) {
 	if got := classify(nil, nil); got != nil {
 		t.Fatalf("nil error mapped to %v", got)
 	}
+	// The response code decides over the text: QQ's "Login fail" sentence covers a busy server too.
+	for code, want := range map[goimap.ResponseCode]string{
+		goimap.ResponseCodeUnavailable:          CodeNetwork,
+		goimap.ResponseCodeLimit:                CodeNetwork,
+		goimap.ResponseCodeInUse:                CodeNetwork,
+		goimap.ResponseCodeServerBug:            CodeNetwork,
+		goimap.ResponseCodeAuthenticationFailed: CodeAuthFailed,
+		goimap.ResponseCodeExpired:              CodeAuthFailed,
+	} {
+		refused := &goimap.Error{Type: goimap.StatusResponseTypeNo, Code: code, Text: "Login fail. Please try again later"}
+		if got := classify(fmt.Errorf("login: %w", refused), nil); got.(*BridgeError).Code != want {
+			t.Errorf("%s mapped to %v, want %s", code, got, want)
+		}
+	}
+	// Without a code the text still decides, as before.
+	if got := classify(&goimap.Error{Type: goimap.StatusResponseTypeNo, Text: "Login failed"}, nil); got.(*BridgeError).Code != CodeAuthFailed {
+		t.Errorf("uncoded login refusal mapped to %v", got)
+	}
 }
 
 var _ = bytes.MinRead // keep bytes imported for the parser fixtures above

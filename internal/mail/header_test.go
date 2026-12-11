@@ -86,3 +86,20 @@ func TestParseHeaderToleratesMissingTerminator(t *testing.T) {
 		t.Fatalf("empty header parsed as %+v", empty)
 	}
 }
+
+func TestParseHeaderMarksListAndMachineMail(t *testing.T) {
+	cases := map[string]bool{
+		"From: a@example.test\r\nSubject: hi\r\n\r\n":                               false,
+		"From: a@example.test\r\nList-Unsubscribe: <mailto:u@example.test>\r\n\r\n": true,
+		"From: a@example.test\r\nList-Id: <news.example.test>\r\n\r\n":              true,
+		"From: a@example.test\r\nPrecedence: Bulk\r\n\r\n":                          true,
+		"From: a@example.test\r\nAuto-Submitted: auto-replied\r\n\r\n":              true,
+		"From: a@example.test\r\nAuto-Submitted: no\r\n\r\n":                        false,
+		"From: a@example.test\r\nPrecedence: first-class\r\n\r\n":                   false,
+	}
+	for raw, want := range cases {
+		if got := ParseHeader([]byte(raw)).Bulk; got != want {
+			t.Errorf("Bulk(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}

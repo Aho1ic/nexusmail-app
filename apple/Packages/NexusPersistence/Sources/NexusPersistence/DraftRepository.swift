@@ -200,6 +200,7 @@ public final class DraftRepository: Sendable {
         case .syncPending: return "syncPending"
         case .conflictCopy: return "conflictCopy"
         case .queued: return "queued"
+        case .scheduled(let sendAt): return "scheduled:\(sendAt)"
         case .sending: return "sending"
         case .retryWaiting(let attempt, let nextAt): return "retryWaiting:\(attempt):\(nextAt)"
         case .failed(let reason): return "failed:\(reason)"
@@ -214,6 +215,10 @@ public final class DraftRepository: Sendable {
         if str == "conflictCopy" { return .conflictCopy }
         if str == "queued" { return .queued }
         if str == "sending" { return .sending }
+        if str.hasPrefix("scheduled:") {
+            guard let sendAt = Int64(str.dropFirst("scheduled:".count)), sendAt >= 0 else { throw corruptDraft() }
+            return .scheduled(sendAtMs: sendAt)
+        }
         if str.hasPrefix("retryWaiting:") {
             let parts = str.components(separatedBy: ":")
             guard parts.count == 3, let attempt = Int(parts[1]), attempt > 0,

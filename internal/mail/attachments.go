@@ -79,7 +79,7 @@ func OpenAttachment(reader io.Reader, targetIndex int) (AttachmentHeader, []byte
 // returns false to stop the walk.
 func walkAttachments(reader io.Reader, want func(index int) bool, found func(hdr AttachmentHeader, data []byte) bool) error {
 	capped := &cappedReader{reader: reader, remaining: maxParsedMessageBytes + 1}
-	entity, err := message.Read(capped)
+	entity, err := readEntity(capped)
 	if err != nil && !message.IsUnknownCharset(err) {
 		return fmt.Errorf("create MIME reader: %w", err)
 	}
@@ -106,7 +106,7 @@ func walkAttachments(reader io.Reader, want func(index int) bool, found func(hdr
 		return found(hdr, data)
 	}
 
-	root := entity.MultipartReader()
+	root := multipartParts(entity)
 	if root == nil {
 		visit(entity.Header, entity.Body)
 		return nil
@@ -124,7 +124,7 @@ func walkAttachments(reader io.Reader, want func(index int) bool, found func(hdr
 			}
 			return fmt.Errorf("read MIME part: %w", err)
 		}
-		if inner := part.MultipartReader(); inner != nil {
+		if inner := multipartParts(part); inner != nil {
 			if len(readers) < maxParsedMIMEDepth {
 				readers = append(readers, inner)
 			}

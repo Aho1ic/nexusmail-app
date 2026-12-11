@@ -96,12 +96,27 @@ type ReaderInlineImage struct {
 	Data      []byte `json:"data"`
 }
 
+// mayBeInlineImage is whether a CID part's declared type is worth decoding: any image/* label, and the generic
+// binary labels some senders put on inline pictures (application/octet-stream, application/png). What it really is
+// comes from its bytes.
+func mayBeInlineImage(declared string) bool {
+	declared = strings.ToLower(declared)
+	switch {
+	case strings.HasPrefix(declared, "image/"):
+		return true
+	case declared == "application/octet-stream", declared == "application/png", declared == "application/jpeg",
+		declared == "application/jpg", declared == "application/gif":
+		return true
+	}
+	return false
+}
+
 // ReaderInlineImages includes CID parts even when a sender omits disposition.
 // Unknown formats (including SVG/HTML) and oversized/decompression-bomb images
 // remain placeholders. Limits also bound the JSON crossing the mobile bridge.
 func ReaderInlineImages(reader io.Reader) ([]ReaderInlineImage, error) {
 	capped := &cappedReader{reader: reader, remaining: maxParsedMessageBytes + 1}
-	root, err := message.Read(capped)
+	root, err := readEntity(capped)
 	if err != nil && !message.IsUnknownCharset(err) {
 		return nil, err
 	}
@@ -110,8 +125,8 @@ func ReaderInlineImages(reader io.Reader) ([]ReaderInlineImage, error) {
 	seen := map[string]bool{}
 	visit := func(part *message.Entity) {
 		cid := strings.Trim(strings.TrimSpace(part.Header.Get("Content-Id")), "<>")
-		mimeType, _, _ := part.Header.ContentType()
-		if cid == "" || len(cid) > 512 || seen[cid] || (mimeType != "image/png" && mimeType != "image/jpeg" && mimeType != "image/gif") || len(images) >= 32 {
+		declared, _, _ := part.Header.ContentType()
+		if cid == "" || len(cid) > 512 || seen[cid] || !mayBeInlineImage(declared) || len(images) >= 32 {
 			return
 		}
 		const partLimit = 2 << 20
@@ -119,15 +134,19 @@ func ReaderInlineImages(reader io.Reader) ([]ReaderInlineImage, error) {
 		if readErr != nil || len(data) > partLimit || total+len(data) > 8<<20 {
 			return
 		}
+		// The format is what the bytes are, not what the label says: senders such as Alimail label inline PNGs
+		// application/octet-stream, and the label only decided whether to look. Only the three raster formats
+		// decode here, so SVG or HTML wearing an image label still stays a placeholder.
 		config, format, decodeErr := image.DecodeConfig(bytes.NewReader(data))
-		if decodeErr != nil || "image/"+format != mimeType || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > 16_000_000 {
+		if decodeErr != nil || (format != "png" && format != "jpeg" && format != "gif") || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > 16_000_000 {
 			return
 		}
+		mimeType := "image/" + format
 		total += len(data)
 		seen[cid] = true
 		images = append(images, ReaderInlineImage{ContentID: cid, MIMEType: mimeType, Data: data})
 	}
-	if multipart := root.MultipartReader(); multipart != nil {
+	if multipart := multipartParts(root); multipart != nil {
 		readers := []message.MultipartReader{multipart}
 		for len(readers) > 0 {
 			part, partErr := readers[len(readers)-1].NextPart()
@@ -138,7 +157,7 @@ func ReaderInlineImages(reader io.Reader) ([]ReaderInlineImage, error) {
 			if partErr != nil && !message.IsUnknownCharset(partErr) {
 				return images, partErr
 			}
-			if nested := part.MultipartReader(); nested != nil {
+			if nested := multipartParts(part); nested != nil {
 				if len(readers) < maxParsedMIMEDepth {
 					readers = append(readers, nested)
 				}

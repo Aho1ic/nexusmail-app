@@ -152,7 +152,7 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 		limits.PartBytes = limits.MessageBytes
 	}
 	capped := &cappedReader{reader: reader, remaining: limits.MessageBytes + 1}
-	entity, err := message.Read(capped)
+	entity, err := readEntity(capped)
 	// An unrecognised charset is advisory: go-message still returns a usable entity
 	// whose bodies read as raw bytes. Treating it as fatal threw away the whole
 	// message — headers, attachments and all — over a label we could not decode, so
@@ -180,7 +180,7 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 	// reader has no depth limit and no way to impose one: it pushes every nested
 	// multipart onto its stack unconditionally.
 	readers := []message.MultipartReader{}
-	if root := entity.MultipartReader(); root != nil {
+	if root := multipartParts(entity); root != nil {
 		readers = append(readers, root)
 	} else {
 		result.adoptTextPart(entity, capped, limits)
@@ -207,7 +207,7 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 			}
 			return result, &ParseError{Stage: "part", err: fmt.Errorf("read MIME part: %w", err)}
 		}
-		if inner := part.MultipartReader(); inner != nil {
+		if inner := multipartParts(part); inner != nil {
 			if len(readers) >= maxParsedMIMEDepth {
 				// Not descending leaves this part's body unread; the enclosing reader
 				// drains it while scanning for its own next boundary, so the walk stays

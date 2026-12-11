@@ -74,9 +74,31 @@ func closeRelayTunnels() {
 	}
 }
 
-// directDial is a direct connection; a variable only so tests can make the phone's own path fail.
+// directDial is a direct connection; a variable only so tests can make the phone's own path fail. Once an IPv6 path
+// has stalled (preferIPv4), it tries IPv4 first and still falls back to any family: an IPv6-only network (NAT64 on
+// cellular) has no IPv4 route, and the preference must not cut it off.
 var directDial = func(ctx context.Context, address string, timeout time.Duration) (net.Conn, error) {
-	return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", address)
+	dialer := &net.Dialer{Timeout: timeout}
+	if preferIPv4.Load() {
+		if conn, err := dialer.DialContext(ctx, "tcp4", address); err == nil || ctx.Err() != nil {
+			return conn, err
+		}
+	}
+	return dialer.DialContext(ctx, "tcp", address)
+}
+
+// preferIPv4 is set for the rest of the process once a connection that went out over IPv6 stalled before TLS and
+// the same connection over IPv4 worked.
+var preferIPv4 atomic.Bool
+
+// fallsBackToIPv4 is whether a failed attempt is worth repeating over IPv4: it went out directly (not through the
+// mail proxy or the Mac relay, whose paths are theirs to choose) over IPv6, and the caller has time left.
+func fallsBackToIPv4(ctx context.Context, conn net.Conn) bool {
+	if conn == nil || ctx.Err() != nil || preferIPv4.Load() || mailProxied() || currentRelayRoute() != nil {
+		return false
+	}
+	remote, ok := conn.RemoteAddr().(*net.TCPAddr)
+	return ok && remote.IP.To4() == nil
 }
 
 // MailRelayRouteStatus is what the phone's settings show about its relay route.

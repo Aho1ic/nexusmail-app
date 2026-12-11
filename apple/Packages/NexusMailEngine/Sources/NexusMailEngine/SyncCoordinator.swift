@@ -32,17 +32,28 @@ public actor SyncCoordinator {
     public let profileId: ProfileID
     public let accountId: AccountID
     private let session: any MailEngineSession
+    /// The account's own addresses, lower case: a header whose To holds one of them was addressed to the account
+    /// ("待回复"). Empty when the caller does not know them; then a cached row keeps what it had.
+    private let ownAddresses: Set<String>
 
     public init(
         db: SQLiteDatabase,
         profileId: ProfileID,
         accountId: AccountID,
-        session: any MailEngineSession
+        session: any MailEngineSession,
+        ownAddresses: Set<String> = []
     ) {
         self.db = db
         self.profileId = profileId
         self.accountId = accountId
         self.session = session
+        self.ownAddresses = Set(ownAddresses.map { $0.lowercased() }.filter { !$0.isEmpty })
+    }
+
+    /// Whether the header was addressed to the account (in To, not only copied), when the addresses are known.
+    func addressedToAccount(_ header: MessageHeaderDTO) -> Bool? {
+        guard !ownAddresses.isEmpty else { return nil }
+        return header.to.contains { ownAddresses.contains($0.lowercased()) }
     }
 
     /// Executes incremental sync for a folder, strictly handling UIDVALIDITY changes.
@@ -113,7 +124,7 @@ public actor SyncCoordinator {
         try Task.checkCancellation()
         let addedCount = try store(remoteHeaders, folderId: folderId)
         try extendPaging(to: remoteHeaders, folderId: folderId)
-        let removedCount = try removeExpunged(remoteHeaders, limit: Self.firstScreenLimit, folderId: folderId)
+        let removedCount = try await removeExpunged(remoteHeaders, limit: Self.firstScreenLimit, folderName: folderName, folderId: folderId)
         var summary = SyncSummary(folder: folderName, messagesAdded: addedCount, uidvalidityReset: uidvalidityReset, uidValidity: serverUIDValidity, headers: remoteHeaders)
         summary.messagesRemoved = removedCount
         return summary
@@ -134,13 +145,30 @@ public actor SyncCoordinator {
 
     /// Takes the messages the server no longer has out of the cache (see `expunged`), with their search rows; their
     /// attachments and places in the user's own folders go with them (foreign keys). Returns how many.
-    private func removeExpunged(_ remoteHeaders: [MessageHeaderDTO], limit: Int, folderId: String) throws -> Int {
+    ///
+    /// The window alone is not proof. A server that answers the window's SEARCH with only part of the range, or drops
+    /// some FETCH answers, makes a short window look like the whole folder, and every cached message outside it would
+    /// go (other clients lost whole inboxes that way). So the candidates are asked for again by UID, a separate
+    /// command the server answers only for messages it has, and only those it does not return leave the cache. When
+    /// that check cannot be made, nothing leaves this round; the next sync tries again.
+    private func removeExpunged(
+        _ remoteHeaders: [MessageHeaderDTO], limit: Int, folderName: String, folderId: String
+    ) async throws -> Int {
         let rows = try db.query(sql: "SELECT id, uid FROM messages WHERE folder_id = ?;", bindings: [folderId])
         var ids: [UInt32: String] = [:]
         for row in rows {
             if let id = row["id"] as? String, let uid = UInt32(exactly: row["uid"] as? Int64 ?? -1) { ids[uid] = id }
         }
-        let gone = Self.expunged(cached: Array(ids.keys), window: remoteHeaders.map(\.uid), limit: limit)
+        let candidates = Self.expunged(cached: Array(ids.keys), window: remoteHeaders.map(\.uid), limit: limit)
+        guard !candidates.isEmpty else { return 0 }
+        let gone: Set<UInt32>
+        do {
+            gone = try await confirmedGone(candidates, folder: folderName)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return 0
+        }
         guard !gone.isEmpty else { return 0 }
         try db.transaction {
             for uid in gone {
@@ -150,6 +178,77 @@ public actor SyncCoordinator {
             }
         }
         return gone.count
+    }
+
+    /// What checking a folder's cache against the server found.
+    public struct CachedMailCheck: Sendable, Hashable {
+        /// Cached messages asked for again.
+        public var checked = 0
+        /// Of those, the ones the server no longer has, taken out of the cache.
+        public var removed = 0
+
+        public init(checked: Int = 0, removed: Int = 0) {
+            self.checked = checked
+            self.removed = removed
+        }
+    }
+
+    /// "重新同步这个邮箱" for one folder: the newest page first, as any sync, then every cached message asked for
+    /// again by UID. Those the server returns get its read and star flags; those it does not return have been deleted
+    /// or moved elsewhere and leave the cache. Mail older than the window is otherwise never looked at again, so this
+    /// is where its flags and deletions catch up.
+    ///
+    /// Only mail the server no longer has is removed, so the user's own folders and to-dos keep every message that
+    /// still exists (deleting and fetching again would have dropped them: they hang on the message's local id). The
+    /// newest window was read a moment before; a fetch that does not return all of it is not to be trusted, and then,
+    /// as with an empty window, nothing is removed.
+    public func checkCachedMail(folderName: String) async throws -> CachedMailCheck {
+        let window = Set(try await syncFolder(folderName: folderName).headers.map(\.uid))
+        guard let folderId = try db.query(sql: """
+            SELECT id FROM folders WHERE profile_id = ? AND account_id = ? AND remote_folder = ?;
+            """, bindings: [profileId.rawValue, accountId.rawValue, folderName]).first?["id"] as? String else {
+            return CachedMailCheck()
+        }
+        var ids: [UInt32: String] = [:]
+        for row in try db.query(sql: "SELECT id, uid FROM messages WHERE folder_id = ?;", bindings: [folderId]) {
+            if let id = row["id"] as? String, let uid = UInt32(exactly: row["uid"] as? Int64 ?? -1) { ids[uid] = id }
+        }
+        guard !ids.isEmpty else { return CachedMailCheck() }
+        var present: [MessageHeaderDTO] = []
+        let sorted = ids.keys.sorted()
+        for start in stride(from: 0, to: sorted.count, by: Self.confirmBatch) {
+            present += try await session.fetchBatch(folder: folderName, uids: Array(sorted[start..<min(start + Self.confirmBatch, sorted.count)]))
+            try Task.checkCancellation()
+        }
+        let returned = Set(present.map(\.uid))
+        let trusted = !window.isEmpty && window.isSubset(of: returned)
+        let gone = trusted ? Set(ids.keys).subtracting(returned) : []
+        _ = try store(present.filter { ids[$0.uid] != nil }, folderId: folderId)
+        if !gone.isEmpty {
+            try db.transaction {
+                for uid in gone {
+                    guard let id = ids[uid] else { continue }
+                    try db.executeStatement(sql: "DELETE FROM messages_fts WHERE message_id = ?;", bindings: [id])
+                    try db.executeStatement(sql: "DELETE FROM messages WHERE id = ?;", bindings: [id])
+                }
+            }
+        }
+        return CachedMailCheck(checked: ids.count, removed: gone.count)
+    }
+
+    /// How many UIDs one confirming fetch asks for.
+    static let confirmBatch = 200
+
+    /// The candidates the server does not return when asked for them by UID.
+    private func confirmedGone(_ candidates: Set<UInt32>, folder: String) async throws -> Set<UInt32> {
+        var gone = candidates
+        let sorted = candidates.sorted()
+        for start in stride(from: 0, to: sorted.count, by: Self.confirmBatch) {
+            let chunk = Array(sorted[start..<min(start + Self.confirmBatch, sorted.count)])
+            let present = try await session.fetchBatch(folder: folder, uids: chunk)
+            gone.subtract(present.map(\.uid))
+        }
+        return gone
     }
 
     /// Records how far back this folder has been read page by page. The oldest cached UID does not say that: server
@@ -235,19 +334,30 @@ public actor SyncCoordinator {
                     bindings: [folderId, Int64(hdr.uid)]
                 )
                 // Repeated first-screen reads must retain the message's stable ID
-                // and its FTS row rather than insert an orphan under a fresh UUID.
+                // and its FTS row rather than insert an orphan under a fresh UUID. The reply headers fill rows
+                // cached before they were kept; \Answered only ever turns on here, since a reply sent from this
+                // device marks the row answered without writing the flag to the server.
+                let toMe = addressedToAccount(hdr)
                 if !existing.isEmpty {
                     try db.executeStatement(sql: """
-                        UPDATE messages SET is_read = ?, is_starred = ?, revision = revision + 1
+                        UPDATE messages SET is_read = ?, is_starred = ?, revision = revision + 1,
+                            header_message_id = CASE WHEN header_message_id = '' THEN ? ELSE header_message_id END,
+                            in_reply_to = CASE WHEN in_reply_to = '' THEN ? ELSE in_reply_to END,
+                            to_me = CASE WHEN ? THEN ? ELSE to_me END,
+                            is_answered = CASE WHEN ? THEN 1 ELSE is_answered END,
+                            is_bulk = ?
                         WHERE folder_id = ? AND uid = ?;
                         """, bindings: [hdr.flags.contains(where: { $0.lowercased() == "\\seen" }),
-                                         hdr.flags.contains(where: { $0.lowercased() == "\\flagged" }), folderId, Int64(hdr.uid)])
+                                         hdr.flags.contains(where: { $0.lowercased() == "\\flagged" }),
+                                         hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe != nil, toMe == true,
+                                         hdr.isAnswered, hdr.isBulk, folderId, Int64(hdr.uid)])
                     continue
                 }
                 let msgId = UUID().uuidString.lowercased()
                 let insertMsg = """
-                    INSERT INTO messages (id, profile_id, account_id, folder_id, uid, from_addr, subject, snippet, received_at_ms, is_read, is_starred, has_attachments)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                    INSERT INTO messages (id, profile_id, account_id, folder_id, uid, from_addr, subject, snippet, received_at_ms, is_read, is_starred, has_attachments,
+                                          header_message_id, in_reply_to, to_me, is_answered, is_bulk)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(folder_id, uid) DO NOTHING;
                 """
                 try db.executeStatement(
@@ -263,7 +373,8 @@ public actor SyncCoordinator {
                         hdr.dateMs,
                         hdr.flags.contains(where: { $0.lowercased() == "\\seen" }),
                         hdr.flags.contains(where: { $0.lowercased() == "\\flagged" }),
-                        hdr.hasAttachments
+                        hdr.hasAttachments,
+                        hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe == true, hdr.isAnswered, hdr.isBulk
                     ]
                 )
 
