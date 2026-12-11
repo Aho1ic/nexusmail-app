@@ -36,6 +36,7 @@ import (
 	"math"
 	"mime"
 	"net"
+	netmail "net/mail"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -47,6 +48,7 @@ import (
 
 	"nexusmail/internal/mail"
 	"nexusmail/internal/provider/auth"
+	"nexusmail/internal/version"
 
 	goimap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -215,6 +217,16 @@ type MessageInfo struct {
 	// HasAttachments is a guess from the top-level Content-Type (multipart/mixed). The parsed body is the exact
 	// answer; the client replaces this guess with it once the body is fetched.
 	HasAttachments bool `json:"hasAttachments"`
+	// IsAnswered is the \Answered flag: replied to, here or in another client.
+	IsAnswered bool `json:"isAnswered"`
+	// IsBulk marks list or machine mail (mail.Header.Bulk).
+	IsBulk bool `json:"isBulk"`
+	// InReplyTo is the first In-Reply-To message ID, angle brackets included, as MessageID.
+	InReplyTo string `json:"inReplyTo,omitempty"`
+	// To and Cc are the recipients' addresses, lower case, without names: enough to tell mail addressed to the
+	// reader from mail they were copied on.
+	To []string `json:"to,omitempty"`
+	Cc []string `json:"cc,omitempty"`
 }
 
 // ParsedMessage is the MIME parse result for one message. Address headers are
@@ -374,10 +386,28 @@ func dialIMAP(
 		options.TLSConfig.RootCAs = pool
 	}
 	address := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
+	client, guard, conn, err := connectIMAP(ctx, cfg, password, options, address, stall)
+	if err != nil && fallsBackToIPv4(ctx, conn) {
+		// The IPv6 path took the connection and then stalled before the server spoke TLS (a broken PMTU or filtered
+		// ICMPv6 path: the OS's Happy Eyeballs only races the TCP connect, which succeeded). The same server over
+		// IPv4 usually answers at once, and later connections, SMTP's included, go there first.
+		preferIPv4.Store(true)
+		if retried, retryGuard, _, retryErr := connectIMAP(ctx, cfg, password, options, address, stall); retryErr == nil {
+			return retried, retryGuard, nil
+		}
+	}
+	return client, guard, err
+}
+
+// connectIMAP is one connection attempt: connect, TLS (implicit or STARTTLS), login. It returns the connection it
+// used even when the attempt failed, so the caller can tell which address family stalled.
+func connectIMAP(
+	ctx context.Context, cfg ConnectConfig, password string, options *imapclient.Options, address string, stall time.Duration,
+) (*imapclient.Client, *stallGuard, net.Conn, error) {
 	if cfg.TLSMode == "starttls" {
 		conn, err := mailDial(ctx, address, tcpConnectTimeout)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		guard := newStallGuard(conn, min(stall, handshakeStall))
 		// The greeting, STARTTLS and authentication all happen inside go-imap,
@@ -387,48 +417,56 @@ func dialIMAP(
 		client, err := imapclient.NewStartTLS(guard, options)
 		if err != nil {
 			_ = conn.Close()
-			return nil, nil, err
+			return nil, nil, conn, err
 		}
 		if err := authenticate(client, cfg, password); err != nil {
 			_ = client.Close()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		guard.releaseWatch()
 		if err := ctx.Err(); err != nil {
 			_ = client.Close()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		guard.setWindow(stall)
-		return client, guard, nil
+		return client, guard, conn, nil
 	}
 	conn, err := mailDial(ctx, address, tcpConnectTimeout)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	guard := newStallGuard(conn, min(stall, handshakeStall))
 	secure := tlsClient(guard, options.TLSConfig)
 	if err := secure.HandshakeContext(ctx); err != nil {
 		_ = conn.Close()
-		return nil, nil, err
+		return nil, nil, conn, err
 	}
 	guard.watch(ctx)
 	client := imapclient.New(secure, options)
 	if err := authenticate(client, cfg, password); err != nil {
 		_ = client.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	guard.releaseWatch()
 	// A cancellation that landed between the last read and releaseWatch has
 	// already poisoned the guard; such a connection is not handed out.
 	if err := ctx.Err(); err != nil {
 		_ = client.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	guard.setWindow(stall)
-	return client, guard, nil
+	return client, guard, conn, nil
 }
 
 func authenticate(client *imapclient.Client, cfg ConnectConfig, password string) error {
+	if err := login(client, cfg, password); err != nil {
+		return err
+	}
+	identify(client)
+	return nil
+}
+
+func login(client *imapclient.Client, cfg ConnectConfig, password string) error {
 	username := cfg.Username
 	if cfg.usesOAuth() {
 		return client.Authenticate(&auth.XOAUTH2{Username: username, AccessToken: password})
@@ -437,6 +475,21 @@ func authenticate(client *imapclient.Client, cfg ConnectConfig, password string)
 		return client.Authenticate(plainAuth(username, password))
 	}
 	return client.Login(username, password).Wait()
+}
+
+// identify sends the RFC 2971 ID after login, as the server and the watcher do (internal/provider/imap/conn.go):
+// NetEase 163 and 126 refuse SELECT with "Unsafe Login" from a client that has not identified itself, and the
+// Chinese providers throttle anonymous clients harder. Only to a server that advertises ID, and a refusal is not
+// fatal: a provider that does not care loses one round trip, and SELECT reports any real failure.
+func identify(client *imapclient.Client) {
+	if !client.Caps().Has(goimap.CapID) {
+		return
+	}
+	data := &goimap.IDData{Name: "NexusMail", Vendor: "NexusMail"}
+	if version.Value != "dev" {
+		data.Version = version.Value
+	}
+	_, _ = client.ID(data).Wait()
 }
 
 // Close releases the connection. It is idempotent and safe to call from any
@@ -783,6 +836,9 @@ func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID) (string, e
 			if flag == goimap.FlagFlagged {
 				info.IsStarred = true
 			}
+			if flag == goimap.FlagAnswered {
+				info.IsAnswered = true
+			}
 		}
 		if raw != nil {
 			header := mail.ParseHeader(raw)
@@ -794,6 +850,12 @@ func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID) (string, e
 			if header.MessageID != "" {
 				info.MessageID = "<" + header.MessageID + ">"
 			}
+			if len(header.InReplyTo) > 0 && header.InReplyTo[0] != "" {
+				info.InReplyTo = "<" + header.InReplyTo[0] + ">"
+			}
+			info.To = lowerAddresses(header.To)
+			info.Cc = lowerAddresses(header.CC)
+			info.IsBulk = header.Bulk
 			if len(header.From) > 0 {
 				// Rendered here rather than with net/mail's String, which would
 				// RFC 2047-encode a non-ASCII name; the JSON shape matches the
@@ -819,6 +881,19 @@ func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID) (string, e
 		return "", newError(CodeInternal, err.Error())
 	}
 	return string(encoded), nil
+}
+
+func lowerAddresses(list []*netmail.Address) []string {
+	out := make([]string, 0, len(list))
+	for _, address := range list {
+		if address != nil && address.Address != "" {
+			out = append(out, strings.ToLower(address.Address))
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // attachmentHint reads a header block holding the Content-Type field: multipart/mixed is how mail with attachments is

@@ -1,0 +1,175 @@
+openapi: 3.1.0
+info:
+  title: NexusMail AI API v1
+  version: 1.0.0
+  description: >-
+    The official AI relay (cmd/ai). A signed-in official account uses its daily allowance (free 3, Pro 15, shared by
+    every AI feature its plan includes) for one feature request at a time. The relay forwards the text to an upstream
+    model and stores and logs none of it; the allowance is the control plane's. An upstream failure gives the unit
+    back. Every response carries `Cache-Control: no-store` and a relay-made `X-Request-Id`.
+servers:
+  - url: /api/ai
+security:
+  - bearerAuth: []
+paths:
+  /v1/service-info:
+    get:
+      summary: Which AI features are offered
+      description: >-
+        No authentication. The app sends its App Store region; features are closed in regions where AI is not offered
+        (China until the AIGC filing). The region is the app's own report, so this is a product switch.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Storefront'
+      responses:
+        '200':
+          description: The features and whether each is offered
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [features]
+                properties:
+                  features:
+                    type: object
+                    required: [translate, assistant]
+                    properties:
+                      translate: { $ref: '#/components/schemas/FeatureState' }
+                      assistant: { $ref: '#/components/schemas/FeatureState' }
+  /v1/account/usage:
+    get:
+      summary: The caller's allowance today
+      responses:
+        '200':
+          description: The allowance
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Quota' }
+        '401': { $ref: '#/components/responses/SignInRequired' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/translate:
+    post:
+      summary: Translate the pieces of one message
+      description: >-
+        One request is one message and one unit of the allowance. The pieces are the text between the message's tags
+        (and its subject), in reading order; the answer is aligned with them, an empty string where a piece could not
+        be translated (the app keeps the original). Nothing is charged for a request refused before it reaches a model,
+        or for one no model could answer.
+      parameters:
+        - $ref: '#/components/parameters/Storefront'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [target, pieces]
+              properties:
+                target:
+                  type: string
+                  description: BCP 47 tag of the language to translate into.
+                  pattern: '^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$'
+                  examples: [zh-Hans]
+                pieces:
+                  type: array
+                  minItems: 1
+                  maxItems: 800
+                  description: At most 4 000 characters each and 20 000 in all.
+                  items: { type: string, maxLength: 4000 }
+      responses:
+        '200':
+          description: The translated pieces
+          headers:
+            X-NexusMail-Quota-Remaining:
+              description: Units left today after this request.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pieces, translated, quota]
+                properties:
+                  pieces:
+                    type: array
+                    items: { type: string }
+                  translated: { type: integer, description: How many pieces came back translated. }
+                  quota: { $ref: '#/components/schemas/Quota' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/SignInRequired' }
+        '403':
+          description: '`feature_not_in_plan`, with `details.quota`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429':
+          description: >-
+            `quota_exceeded` (with `details.quota`, whose `reset_at_ms` says when the allowance comes back) or
+            `rate_limited` (with `Retry-After`; ten requests a minute and two at once per account).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '451':
+          description: '`region_unavailable`: the feature is not offered in the app''s region.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503':
+          description: '`upstream_exhausted` (no model can answer; not charged), `busy` or `service_unavailable`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: The control plane's access token for the official account.
+  parameters:
+    Storefront:
+      name: X-NexusMail-Storefront
+      in: header
+      required: false
+      description: The app's App Store region, ISO 3166-1 alpha-3.
+      schema: { type: string, pattern: '^[A-Z]{3}$' }
+  responses:
+    SignInRequired:
+      description: '`sign_in_required`: no valid official account token.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Error:
+      description: An error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    FeatureState:
+      type: object
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+    Quota:
+      type: object
+      required: [day, used, limit, reset_at_ms, features]
+      properties:
+        day: { type: string, description: 'The UTC+8 day, YYYY-MM-DD.' }
+        used: { type: integer }
+        limit: { type: integer }
+        reset_at_ms: { type: integer, format: int64, description: When the next day starts, UTC Unix milliseconds. }
+        features:
+          type: array
+          items: { type: string, enum: [translate, assistant] }
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id, details]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details: { type: object }

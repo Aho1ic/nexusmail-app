@@ -92,3 +92,70 @@ func TestFetchHeadersReadsRawHeaderNotEnvelope(t *testing.T) {
 		t.Error("DateMs is zero")
 	}
 }
+
+// The list fetch carries what the "待回复" view and reply tracking need: who the mail was addressed to, what it
+// replies to, whether it was answered, and whether it came from a list or a machine.
+func TestFetchHeadersCarriesRecipientsReplyAndBulk(t *testing.T) {
+	cert := loopbackCertificate(t)
+	trustLoopbackCertificate(t, cert)
+	backend := imapmemserver.New()
+	user := imapmemserver.NewUser("user", "secret")
+	_ = user.Create("INBOX", nil)
+	personal := "From: Ann <ann@example.test>\r\n" +
+		"To: Me <ME@example.test>, other@example.test\r\n" +
+		"Cc: copy@example.test\r\n" +
+		"Subject: Re: plan\r\n" +
+		"In-Reply-To: <sent-1@nexusmail.local> <older@example.test>\r\n" +
+		"Message-Id: <reply-1@example.test>\r\n\r\nhello\r\n"
+	news := "From: News <news@example.test>\r\nTo: me@example.test\r\nSubject: Weekly\r\n" +
+		"List-Unsubscribe: <mailto:leave@example.test>\r\nMessage-Id: <n1@example.test>\r\n\r\nbody\r\n"
+	if _, err := user.Append("INBOX", bytes.NewReader([]byte(personal)), &goimap.AppendOptions{Flags: []goimap.Flag{goimap.FlagAnswered}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := user.Append("INBOX", bytes.NewReader([]byte(news)), &goimap.AppendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backend.AddUser(user)
+	server := imapserver.New(&imapserver.Options{
+		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			return backend.NewSession(), nil, nil
+		},
+		Caps: goimap.CapSet{goimap.CapIMAP4rev1: {}}, InsecureAuth: true,
+	})
+	listener, err := tls.Listen("tcp", "localhost:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close(); _ = listener.Close() })
+	session, err := Dial(&ConnectConfig{Host: "localhost", Port: listener.Addr().(*net.TCPAddr).Port, Username: "user", TLSMode: "implicit"}, "secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	data, err := session.FetchHeadersJSON("INBOX", "[1,2]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []MessageInfo
+	if err := json.Unmarshal([]byte(data), &rows); err != nil || len(rows) != 2 {
+		t.Fatalf("rows = %s (%v)", data, err)
+	}
+	reply, list := rows[0], rows[1]
+	if reply.UID != 1 {
+		reply, list = list, reply
+	}
+	if !reply.IsAnswered || reply.IsBulk {
+		t.Errorf("reply answered=%v bulk=%v", reply.IsAnswered, reply.IsBulk)
+	}
+	if reply.InReplyTo != "<sent-1@nexusmail.local>" {
+		t.Errorf("InReplyTo = %q", reply.InReplyTo)
+	}
+	if len(reply.To) != 2 || reply.To[0] != "me@example.test" || len(reply.Cc) != 1 || reply.Cc[0] != "copy@example.test" {
+		t.Errorf("To = %v, Cc = %v", reply.To, reply.Cc)
+	}
+	if list.IsAnswered || !list.IsBulk || list.InReplyTo != "" {
+		t.Errorf("list answered=%v bulk=%v inReplyTo=%q", list.IsAnswered, list.IsBulk, list.InReplyTo)
+	}
+}

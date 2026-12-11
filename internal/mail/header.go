@@ -38,6 +38,9 @@ type Header struct {
 	BCC       []*mail.Address
 	MessageID string
 	InReplyTo []string
+	// Bulk marks mail sent to a list or by a machine rather than written to the reader: it carries List-Id or
+	// List-Unsubscribe, Precedence bulk/list/junk, or Auto-Submitted other than "no" (RFC 2369, 2919, 3834).
+	Bulk bool
 }
 
 // ParseHeader reads a raw header block. It never fails: a field that does not
@@ -60,11 +63,24 @@ func ParseHeader(raw []byte) Header {
 		BCC:       lenientAddressList(fields.Get("Bcc")),
 		MessageID: firstMsgID(fields.Get("Message-Id")),
 		InReplyTo: msgIDList(fields.Get("In-Reply-To")),
+		Bulk:      isBulk(fields),
 	}
 	if date, err := mail.ParseDate(strings.TrimSpace(fields.Get("Date"))); err == nil {
 		result.Date = date
 	}
 	return result
+}
+
+func isBulk(fields textproto.Header) bool {
+	if fields.Has("List-Id") || fields.Has("List-Unsubscribe") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(fields.Get("Precedence"))) {
+	case "bulk", "list", "junk":
+		return true
+	}
+	submitted := strings.ToLower(strings.TrimSpace(fields.Get("Auto-Submitted")))
+	return submitted != "" && submitted != "no"
 }
 
 // lenientAddressList parses an address header, falling back to one address at

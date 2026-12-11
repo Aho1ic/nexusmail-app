@@ -253,6 +253,80 @@ public struct MigrationRunner: Sendable {
                 "ALTER TABLE folders ADD COLUMN paged_to_uid INTEGER NOT NULL DEFAULT 0;",
                 "UPDATE folders SET paged_to_uid = COALESCE((SELECT MIN(uid) FROM messages WHERE folder_id = folders.id), 0);"
             ]
+        ),
+        // Things to do that the user took from a message. Local only; they go with their mailbox, and stay when the
+        // message leaves the cache.
+        Migration(
+            version: 14,
+            name: "mail_todos",
+            upSQL: [
+                """
+                CREATE TABLE mail_todos (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                    title TEXT NOT NULL,
+                    due_at_ms INTEGER,
+                    done_at_ms INTEGER,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """,
+                "CREATE INDEX idx_mail_todos_message ON mail_todos(message_id);"
+            ]
+        ),
+        // "稍后提醒": mail put away until a time, when it comes back to the inbox unread. Local only; a snooze goes with
+        // its message when the message leaves the cache.
+        Migration(
+            version: 15,
+            name: "mail_snoozes",
+            upSQL: [
+                """
+                CREATE TABLE mail_snoozes (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    until_ms INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """,
+                "CREATE INDEX idx_mail_snoozes_until ON mail_snoozes(until_ms);"
+            ]
+        ),
+        // What "待回复" and reply tracking need from each header: its Message-ID and the one it answers, whether it
+        // was addressed to the account (To, not a copy), answered (\Answered or sent from here), or list/machine mail.
+        // Rows cached before this read as unknown (not addressed to the account) until the sync refreshes them.
+        Migration(
+            version: 16,
+            name: "message_reply_headers",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN header_message_id TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE messages ADD COLUMN in_reply_to TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE messages ADD COLUMN to_me INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE messages ADD COLUMN is_answered INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE messages ADD COLUMN is_bulk INTEGER NOT NULL DEFAULT 0;",
+                "CREATE INDEX idx_messages_header_message_id ON messages(header_message_id);",
+                "CREATE INDEX idx_messages_in_reply_to ON messages(in_reply_to);"
+            ]
+        ),
+        // "没人回复就提醒我": a sent message to follow up on. The reminder is set when the provider accepts it and
+        // stands until mail answering its Message-ID arrives. Local only, by the outbox record it was sent from.
+        Migration(
+            version: 17,
+            name: "mail_followups",
+            upSQL: [
+                """
+                CREATE TABLE mail_followups (
+                    draft_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL,
+                    subject TEXT NOT NULL DEFAULT '',
+                    recipients TEXT NOT NULL DEFAULT '',
+                    days INTEGER NOT NULL,
+                    sent_at_ms INTEGER,
+                    remind_at_ms INTEGER
+                );
+                """,
+                "CREATE INDEX idx_mail_followups_message ON mail_followups(message_id);"
+            ]
         )
     ]
 

@@ -515,6 +515,11 @@ private struct BridgeMessage: Decodable {
     let isRead: Bool?
     let isStarred: Bool?
     let hasAttachments: Bool?
+    let isAnswered: Bool?
+    let isBulk: Bool?
+    let inReplyTo: String?
+    let to: [String]?
+    let cc: [String]?
 
     var dto: MessageHeaderDTO {
         MessageHeaderDTO(
@@ -523,9 +528,12 @@ private struct BridgeMessage: Decodable {
             from: from,
             subject: subject,
             dateMs: dateMs,
-            flags: (isRead == true ? ["\\Seen"] : []) + (isStarred == true ? ["\\Flagged"] : []),
+            flags: (isRead == true ? ["\\Seen"] : []) + (isStarred == true ? ["\\Flagged"] : [])
+                + (isAnswered == true ? ["\\Answered"] : []),
             sizeBytes: sizeBytes,
-            hasAttachments: hasAttachments == true
+            hasAttachments: hasAttachments == true,
+            inReplyTo: inReplyTo.flatMap { $0.isEmpty ? nil : $0 },
+            to: to ?? [], cc: cc ?? [], isBulk: isBulk == true
         )
     }
 }

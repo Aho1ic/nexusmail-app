@@ -61,6 +61,13 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
     public let sizeBytes: Int64
     /// A guess from the top-level Content-Type (multipart/mixed); the parsed body replaces it once fetched.
     public let hasAttachments: Bool
+    /// The first `In-Reply-To` message ID, angle brackets included: what this message answers.
+    public let inReplyTo: String?
+    /// The recipients' addresses, lower case: enough to tell mail addressed to the reader from a copy.
+    public let to: [String]
+    public let cc: [String]
+    /// Sent to a list or by a machine (List-Id, List-Unsubscribe, Precedence, Auto-Submitted).
+    public let isBulk: Bool
 
     public init(
         uid: UInt32,
@@ -70,7 +77,11 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
         dateMs: Int64,
         flags: [String] = [],
         sizeBytes: Int64 = 0,
-        hasAttachments: Bool = false
+        hasAttachments: Bool = false,
+        inReplyTo: String? = nil,
+        to: [String] = [],
+        cc: [String] = [],
+        isBulk: Bool = false
     ) {
         self.uid = uid
         self.messageId = messageId
@@ -80,10 +91,14 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
         self.flags = flags
         self.sizeBytes = sizeBytes
         self.hasAttachments = hasAttachments
+        self.inReplyTo = inReplyTo
+        self.to = to
+        self.cc = cc
+        self.isBulk = isBulk
     }
 
     private enum CodingKeys: String, CodingKey {
-        case uid, messageId, from, subject, dateMs, flags, sizeBytes, hasAttachments
+        case uid, messageId, from, subject, dateMs, flags, sizeBytes, hasAttachments, inReplyTo, to, cc, isBulk
     }
 
     /// Headers encoded before the attachment hint existed decode without one.
@@ -97,7 +112,15 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
         flags = try c.decode([String].self, forKey: .flags)
         sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
         hasAttachments = try c.decodeIfPresent(Bool.self, forKey: .hasAttachments) ?? false
+        // Headers encoded before reply tracking decode without these.
+        inReplyTo = try c.decodeIfPresent(String.self, forKey: .inReplyTo)
+        to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
+        cc = try c.decodeIfPresent([String].self, forKey: .cc) ?? []
+        isBulk = try c.decodeIfPresent(Bool.self, forKey: .isBulk) ?? false
     }
+
+    /// Replied to (`\Answered`), here or in another client.
+    public var isAnswered: Bool { flags.contains { $0.caseInsensitiveCompare("\\Answered") == .orderedSame } }
 }
 
 /// One message's parsed body, as returned by the bridge's MIME parser.

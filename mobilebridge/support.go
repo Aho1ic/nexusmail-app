@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	goimap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-sasl"
 )
 
@@ -157,6 +158,18 @@ func classify(err error, ctx context.Context) error {
 		return newError(CodeNetwork, "connection closed unexpectedly")
 	}
 	message := err.Error()
+	// The server's response code says more than its text, which providers phrase as they like: QQ answers a busy
+	// server and a wrong password with the same "Login fail" sentence. RFC 5530 marks the temporary cases, and a
+	// refusal it marks as temporary is not a reason to tell the user their password is wrong.
+	var imapErr *goimap.Error
+	if errors.As(err, &imapErr) {
+		switch imapErr.Code {
+		case goimap.ResponseCodeUnavailable, goimap.ResponseCodeInUse, goimap.ResponseCodeLimit, goimap.ResponseCodeServerBug:
+			return newError(CodeNetwork, message)
+		case goimap.ResponseCodeAuthenticationFailed, goimap.ResponseCodeAuthorizationFailed, goimap.ResponseCodeExpired:
+			return newError(CodeAuthFailed, message)
+		}
+	}
 	lowered := strings.ToLower(message)
 	// TLS is checked BEFORE auth on purpose: "certificate signed by unknown
 	// authority" contains "authority", so a bare "auth" match would tell the
