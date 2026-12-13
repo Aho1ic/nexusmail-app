@@ -15,6 +15,7 @@ import (
 	"nexusmail/internal/domain"
 	mailparser "nexusmail/internal/mail"
 	"nexusmail/internal/ports"
+	messageservice "nexusmail/internal/service/message"
 
 	"github.com/gin-gonic/gin"
 )
@@ -53,6 +54,14 @@ func (s *Server) listMessages(c *gin.Context) {
 		}
 		filter.IsStarred = &value
 	}
+	if raw := c.Query("has_attachments"); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			fail(c, 400, "invalid_filter", "has_attachments must be true or false", nil)
+			return
+		}
+		filter.HasAttachments = &value
+	}
 	filter.Sender = strings.TrimSpace(c.Query("sender"))
 	page, err := s.messages.List(c.Request.Context(), filter)
 	if err != nil {
@@ -83,6 +92,14 @@ func (s *Server) markMessagesRead(c *gin.Context) {
 			return
 		}
 		filter.IsStarred = &value
+	}
+	if raw := c.Query("has_attachments"); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			fail(c, 400, "invalid_filter", "has_attachments must be true or false", nil)
+			return
+		}
+		filter.HasAttachments = &value
 	}
 	result, err := s.messages.MarkRead(c.Request.Context(), filter)
 	if err != nil {
@@ -222,10 +239,12 @@ func (s *Server) patchMessage(c *gin.Context) {
 		return
 	}
 	var input struct {
-		IsRead    *bool `json:"is_read"`
-		IsStarred *bool `json:"is_starred"`
-		Archive   bool  `json:"archive"`
-		Junk      bool  `json:"junk"`
+		IsRead    *bool  `json:"is_read"`
+		IsStarred *bool  `json:"is_starred"`
+		Archive   bool   `json:"archive"`
+		Junk      bool   `json:"junk"`
+		Trash     bool   `json:"trash"`
+		MailboxID *int64 `json:"mailbox_id"`
 	}
 	if err := c.ShouldBindJSON(&input); err != nil {
 		fail(c, 400, "invalid_request", err.Error(), nil)
@@ -233,7 +252,8 @@ func (s *Server) patchMessage(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(s.appCtx, 30*time.Second)
 	defer cancel()
-	message, err := s.messages.Patch(ctx, id, ports.MessagePatch{IsRead: input.IsRead, IsStarred: input.IsStarred}, input.Archive, input.Junk)
+	message, err := s.messages.Patch(ctx, id, ports.MessagePatch{IsRead: input.IsRead, IsStarred: input.IsStarred},
+		messageservice.Relocation{Archive: input.Archive, Junk: input.Junk, Trash: input.Trash, MailboxID: input.MailboxID})
 	if err != nil {
 		writeError(c, err)
 		return

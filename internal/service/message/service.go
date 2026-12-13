@@ -12,6 +12,28 @@ type RemoteMutator interface {
 	SetSeenBulk(context.Context, []int64) ([]int64, error)
 	Archive(context.Context, int64) error
 	MarkJunk(context.Context, int64) error
+	MoveToTrash(context.Context, int64) error
+	MoveToMailbox(ctx context.Context, messageID, mailboxID int64) error
+}
+
+// Relocation says where a patched message goes on the provider. At most one
+// destination may be named; the zero value leaves the message where it is.
+type Relocation struct {
+	Archive bool
+	Junk    bool
+	Trash   bool
+	// MailboxID moves the message into another folder of the same account.
+	MailboxID *int64
+}
+
+func (r Relocation) count() int {
+	n := 0
+	for _, set := range []bool{r.Archive, r.Junk, r.Trash, r.MailboxID != nil} {
+		if set {
+			n++
+		}
+	}
+	return n
 }
 
 // Store is the slice of persistence this service uses. It is declared here rather
@@ -42,12 +64,21 @@ func (s *Service) Get(ctx context.Context, id int64) (domain.Message, []domain.A
 	return s.repo.GetMessage(ctx, id)
 }
 
-func (s *Service) Patch(ctx context.Context, id int64, patch ports.MessagePatch, archive, junk bool) (domain.Message, error) {
-	if patch.IsRead == nil && patch.IsStarred == nil && !archive && !junk {
+func (s *Service) Patch(ctx context.Context, id int64, patch ports.MessagePatch, move Relocation) (domain.Message, error) {
+	moves := move.count()
+	if patch.IsRead == nil && patch.IsStarred == nil && moves == 0 {
 		// Classified so the transport answers 400 with this text. An unclassified
 		// error would be reported as a redacted 500, telling a client that sent
 		// {} nothing about what was wrong with the request.
 		return domain.Message{}, ports.Invalidf("empty message patch")
+	}
+	if moves > 1 {
+		// Each destination is a MOVE on the provider. Running two would file the
+		// message in the first and then fail to find it for the second.
+		return domain.Message{}, ports.Invalidf("archive, junk, trash and mailbox_id are mutually exclusive")
+	}
+	if move.MailboxID != nil && *move.MailboxID <= 0 {
+		return domain.Message{}, ports.Invalidf("mailbox_id must be positive")
 	}
 	existing, _, err := s.repo.GetMessage(ctx, id)
 	if err != nil {
@@ -59,21 +90,33 @@ func (s *Service) Patch(ctx context.Context, id int64, patch ports.MessagePatch,
 	// GET returns 200 — starring your own sent mail failed. There is nothing on the
 	// provider to mutate for this row (the Sent copy the server keeps is a separate
 	// message with its own UID), so the patch is purely local.
-	if s.remote != nil && existing.Direction != "outgoing" {
+	outgoing := existing.Direction == "outgoing"
+	if outgoing && (move.Trash || move.MailboxID != nil) {
+		// Archive stays a quiet local no-op for these rows, as it always was. Trash
+		// and move cannot: the client takes the row out of the list, and with no
+		// provider copy to move it would be back on the next load, which reads as
+		// a delete that did not happen.
+		return domain.Message{}, ports.Invalidf("a local sent copy cannot be moved; move the copy in the Sent folder instead")
+	}
+	if s.remote != nil && !outgoing {
 		if patch.IsRead != nil || patch.IsStarred != nil {
 			if err := s.remote.SetFlags(ctx, id, patch.IsRead, patch.IsStarred); err != nil {
 				return domain.Message{}, err
 			}
 		}
-		if archive {
-			if err := s.remote.Archive(ctx, id); err != nil {
-				return domain.Message{}, err
-			}
+		var moveErr error
+		switch {
+		case move.Archive:
+			moveErr = s.remote.Archive(ctx, id)
+		case move.Junk:
+			moveErr = s.remote.MarkJunk(ctx, id)
+		case move.Trash:
+			moveErr = s.remote.MoveToTrash(ctx, id)
+		case move.MailboxID != nil:
+			moveErr = s.remote.MoveToMailbox(ctx, id, *move.MailboxID)
 		}
-		if junk {
-			if err := s.remote.MarkJunk(ctx, id); err != nil {
-				return domain.Message{}, err
-			}
+		if moveErr != nil {
+			return domain.Message{}, moveErr
 		}
 	}
 	message, err := s.repo.UpdateMessage(ctx, id, patch)

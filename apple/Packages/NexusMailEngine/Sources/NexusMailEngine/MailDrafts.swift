@@ -97,12 +97,16 @@ public struct RemoteDraftContent: Codable, Sendable, Hashable {
     public let references: [String]
     public let rich: String
     public let attachments: [Attachment]
+    /// The bare address the draft is from; empty when it had none (or an older engine did not say).
+    public let from: String
 
     public init(
-        messageId: String, to: String = "", cc: String = "", bcc: String = "", subject: String = "", text: String = "",
-        html: String = "", inReplyTo: String = "", references: [String] = [], rich: String = "", attachments: [Attachment] = []
+        messageId: String, from: String = "", to: String = "", cc: String = "", bcc: String = "", subject: String = "",
+        text: String = "", html: String = "", inReplyTo: String = "", references: [String] = [], rich: String = "",
+        attachments: [Attachment] = []
     ) {
         self.messageId = messageId
+        self.from = from
         self.to = to
         self.cc = cc
         self.bcc = bcc

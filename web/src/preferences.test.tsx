@@ -39,9 +39,22 @@ describe('preferences storage', () => {
       autoLoadRemoteImages: true, keyboardShortcuts: false,
       stackBySender: true, stackConsecutive: false,
       accountColors: { '3': '#5E87B0' },
+      signatures: { '3': 'Ada\n工程部' }, accountTags: { '3': '工作' },
     }
     savePreferences(stored)
     expect(loadPreferences()).toEqual({ ...stored, accountColors: { '3': '#5e87b0' } })
+  })
+
+  it('drops non-text signatures and tags and cuts them to their limits', () => {
+    localStorage.setItem(storageKey, JSON.stringify({
+      signatures: { '1': 'x'.repeat(5000), '2': 42, '3': '   ' },
+      accountTags: { '1': '一二三四五六七八九十', '2': ['work'] },
+    }))
+    const loaded = loadPreferences()
+    expect(loaded.signatures['1']).toHaveLength(4096)
+    expect(loaded.signatures).not.toHaveProperty('2')
+    expect(loaded.signatures).not.toHaveProperty('3')
+    expect(loaded.accountTags).toEqual({ '1': '一二三四五六七八' })
   })
 
   it('keeps only well-formed colour overrides', () => {

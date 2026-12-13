@@ -37,6 +37,10 @@ type submissionSMTPBackend struct {
 	quitEntered   chan struct{}
 	holdQuit      <-chan struct{}
 	quitOnce      sync.Once
+
+	// oauth makes the server offer only XOAUTH2 (accepting the token "secret"); xoauth2 is the last exchange.
+	oauth   bool
+	xoauth2 *xoauth2Server
 }
 
 func (b *submissionSMTPBackend) NewSession(conn *gosmtp.Conn) (gosmtp.Session, error) {
@@ -62,6 +66,9 @@ func (s *submissionSMTPSession) AuthMechanisms() []string {
 	if s.backend.plainOnly {
 		return []string{"PLAIN"}
 	}
+	if s.backend.oauth {
+		return []string{"XOAUTH2"}
+	}
 	return []string{"LOGIN"}
 }
 func (s *submissionSMTPSession) Auth(mechanism string) (sasl.Server, error) {
@@ -73,6 +80,18 @@ func (s *submissionSMTPSession) Auth(mechanism string) (sasl.Server, error) {
 	}
 	if mechanism == "PLAIN" {
 		return sasl.NewPlainServer(func(_, _, _ string) error { return nil }), nil
+	}
+	if mechanism == "XOAUTH2" {
+		server := &xoauth2Server{check: func(user, token string) error {
+			if user == "sender@example.test" && token == "secret" {
+				return nil
+			}
+			return &gosmtp.SMTPError{Code: 535, Message: "bad token"}
+		}}
+		s.backend.mu.Lock()
+		s.backend.xoauth2 = server
+		s.backend.mu.Unlock()
+		return server, nil
 	}
 	return &submissionLoginServer{}, nil
 }
@@ -211,6 +230,25 @@ func TestSubmitSendsFromTheAccountAddressWhenTheLoginDiffers(t *testing.T) {
 	defer backend.mu.Unlock()
 	if !bytes.Contains(backend.received, []byte("From: <person@example.test>")) || bytes.Contains(backend.received, []byte("login-name")) {
 		t.Fatalf("From was not the account address:\n%s", backend.received)
+	}
+}
+
+func TestSubmitLogsInWithXOAUTH2InTheFormTheConfigurationAsks(t *testing.T) {
+	for _, twoStep := range []bool{false, true} {
+		backend := &submissionSMTPBackend{oauth: true}
+		smtp := submissionSMTP(t, backend, "starttls")
+		smtp.AuthType, smtp.TwoStepXOAUTH2 = "oauth2", twoStep
+		result, _ := submitFixture(t, smtp, nil, true, outgoingFixture(), nil)
+		if result.Outcome != "sent" {
+			t.Fatalf("two-step %v: outcome = %+v", twoStep, result)
+		}
+		backend.mu.Lock()
+		// The server asks with an empty 334 only when the AUTH line carried no response.
+		asked := backend.xoauth2 != nil && backend.xoauth2.sent
+		backend.mu.Unlock()
+		if asked != twoStep {
+			t.Errorf("two-step %v: the server had to ask for the response: %v", twoStep, asked)
+		}
 	}
 }
 

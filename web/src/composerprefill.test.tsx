@@ -83,8 +83,11 @@ describe('composer prefill', () => {
     // The display name is stripped; only the address is usable as a recipient.
     expect(field('收件人').value).toBe('ada@example.com')
     expect(field('主题').value).toBe('Re: 发布计划')
-    // The quoted original is the snippet, which is all a feed row carries.
-    expect(screen.getByPlaceholderText('写点什么…')).toHaveValue('\n\n--- 原邮件 ---\n周五之前给我答复')
+    // Without a loaded body the quote falls back to the snippet, which is all a
+    // feed row carries. Every quoted line is marked, header included.
+    const body = (screen.getByPlaceholderText('写点什么…') as HTMLTextAreaElement).value
+    expect(body.startsWith('\n\n> 在 ')).toBe(true)
+    expect(body).toContain('Ada Lovelace 写道：\n> 周五之前给我答复')
     expect(sendButton()).toBeEnabled()
   })
 
@@ -558,5 +561,89 @@ describe('composer autosave feedback', () => {
 
     expect(calls.filter(call => call.url === '/api/v1/drafts' && call.method === 'POST')).toHaveLength(1)
     expect(calls.filter(call => call.method === 'PATCH')).toHaveLength(0)
+  })
+
+  it('quotes the loaded body and threads the reply through source_message_id', async () => {
+    const calls = stubAPI(call => call.method === 'POST' && call.url === '/api/v1/drafts'
+      ? json(draft({ id: 903, revision: 1 }), 201)
+      : json({ id: 903, status: 'queued' }, 202))
+    open({ replyTo: message({ body_text: '第一行\n第二行' }) })
+    expect((screen.getByPlaceholderText('写点什么…') as HTMLTextAreaElement).value).toContain('> 第一行\n> 第二行')
+    fireEvent.click(sendButton())
+    await waitFor(() => expect(calls.some(call => call.url.endsWith('/send'))).toBe(true))
+    const created = calls.find(call => call.method === 'POST' && call.url === '/api/v1/drafts')
+    expect(JSON.parse(created!.body!).source_message_id).toBe(9)
+  })
+
+  it('replies to all recipients except the user, without duplicates', () => {
+    open({
+      mode: 'replyAll',
+      replyTo: message({ from: '["Ada <ada@example.com>"]', to: '["me@qq.com","bob@example.com","ADA@example.com"]', cc: '["carol@example.com","bob@example.com"]' }),
+    })
+    expect(field('收件人').value).toBe('ada@example.com, bob@example.com')
+    expect(field('抄送').value).toBe('carol@example.com')
+  })
+
+  it('prefers Reply-To over From for the reply address', () => {
+    open({ replyTo: message({ from: '["ada@example.com"]', reply_to: '["list@example.com"]' }) })
+    expect(field('收件人').value).toBe('list@example.com')
+  })
+
+  it('forwards with an empty recipient, a Fwd: subject and no thread', async () => {
+    const calls = stubAPI(call => call.method === 'POST' && call.url === '/api/v1/drafts'
+      ? json(draft({ id: 904, revision: 1 }), 201)
+      : json({}, 200))
+    open({ mode: 'forward', replyTo: message({ subject: 'Fw: 发布计划', body_text: '原文' }) })
+    expect(field('收件人').value).toBe('')
+    expect(field('主题').value).toBe('Fwd: 发布计划')
+    const body = (screen.getByPlaceholderText('写点什么…') as HTMLTextAreaElement).value
+    expect(body).toContain('---------- 转发的邮件 ----------')
+    expect(body).toContain('原文')
+    fireEvent.change(field('收件人'), { target: { value: 'bob@example.com' } })
+    fireEvent.click(sendButton())
+    await waitFor(() => expect(calls.some(call => call.url.endsWith('/send'))).toBe(true))
+    const created = calls.find(call => call.method === 'POST' && call.url === '/api/v1/drafts')
+    expect(JSON.parse(created!.body!)).not.toHaveProperty('source_message_id')
+  })
+
+  it('copies the original attachments into the forward before it is sent, skipping inline parts', async () => {
+    const calls = stubAPI(call => {
+      if (call.method === 'POST' && call.url === '/api/v1/drafts') return json(draft({ id: 905, revision: 1 }), 201)
+      if (call.url === '/api/v1/messages/9/attachments/71') return new Response('pdf-bytes', { status: 200, headers: { 'content-type': 'application/pdf' } })
+      return json({}, 200)
+    })
+    open({
+      mode: 'forward', replyTo: message(),
+      sourceAttachments: [
+        { id: 71, message_id: 9, filename: '报价.pdf', content_type: 'application/pdf', size_bytes: 9, fetch_state: 'ready' },
+        { id: 72, message_id: 9, filename: 'logo.png', content_type: 'image/png', content_id: '<logo@x>', size_bytes: 3, fetch_state: 'ready' },
+      ],
+    })
+    expect(screen.getByText(/将附上原邮件的 1 个附件/)).toBeInTheDocument()
+    fireEvent.change(field('收件人'), { target: { value: 'bob@example.com' } })
+    fireEvent.click(sendButton())
+    await waitFor(() => expect(calls.some(call => call.url.endsWith('/send'))).toBe(true))
+    const order = calls.map(call => `${call.method} ${call.url}${call.body?.startsWith('form:') ? ` ${call.body}` : ''}`)
+    const upload = order.indexOf('POST /api/v1/drafts/905/attachments form:报价.pdf')
+    expect(upload).toBeGreaterThan(-1)
+    expect(upload).toBeLessThan(order.indexOf('POST /api/v1/drafts/905/send'))
+    expect(order.some(line => line.includes('attachments/72'))).toBe(false)
+  })
+
+  it('opens a fresh compose with the account signature and does not save it untouched', async () => {
+    vi.useFakeTimers()
+    try {
+      const calls = stubAPI(() => json(draft(), 201))
+      open({ signatures: { '1': 'Ada\n工程部' } })
+      expect(screen.getByPlaceholderText('写点什么…')).toHaveValue('\n\n-- \nAda\n工程部')
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(calls).toHaveLength(0)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('puts the signature between the cursor and the quoted original', () => {
+    open({ replyTo: message(), signatures: { '1': 'Ada' } })
+    const body = (screen.getByPlaceholderText('写点什么…') as HTMLTextAreaElement).value
+    expect(body.startsWith('\n\n-- \nAda\n\n> 在 ')).toBe(true)
   })
 })

@@ -9,7 +9,20 @@ import type { Message } from '../types'
 //
 // Modifier keys are ignored so Cmd/Ctrl+C stays copy and Cmd+E never archives.
 // contentEditable is treated as text entry for the same reason INPUT is.
-export function useKeyboard(enabled: boolean, dialogOpen: boolean, messages: Message[], selected: Message | null, open: (message: Message) => void, compose: () => void, archive: () => void) {
+// The shortcuts that act on the open message beyond archive, matching the Mac
+// reader's commands. Each only fires with a message selected.
+export type MessageKeyActions = {
+  reply?: () => void
+  replyAll?: () => void
+  forward?: () => void
+  trash?: () => void
+  toggleRead?: () => void
+  toggleStar?: () => void
+}
+
+const messageKeys: Record<string, keyof MessageKeyActions> = { r: 'reply', a: 'replyAll', f: 'forward', '#': 'trash', u: 'toggleRead', s: 'toggleStar' }
+
+export function useKeyboard(enabled: boolean, dialogOpen: boolean, messages: Message[], selected: Message | null, open: (message: Message) => void, compose: () => void, archive: () => void, actions: MessageKeyActions = {}) {
   useEffect(() => {
     if (!enabled || dialogOpen) return
     const handler = (event: KeyboardEvent) => {
@@ -23,8 +36,10 @@ export function useKeyboard(enabled: boolean, dialogOpen: boolean, messages: Mes
       if (event.key === 'k' && messages[Math.max(0, index - 1)]) open(messages[Math.max(0, index - 1)])
       if (event.key === 'c') compose()
       if (event.key === 'e' && selected) archive()
+      const action = messageKeys[event.key]
+      if (action && selected) actions[action]?.()
     }
     addEventListener('keydown', handler)
     return () => removeEventListener('keydown', handler)
-  }, [enabled, dialogOpen, messages, selected, open, compose, archive])
+  }, [enabled, dialogOpen, messages, selected, open, compose, archive, actions])
 }

@@ -327,6 +327,38 @@ public struct MigrationRunner: Sendable {
                 """,
                 "CREATE INDEX idx_mail_followups_message ON mail_followups(message_id);"
             ]
+        ),
+        // "与 TA 的往来": who a message went to, so mail sent to a person can be found as well as mail from them. To and
+        // Cc, lower-case bare addresses, stored as ",a,b," so a lookup is instr(recipients, ',' || address || ',')
+        // (LIKE would read the _ that addresses often have as a wildcard). Rows cached before this read as unknown
+        // ('') until the sync refreshes their headers.
+        Migration(
+            version: 18,
+            name: "message_recipients",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN recipients TEXT NOT NULL DEFAULT '';"
+            ]
+        ),
+        // Aliases a mailbox sends from besides its own address, and which address a draft is from ('' is the
+        // mailbox's own). An alias goes with its mailbox; at most one is the mailbox's default for new mail.
+        Migration(
+            version: 19,
+            name: "mail_identities",
+            upSQL: [
+                """
+                CREATE TABLE IF NOT EXISTS mail_identities (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    address TEXT NOT NULL,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    is_default INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """,
+                "CREATE UNIQUE INDEX IF NOT EXISTS mail_identities_address ON mail_identities(account_id, lower(address));",
+                "ALTER TABLE drafts ADD COLUMN from_address TEXT NOT NULL DEFAULT '';"
+            ]
         )
     ]
 

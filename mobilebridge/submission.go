@@ -43,11 +43,15 @@ type outgoingSubmission struct {
 	// FromAddress is the account's address when the SMTP login is something else (a login name without the
 	// domain); empty uses the login, which for every preset is the address.
 	FromAddress string `json:"fromAddress,omitempty"`
-	To       string `json:"to"`
-	CC       string `json:"cc"`
-	BCC      string `json:"bcc"`
-	Subject  string `json:"subject"`
-	Text     string `json:"text"`
+	// EnvelopeFrom is the SMTP MAIL FROM when it differs from the From header: the mailbox's own address while the
+	// From line is one of its aliases, since providers such as 163 refuse a MAIL FROM other than the login and
+	// bounces belong to the same mailbox anyway. Empty uses the From address, as before.
+	EnvelopeFrom string `json:"envelopeFrom,omitempty"`
+	To           string `json:"to"`
+	CC           string `json:"cc"`
+	BCC          string `json:"bcc"`
+	Subject      string `json:"subject"`
+	Text         string `json:"text"`
 	// HTML is the formatted rendition of Text; empty sends plain text only.
 	HTML       string   `json:"html,omitempty"`
 	InReplyTo  string   `json:"inReplyTo"`
@@ -137,7 +141,7 @@ func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectCon
 	client := smtpclient.NewWithRoots(30*time.Second, roots, options...)
 	err = client.Send(ctx, smtpclient.Config{
 		Host: smtpConfig.Host, Port: smtpConfig.Port, TLSMode: smtpConfig.TLSMode, Username: smtpConfig.Username,
-		AuthType: smtpConfig.AuthType,
+		AuthType: smtpConfig.AuthType, XOAUTH2TwoStep: smtpConfig.TwoStepXOAUTH2,
 	}, submissionCredential(smtpConfig, smtpSecret), from, recipients, int64(len(mime)), bytes.NewReader(mime))
 	if err != nil {
 		result.Outcome = "retryable"
@@ -209,7 +213,7 @@ func composeSubmission(sender string, input outgoingSubmission) ([]byte, string,
 		}
 		contentIDs[attachment.ContentID] = true
 	}
-	for _, header := range []string{sender, input.To, input.CC, input.BCC, input.Subject, input.InReplyTo} {
+	for _, header := range []string{sender, input.EnvelopeFrom, input.To, input.CC, input.BCC, input.Subject, input.InReplyTo} {
 		if len(header) > maxSubmissionHeaderBytes || strings.ContainsFunc(header, unicode.IsControl) {
 			return bad()
 		}
@@ -275,7 +279,15 @@ func composeSubmission(sender string, input outgoingSubmission) ([]byte, string,
 	if !bytes.HasSuffix(mime, []byte("\r\n")) {
 		mime = append(mime, '\r', '\n')
 	}
-	return mime, from.Address, recipients, nil
+	envelope := from.Address
+	if input.EnvelopeFrom != "" {
+		parsedEnvelope, err := stdmail.ParseAddress(input.EnvelopeFrom)
+		if err != nil || parsedEnvelope.Name != "" || !strings.Contains(parsedEnvelope.Address, "@") || len(parsedEnvelope.Address) > 254 {
+			return bad()
+		}
+		envelope = parsedEnvelope.Address
+	}
+	return mime, envelope, recipients, nil
 }
 
 // openSubmissionAttachments checks every attachment before any is read: each

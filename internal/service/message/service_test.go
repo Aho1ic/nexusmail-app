@@ -58,6 +58,8 @@ type fakeRemote struct {
 
 	archiveCalls int
 	archiveErr   error
+	trashCalls   []int64
+	moveCalls    [][2]int64
 
 	bulkIn   []int64
 	bulkOut  []int64
@@ -74,6 +76,14 @@ func (f *fakeRemote) SetSeenBulk(_ context.Context, ids []int64) ([]int64, error
 	f.bulkSeen = true
 	f.bulkIn = ids
 	return f.bulkOut, f.bulkErr
+}
+func (f *fakeRemote) MoveToTrash(_ context.Context, id int64) error {
+	f.trashCalls = append(f.trashCalls, id)
+	return f.archiveErr
+}
+func (f *fakeRemote) MoveToMailbox(_ context.Context, id, mailboxID int64) error {
+	f.moveCalls = append(f.moveCalls, [2]int64{id, mailboxID})
+	return f.archiveErr
 }
 func (f *fakeRemote) Archive(context.Context, int64) error {
 	f.archiveCalls++
@@ -125,7 +135,7 @@ func TestPatchRejectsEmptyPatch(t *testing.T) {
 	events := &recorder{}
 	service := New(store, remote, events)
 
-	_, err := service.Patch(context.Background(), 1, ports.MessagePatch{}, false, false)
+	_, err := service.Patch(context.Background(), 1, ports.MessagePatch{}, Relocation{})
 	if !errors.Is(err, ports.ErrInvalidInput) {
 		t.Fatalf("err = %v, want ErrInvalidInput", err)
 	}
@@ -151,7 +161,7 @@ func TestPatchDoesNotWriteLocallyWhenRemoteFails(t *testing.T) {
 			store := &fakeStore{}
 			events := &recorder{}
 			service := New(store, tc.remote, events)
-			if _, err := service.Patch(context.Background(), 9, tc.patch, tc.arch, false); err == nil {
+			if _, err := service.Patch(context.Background(), 9, tc.patch, Relocation{Archive: tc.arch}); err == nil {
 				t.Fatal("expected the remote failure to surface")
 			}
 			if store.patchedID != 0 {
@@ -170,7 +180,7 @@ func TestPatchAppliesFlagsThenArchiveThenPublishes(t *testing.T) {
 	events := &recorder{}
 	service := New(store, remote, events)
 
-	got, err := service.Patch(context.Background(), 9, ports.MessagePatch{IsRead: ptr(true), IsStarred: ptr(false)}, true, false)
+	got, err := service.Patch(context.Background(), 9, ports.MessagePatch{IsRead: ptr(true), IsStarred: ptr(false)}, Relocation{Archive: true})
 	if err != nil || got.ID != 9 {
 		t.Fatalf("Patch = %+v, %v", got, err)
 	}
@@ -193,7 +203,7 @@ func TestPatchAppliesFlagsThenArchiveThenPublishes(t *testing.T) {
 func TestPatchArchiveOnlySkipsSetFlags(t *testing.T) {
 	remote := &fakeRemote{}
 	service := New(&fakeStore{}, remote, &recorder{})
-	if _, err := service.Patch(context.Background(), 4, ports.MessagePatch{}, true, false); err != nil {
+	if _, err := service.Patch(context.Background(), 4, ports.MessagePatch{}, Relocation{Archive: true}); err != nil {
 		t.Fatal(err)
 	}
 	if remote.flagCalls != 0 {
@@ -206,7 +216,7 @@ func TestPatchWithoutRemoteStillWritesLocally(t *testing.T) {
 	store := &fakeStore{message: domain.Message{ID: 3}}
 	events := &recorder{}
 	service := New(store, nil, events)
-	if _, err := service.Patch(context.Background(), 3, ports.MessagePatch{IsStarred: ptr(true)}, false, false); err != nil {
+	if _, err := service.Patch(context.Background(), 3, ports.MessagePatch{IsStarred: ptr(true)}, Relocation{}); err != nil {
 		t.Fatal(err)
 	}
 	if store.patchedID != 3 || len(events.events) != 1 {
@@ -223,7 +233,7 @@ func TestPatchSkipsTheProviderForOutgoingMail(t *testing.T) {
 	events := &recorder{}
 	service := New(store, remote, events)
 
-	if _, err := service.Patch(context.Background(), 12, ports.MessagePatch{IsStarred: ptr(true)}, false, false); err != nil {
+	if _, err := service.Patch(context.Background(), 12, ports.MessagePatch{IsStarred: ptr(true)}, Relocation{}); err != nil {
 		t.Fatal(err)
 	}
 	if remote.flagCalls != 0 || remote.archiveCalls != 0 {
@@ -240,7 +250,7 @@ func TestPatchPropagatesAMissingMessage(t *testing.T) {
 	store := &fakeStore{getErr: ports.NotFoundf("no such message")}
 	remote := &fakeRemote{}
 	service := New(store, remote, &recorder{})
-	if _, err := service.Patch(context.Background(), 1, ports.MessagePatch{IsRead: ptr(true)}, false, false); !errors.Is(err, ports.ErrNotFound) {
+	if _, err := service.Patch(context.Background(), 1, ports.MessagePatch{IsRead: ptr(true)}, Relocation{}); !errors.Is(err, ports.ErrNotFound) {
 		t.Fatalf("err = %v, want ErrNotFound", err)
 	}
 	if remote.flagCalls != 0 {
@@ -251,7 +261,7 @@ func TestPatchPropagatesAMissingMessage(t *testing.T) {
 func TestPatchDoesNotPublishWhenTheWriteFails(t *testing.T) {
 	events := &recorder{}
 	service := New(&fakeStore{patchErr: errors.New("busy")}, nil, events)
-	if _, err := service.Patch(context.Background(), 1, ports.MessagePatch{IsRead: ptr(true)}, false, false); err == nil {
+	if _, err := service.Patch(context.Background(), 1, ports.MessagePatch{IsRead: ptr(true)}, Relocation{}); err == nil {
 		t.Fatal("expected the write error to surface")
 	}
 	if len(events.events) != 0 {
@@ -392,5 +402,68 @@ func TestMarkReadForwardsTheWholeFilter(t *testing.T) {
 	got := store.unreadArgs.filter
 	if *got.AccountID != 4 || *got.MailboxID != 9 || got.Folder != "inbox" || got.Query != "invoice" {
 		t.Fatalf("filter = %+v", got)
+	}
+}
+
+// Trash and move go to their own provider calls and never through Archive, and
+// the local write and event follow only once the provider accepted the move.
+func TestPatchRoutesTrashAndMoveToTheirProviderCalls(t *testing.T) {
+	remote := &fakeRemote{}
+	events := &recorder{}
+	service := New(&fakeStore{message: domain.Message{ID: 5}}, remote, events)
+	if _, err := service.Patch(context.Background(), 5, ports.MessagePatch{}, Relocation{Trash: true}); err != nil {
+		t.Fatal(err)
+	}
+	target := int64(42)
+	if _, err := service.Patch(context.Background(), 5, ports.MessagePatch{}, Relocation{MailboxID: &target}); err != nil {
+		t.Fatal(err)
+	}
+	if len(remote.trashCalls) != 1 || remote.trashCalls[0] != 5 {
+		t.Fatalf("trash calls = %v", remote.trashCalls)
+	}
+	if len(remote.moveCalls) != 1 || remote.moveCalls[0] != [2]int64{5, 42} {
+		t.Fatalf("move calls = %v", remote.moveCalls)
+	}
+	if remote.archiveCalls != 0 || remote.flagCalls != 0 {
+		t.Fatalf("archive=%d flags=%d, want neither", remote.archiveCalls, remote.flagCalls)
+	}
+	if len(events.events) != 2 {
+		t.Fatalf("events = %d, want 2", len(events.events))
+	}
+}
+
+func TestPatchRejectsTwoDestinations(t *testing.T) {
+	remote := &fakeRemote{}
+	store := &fakeStore{}
+	service := New(store, remote, &recorder{})
+	target := int64(3)
+	for _, move := range []Relocation{
+		{Archive: true, Trash: true},
+		{Junk: true, MailboxID: &target},
+	} {
+		if _, err := service.Patch(context.Background(), 1, ports.MessagePatch{}, move); !errors.Is(err, ports.ErrInvalidInput) {
+			t.Fatalf("%+v: err = %v, want ErrInvalidInput", move, err)
+		}
+	}
+	zero := int64(0)
+	if _, err := service.Patch(context.Background(), 1, ports.MessagePatch{}, Relocation{MailboxID: &zero}); !errors.Is(err, ports.ErrInvalidInput) {
+		t.Fatalf("mailbox_id 0: err = %v, want ErrInvalidInput", err)
+	}
+	if remote.archiveCalls != 0 || len(remote.trashCalls) != 0 || len(remote.moveCalls) != 0 || store.patchedID != 0 {
+		t.Fatal("a rejected patch reached the provider or the store")
+	}
+}
+
+// A local sent copy has nothing on the provider to move, so trashing it would
+// only hide it until the next load. It is refused instead of faked.
+func TestPatchRefusesToTrashALocalSentCopy(t *testing.T) {
+	remote := &fakeRemote{}
+	store := &fakeStore{message: domain.Message{ID: 8, Direction: "outgoing"}}
+	service := New(store, remote, &recorder{})
+	if _, err := service.Patch(context.Background(), 8, ports.MessagePatch{}, Relocation{Trash: true}); !errors.Is(err, ports.ErrInvalidInput) {
+		t.Fatalf("err = %v, want ErrInvalidInput", err)
+	}
+	if len(remote.trashCalls) != 0 || store.patchedID != 0 {
+		t.Fatal("refused trash had side effects")
 	}
 }

@@ -799,3 +799,56 @@ func newJSONRequest(method, path, body string) *http.Request {
 	request.Header.Set("Content-Type", "application/json")
 	return request
 }
+
+func TestPatchMessageTrashAndMove(t *testing.T) {
+	h := newHarness(t)
+	fixture := h.seedFeed(2)
+	trash := h.do(http.MethodPatch, fmt.Sprintf("/api/v1/messages/%d", fixture.ids[0]), map[string]any{"trash": true})
+	if trash.Code != http.StatusOK {
+		t.Fatalf("trash = %d: %s", trash.Code, trash.Body.String())
+	}
+	move := h.do(http.MethodPatch, fmt.Sprintf("/api/v1/messages/%d", fixture.ids[1]), map[string]any{"mailbox_id": fixture.archive.ID})
+	if move.Code != http.StatusOK {
+		t.Fatalf("move = %d: %s", move.Code, move.Body.String())
+	}
+	h.provider.mu.Lock()
+	trashed := append([]int64(nil), h.provider.trashed...)
+	moved := append([][2]int64(nil), h.provider.moved...)
+	archived := len(h.provider.archived)
+	h.provider.mu.Unlock()
+	if len(trashed) != 1 || trashed[0] != fixture.ids[0] {
+		t.Fatalf("trashed = %v", trashed)
+	}
+	if len(moved) != 1 || moved[0] != [2]int64{fixture.ids[1], fixture.archive.ID} {
+		t.Fatalf("moved = %v", moved)
+	}
+	if archived != 0 {
+		t.Fatalf("archive called %d times for trash/move", archived)
+	}
+	// Two destinations in one patch are refused before the provider is touched.
+	h.expectError(h.do(http.MethodPatch, fmt.Sprintf("/api/v1/messages/%d", fixture.ids[0]), map[string]any{"trash": true, "archive": true}), 400, "invalid_request")
+}
+
+func TestListMessagesHasAttachmentsFilter(t *testing.T) {
+	h := newHarness(t)
+	fixture := h.seedFeed(2)
+	h.seedMessage(fixture.account.ID, fixture.inbox.ID, 50, seedOptions{subject: "With file", attached: true})
+	if got := len(h.listMessagePage("?has_attachments=true").Items); got != 1 {
+		t.Fatalf("has_attachments=true items = %d, want 1", got)
+	}
+	if got := len(h.listMessagePage("?has_attachments=false").Items); got != 2 {
+		t.Fatalf("has_attachments=false items = %d, want 2", got)
+	}
+	// The unread badge and mark-read follow the same scope.
+	if got := h.listMessagePage("?has_attachments=true").UnreadTotal; got != 1 {
+		t.Fatalf("has_attachments unread_total = %d, want 1", got)
+	}
+	marked := h.do(http.MethodPost, "/api/v1/messages/mark-read?has_attachments=true", nil)
+	if marked.Code != http.StatusOK || !strings.Contains(marked.Body.String(), `"updated":1`) {
+		t.Fatalf("mark-read = %d: %s", marked.Code, marked.Body.String())
+	}
+	if got := h.listMessagePage("").UnreadTotal; got != 2 {
+		t.Fatalf("unread after scoped mark-read = %d, want 2", got)
+	}
+	h.expectError(h.do(http.MethodGet, "/api/v1/messages?has_attachments=maybe", nil), 400, "invalid_filter")
+}

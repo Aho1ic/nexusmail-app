@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, CalendarPlus, ChevronDown, Copy, File, FileDown, Languages, LoaderCircle, MoreVertical, Share2, SquarePen, Star, ShieldAlert } from 'lucide-react'
+import { Archive, CalendarPlus, ChevronDown, File, FileDown, FolderInput, Forward, Languages, LoaderCircle, Mail, MailOpen, MoreVertical, Reply, ReplyAll, Share2, Star, ShieldAlert, Trash2 } from 'lucide-react'
 import { decodeEncodedWords, displaySender, formatBytes, formatFullDate, messageOf } from '../lib/format'
 import { inlineImageRefs, messageDocument, prepareMessageHTML } from '../lib/messagehtml'
 import { copyText } from '../lib/notifications'
 import { buildCalendarICS, exportMessagePDF, isMacLike, openSystemCalendar, shareMessage } from '../lib/messageActions'
 import { api, APIError } from '../lib/api'
 import { grantTranslateConsent, revokeTranslateConsent, translateConsentFor } from '../lib/translateConsent'
-import type { Message, MessageDetails, TranslateDisclosure } from '../types'
+import type { Mailbox, Message, MessageDetails, TranslateDisclosure } from '../types'
 import { Avatar } from './shared'
 import { OtpChip } from './OtpChip'
 
@@ -20,6 +20,17 @@ type Props = {
   onArchive: () => void
   onJunk?: () => void
   onReply: () => void
+  onReplyAll?: () => void
+  onForward?: () => void
+  onTrash?: () => void
+  onToggleRead?: () => void
+  onMove?: (mailbox: Mailbox) => void
+  // The account tag (邮箱标签) and its colour, shown beside the recipient line.
+  tag?: string
+  accountColor?: string
+  // The folder on screen, left out of the move targets.
+  currentMailboxID?: number | null
+  canTrash?: boolean
   onNotice: (text: string) => void
   // Escalation path from the per-message opt-in: persist the global preference
   // without forcing the user to hunt through Settings after the first Craft mail.
@@ -31,13 +42,17 @@ type Props = {
 // instead of scheduling a render that changes nothing.
 const noInlineSources: Map<string, string> = new Map()
 
-export function MessageDetail({ selected, details, loadError, autoLoadRemoteImages, onBack, onStar, onArchive, onJunk, onReply, onNotice, onEnableAutoLoadRemoteImages }: Props) {
+export function MessageDetail({ selected, details, loadError, autoLoadRemoteImages, onBack, onStar, onArchive, onJunk, onReply, onReplyAll, onForward, onTrash, onToggleRead, onMove, tag, accountColor, currentMailboxID, canTrash = true, onNotice, onEnableAutoLoadRemoteImages }: Props) {
   const message = details?.message ?? selected
   const bodyHTML = message.body_html ?? ''
   const [loadRemoteImages, setLoadRemoteImages] = useState(autoLoadRemoteImages)
   const [menuOpen, setMenuOpen] = useState(false)
   const [translation, setTranslation] = useState<{ id: number; text: string } | null>(null)
   const [translating, setTranslating] = useState(false)
+  // Move targets: the message's own account's folders, read when the move list is
+  // first opened rather than with every message.
+  const [moveTargets, setMoveTargets] = useState<Mailbox[] | null>(null)
+  const [showMove, setShowMove] = useState(false)
   // The disclosure waiting for the user's answer before the first translation
   // to this endpoint. Nothing is sent while it is open, or after "不发送".
   const [consentPrompt, setConsentPrompt] = useState<TranslateDisclosure | null>(null)
@@ -50,7 +65,8 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   // Remote images are re-blocked per message unless the setting opts in, so
   // trusting one sender never silently leaks the next sender a read receipt.
   useEffect(() => setLoadRemoteImages(autoLoadRemoteImages), [message.id, autoLoadRemoteImages])
-  useEffect(() => { setMenuOpen(false); setTranslation(null); setTranslating(false); setConsentPrompt(null) }, [message.id])
+  useEffect(() => { setMenuOpen(false); setTranslation(null); setTranslating(false); setConsentPrompt(null); setShowMove(false) }, [message.id])
+  useEffect(() => { setMoveTargets(null) }, [message.account_id])
   // Leaving the message (or the reader) cancels a translation in flight: the
   // fetch is aborted, and the server cancels its request to the translator.
   useEffect(() => () => { translateGeneration.current++; translateAbort.current?.abort(); translateAbort.current = null }, [message.id])
@@ -215,6 +231,17 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
       if (translateAbort.current === controller) { translateAbort.current = null; setTranslating(false) }
     }
   }
+  async function openMove() {
+    setShowMove(open => !open)
+    if (moveTargets) return
+    try { setMoveTargets((await api.mailboxes(message.account_id)).items) }
+    catch (err) { setShowMove(false); onNotice(`读取文件夹失败：${messageOf(err)}`) }
+  }
+  function handleMove(mailbox: Mailbox) {
+    setMenuOpen(false)
+    setShowMove(false)
+    onMove?.(mailbox)
+  }
   function handleJunk() {
     setMenuOpen(false)
     onJunk?.()
@@ -226,15 +253,29 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
       <button onClick={leaveReader} aria-label="返回列表" className="md:hidden icon-button"><ChevronDown className="rotate-90" size={19} /></button>
       <div className="flex gap-1">
         <button onClick={onArchive} className="icon-button" title="归档 (e)"><Archive size={18} /></button>
+        {onTrash && canTrash && <button onClick={onTrash} className="icon-button" title="移到废纸篓 (#)" aria-label="移到废纸篓"><Trash2 size={18} /></button>}
         <button onClick={onStar} className="icon-button" title="星标"><Star size={18} className={message.is_starred ? 'fill-amber-400 text-amber-400' : ''} /></button>
+        {onToggleRead && <button onClick={onToggleRead} className="icon-button" title={message.is_read ? '标为未读 (u)' : '标为已读 (u)'} aria-label={message.is_read ? '标为未读' : '标为已读'}>{message.is_read ? <Mail size={18} /> : <MailOpen size={18} />}</button>}
         <button ref={moreButtonRef} onClick={() => setMenuOpen(open => !open)} className={`icon-button ${menuOpen ? 'bg-sage text-pine' : ''}`} aria-label="更多操作" aria-haspopup="menu" aria-expanded={menuOpen} title="更多操作"><MoreVertical size={18} /></button>
       </div>
-      <button onClick={onReply} className="button-secondary"><SquarePen size={16} />回复</button>
+      <div className="flex gap-1.5">
+        {onReplyAll && <button onClick={onReplyAll} className="icon-button" title="全部回复 (a)" aria-label="全部回复"><ReplyAll size={18} /></button>}
+        {onForward && <button onClick={onForward} className="icon-button" title="转发 (f)" aria-label="转发"><Forward size={18} /></button>}
+        <button onClick={onReply} className="button-secondary"><Reply size={16} />回复</button>
+      </div>
       {menuOpen && <div role="menu" className="menu-pop absolute left-5 top-full z-40 w-[13.5rem]">
         <MenuButton icon={<Share2 size={15} />} label="分享" onClick={handleShare} />
         {isMacLike() && <MenuButton icon={<CalendarPlus size={15} />} label="添加到日历" onClick={handleCalendar} />}
         <MenuButton icon={<FileDown size={15} />} label="导出 PDF" onClick={handlePDF} />
         <MenuButton icon={<Languages size={15} />} label={translating ? '翻译中…' : '一键翻译'} onClick={handleTranslate} />
+        {onMove && message.direction === 'incoming' && <>
+          <div className="border-t border-black/5" />
+          <MenuButton icon={<FolderInput size={15} />} label="移动到…" onClick={() => void openMove()} />
+          {showMove && <div className="max-h-56 overflow-y-auto pl-6">
+            {!moveTargets && <p className="px-3 py-2 text-[11px] text-black/40">读取文件夹…</p>}
+            {moveTargets?.filter(box => box.id !== currentMailboxID).map(box => <MenuButton key={box.id} icon={null} label={box.display_name || box.remote_name} onClick={() => handleMove(box)} />)}
+          </div>}
+        </>}
         <div className="border-t border-black/5" />
         <MenuButton icon={<ShieldAlert size={15} />} label="举报垃圾邮件" danger onClick={handleJunk} />
       </div>}
@@ -265,7 +306,7 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
           The size ramp waits for xl for the same reason as the padding — 36px type in
           a 266px column wrapped every four characters. */}
       <div className="flex min-h-full w-full flex-col"><p className="text-[10px] font-bold uppercase tracking-[.2em] text-pine/40">{formatFullDate(message.received_at)}</p><h1 className="mt-3 break-words font-serif text-3xl leading-tight xl:text-4xl">{message.subject || '（无主题）'}</h1>
-        <div className="mt-7 flex items-center gap-3 border-b border-black/5 pb-6"><Avatar label={displaySender(message.sender)} /><div className="min-w-0"><div className="truncate font-serif text-lg">{displaySender(message.sender)}</div><div className="truncate text-xs text-black/40">发给 {decodeEncodedWords(message.recipients) || '我'}</div></div></div>
+        <div className="mt-7 flex items-center gap-3 border-b border-black/5 pb-6"><Avatar label={displaySender(message.sender)} /><div className="min-w-0"><div className="truncate font-serif text-lg">{displaySender(message.sender)}</div><div className="flex min-w-0 items-center gap-1.5"><span className="truncate text-xs text-black/40">发给 {decodeEncodedWords(message.recipients) || '我'}</span>{tag && <span style={accountColor ? { color: accountColor, borderColor: `${accountColor}55` } : undefined} className="shrink-0 rounded-full border px-1.5 py-px text-[9px] font-bold">{tag}</span>}</div></div></div>
         {otpCode && <OtpChip code={otpCode} onNotice={onNotice} />}
         {consentPrompt && <div role="dialog" aria-label="确认翻译服务" className="mt-6 max-w-3xl rounded-card border border-amber-300/70 bg-amber-50 p-4 text-sm text-amber-950">
           <p className="font-semibold">翻译会把这封邮件发给{consentPrompt.local ? '本机上的' : '外部'}翻译服务</p>

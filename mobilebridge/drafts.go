@@ -76,7 +76,10 @@ type fetchedDraftAttachment struct {
 }
 
 type fetchedDraft struct {
-	MessageID   string                   `json:"messageId"`
+	MessageID string `json:"messageId"`
+	// From is the bare address the draft is from, so another device can tell which of the mailbox's aliases it was
+	// written from.
+	From        string                   `json:"from"`
 	To          string                   `json:"to"`
 	CC          string                   `json:"cc"`
 	BCC         string                   `json:"bcc"`
@@ -511,6 +514,7 @@ func readDraft(raw []byte, dir string) (fetchedDraft, error) {
 	}
 	draft := fetchedDraft{
 		MessageID: "<" + strings.Trim(parsed.MessageID, "<>") + ">",
+		From:      draftSender(parsed.From),
 		To:        draftAddresses(parsed.To), CC: draftAddresses(parsed.CC), BCC: draftAddresses(parsed.BCC),
 		Subject: parsed.Subject, Text: parsed.Text, HTML: parsed.HTML, InReplyTo: parsed.InReplyTo,
 		References: parsed.References, Attachments: []fetchedDraftAttachment{},
@@ -576,4 +580,12 @@ func draftAddresses(list []*stdmail.Address) string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// draftSender is the first From address, bare; empty when the draft has none.
+func draftSender(from []*stdmail.Address) string {
+	if len(from) == 0 || from[0] == nil {
+		return ""
+	}
+	return from[0].Address
 }

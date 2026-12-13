@@ -35,6 +35,17 @@ public struct PersonalSettingsSnapshot: Codable, Equatable, Sendable {
     public var rules: [PersonalMailRules.Rule] = []
     /// The Mac's theme, as its own stored form. A phone keeps whatever a Mac last wrote.
     public var macTheme: Data?
+    /// "模板". Optional: a copy written before templates existed has none, and must not clear this device's.
+    public var templates: [PersonalMailTemplate]?
+    /// The user's own folders and the mail in them (`PersonalSettingsSyncExtras`). Optional, as are the next two.
+    public var collections: [SyncedCollection]?
+    /// "经 Mac 收发": the Mac's "让 iPhone 经这台 Mac 收发" and the phone's "经同一 Wi-Fi 下的 Mac 收发邮件" as one switch.
+    public var mailRelay: Bool?
+    /// The mail proxy; one on the device's own address never travels.
+    public var mailProxy: SyncedProxy?
+    /// Each mailbox's aliases (`MailIdentity`), by mailbox key. Optional: a copy written before aliases existed has
+    /// none, and must not clear this device's.
+    public var identities: [String: [SyncedIdentity]]?
 
     /// A stable fingerprint: keys sorted, so the same settings always hash the same.
     var fingerprint: String {
@@ -235,6 +246,8 @@ public final class PersonalSettingsSync {
         defer { syncing = false }
         // Mailboxes first: one added here takes its colour, tag and group from the synced settings below.
         let imported = syncsAccounts ? await syncAccounts(store) : false
+        // Mail a synced folder named that has arrived since goes into the folder before anything is compared.
+        fillPendingCollections(store)
         let local = export(from: store)
         if let synced = syncedFingerprint, local.fingerprint != synced, changedSince == nil { changedSince = now() }
         let remote: SyncedSettings?
@@ -252,12 +265,16 @@ public final class PersonalSettingsSync {
             } else {
                 let localIsNewer = changedSince.map { Self.ms($0) > remote.updatedAtMs } ?? false
                 if !localIsNewer {
-                    apply(remote.settings, to: store)
+                    let keptLocal = apply(remote.settings, to: store)
                     seenCopy = Self.copyID(remote)
-                    syncedFingerprint = export(from: store).fingerprint
                     changedSince = nil
-                    status = .synced(now())
-                    return
+                    if !keptLocal {
+                        syncedFingerprint = export(from: store).fingerprint
+                        status = .synced(now())
+                        return
+                    }
+                    // This device kept folders or a proxy of its own the copy lacked: write the merged settings.
+                    syncedFingerprint = nil
                 }
             }
         }
@@ -318,9 +335,12 @@ public final class PersonalSettingsSync {
             "stackBySender": preferences.stackBySender,
             "stackConsecutive": preferences.stackConsecutive,
             "threadConversations": preferences.threadConversations,
+            "pinStarred": preferences.pinStarred,
+            "replyAllByDefault": preferences.replyAllByDefault,
             "keyboardShortcuts": preferences.keyboardShortcuts,
             "desktopNotifications": preferences.desktopNotifications,
             "verificationCodeNotifications": preferences.verificationCodeNotifications,
+            "autoCopyCodes": preferences.autoCopyCodes,
         ]
         snapshot.appearance = preferences.appearance.rawValue
         snapshot.unreadColor = preferences.unreadColor.rawValue
@@ -345,6 +365,8 @@ public final class PersonalSettingsSync {
             + (carried?.mutedMailboxes ?? []).filter(unknown)).sorted()
         snapshot.blockedSenders = rules.blockedSenders
         snapshot.rules = rules.rules
+        snapshot.templates = preferences.templates
+        exportExtras(into: &snapshot, store: store, keyForID: keyForID, carried: carried)
         #if os(macOS)
         snapshot.macTheme = MacThemeStore.shared.syncData()
         #else
@@ -353,7 +375,9 @@ public final class PersonalSettingsSync {
         return snapshot
     }
 
-    func apply(_ snapshot: PersonalSettingsSnapshot, to store: PersonalMailStore) {
+    /// True when this device kept settings of its own that the copy lacked (`applyExtras`): the pass writes them back.
+    @discardableResult
+    func apply(_ snapshot: PersonalSettingsSnapshot, to store: PersonalMailStore) -> Bool {
         let preferences = store.preferences
         var idForKey: [String: String] = [:]
         for account in store.accounts { if let key = Self.mailboxKey(account) { idForKey[key] = account.id } }
@@ -365,9 +389,12 @@ public final class PersonalSettingsSync {
         set("stackBySender", \.stackBySender)
         set("stackConsecutive", \.stackConsecutive)
         set("threadConversations", \.threadConversations)
+        set("pinStarred", \.pinStarred)
+        set("replyAllByDefault", \.replyAllByDefault)
         set("keyboardShortcuts", \.keyboardShortcuts)
         set("desktopNotifications", \.desktopNotifications)
         set("verificationCodeNotifications", \.verificationCodeNotifications)
+        set("autoCopyCodes", \.autoCopyCodes)
         if let mode = PersonalMailPreferences.AppearanceMode(rawValue: snapshot.appearance), preferences.appearance != mode {
             preferences.appearance = mode
         }
@@ -396,8 +423,10 @@ public final class PersonalSettingsSync {
             $0.blockedSenders = snapshot.blockedSenders
             $0.rules = snapshot.rules
         }
+        if let templates = snapshot.templates { preferences.updateTemplates { $0 = templates } }
         #if os(macOS)
         if let theme = snapshot.macTheme { MacThemeStore.shared.applySyncData(theme) }
         #endif
+        return applyExtras(snapshot, to: store, idForKey: idForKey)
     }
 }

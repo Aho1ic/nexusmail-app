@@ -105,7 +105,7 @@ describe('mark the current view read', () => {
     // The account row is named by its title line only and is unique inside the
     // sidebar landmark; the address no longer repeats as a sublabel.
     fireEvent.click(within(screen.getByRole('complementary')).getByRole('button', { name: 'Mail' }))
-    fireEvent.click(await screen.findByRole('button', { name: '归档' }))
+    fireEvent.click(await within(screen.getByRole('complementary')).findByRole('button', { name: '归档' }))
 
     fireEvent.click(screen.getByRole('button', { name: '全部已读' }))
 
@@ -247,7 +247,7 @@ describe('mark the current view read', () => {
     // Switch to the archive mailbox: its server total is independent, and the
     // pending id from All Inboxes must not draw it down.
     fireEvent.click(within(screen.getByRole('complementary')).getByRole('button', { name: 'Mail' }))
-    fireEvent.click(await screen.findByRole('button', { name: '归档' }))
+    fireEvent.click(await within(screen.getByRole('complementary')).findByRole('button', { name: '归档' }))
 
     await waitFor(() => expect(screen.getByRole('button', { name: /First mail/ })).toBeInTheDocument())
     expect(screen.getByText('9')).toBeInTheDocument()

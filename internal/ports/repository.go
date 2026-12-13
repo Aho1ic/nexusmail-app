@@ -14,7 +14,10 @@ type MessageFilter struct {
 	Folder    string
 	IsRead    *bool
 	IsStarred *bool
-	Query     string
+	// HasAttachments narrows to mail with (or without) attachments. Like
+	// IsStarred it is a scope: the unread count and mark-read honour it.
+	HasAttachments *bool
+	Query          string
 	// Sender narrows to one mailbox address (case-insensitive). Used by the
 	// sender-stack pane so a stack can list mail past the loaded page.
 	Sender string

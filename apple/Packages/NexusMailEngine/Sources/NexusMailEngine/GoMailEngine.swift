@@ -321,7 +321,12 @@ actor MailCoreSession: MailEngineSession {
             attachmentCount: parsed.attachmentNo,
             attachments: attachments,
             remoteImagesHTML: parsed.remoteImagesHTML,
-            inlineImages: inlineImages
+            inlineImages: inlineImages,
+            unsubscribe: MailUnsubscribeDTO(
+                https: parsed.unsubscribeHTTPS ?? "", mailto: parsed.unsubscribeMailto ?? "",
+                oneClick: parsed.unsubscribeOneClick ?? false
+            ),
+            signInLink: parsed.signInLink.flatMap { $0.isEmpty ? nil : URL(string: $0) }
         )
     }
 
@@ -558,6 +563,10 @@ private struct BridgeParsed: Decodable {
     let attachmentsJSON: String?
     let remoteImagesHTML: String?
     let inlineImagesJSON: String?
+    let unsubscribeHTTPS: String?
+    let unsubscribeMailto: String?
+    let unsubscribeOneClick: Bool?
+    let signInLink: String?
 
     /// ParsedMessage carries no JSON tags, so the wire keys are Go's exported
     /// field names. Mapping them here keeps the rest of the engine in Swift
@@ -583,5 +592,9 @@ private struct BridgeParsed: Decodable {
         case attachmentsJSON = "AttachmentsJSON"
         case remoteImagesHTML = "RemoteImagesHTML"
         case inlineImagesJSON = "InlineImagesJSON"
+        case unsubscribeHTTPS = "UnsubscribeHTTPS"
+        case unsubscribeMailto = "UnsubscribeMailto"
+        case unsubscribeOneClick = "UnsubscribeOneClick"
+        case signInLink = "SignInLink"
     }
 }

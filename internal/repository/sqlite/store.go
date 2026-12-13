@@ -694,6 +694,8 @@ type unreadCacheKey struct {
 	hasIsRead    bool
 	isStarred    bool
 	hasIsStarred bool
+	attachments  bool
+	hasAttach    bool
 }
 
 func newUnreadCacheKey(filter ports.MessageFilter) unreadCacheKey {
@@ -709,6 +711,9 @@ func newUnreadCacheKey(filter ports.MessageFilter) unreadCacheKey {
 	}
 	if filter.IsStarred != nil {
 		key.isStarred, key.hasIsStarred = *filter.IsStarred, true
+	}
+	if filter.HasAttachments != nil {
+		key.attachments, key.hasAttach = *filter.HasAttachments, true
 	}
 	return key
 }
@@ -939,6 +944,9 @@ func applyMessageScope(query *gorm.DB, filter ports.MessageFilter) *gorm.DB {
 		// Starred is a scope, not a page filter: the unread count and the bulk
 		// mark-read pass must see the same starred set the feed does.
 		query = query.Where("messages.is_starred = ?", *filter.IsStarred)
+	}
+	if filter.HasAttachments != nil {
+		query = query.Where("messages.has_attachments = ?", *filter.HasAttachments)
 	}
 	switch {
 	case filter.MailboxID != nil && filter.Folder != "":

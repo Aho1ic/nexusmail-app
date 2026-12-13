@@ -66,6 +66,8 @@ type fakeProvider struct {
 	seenAccept   []int64
 	seenErr      error
 	archived     []int64
+	trashed      []int64
+	moved        [][2]int64
 	archiveErr   error
 	syncedDraft  []int64
 	deletedRemo  []int64
@@ -166,6 +168,20 @@ func (f *fakeProvider) MarkJunk(_ context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.archived = append(f.archived, id)
+	return f.archiveErr
+}
+
+func (f *fakeProvider) MoveToTrash(_ context.Context, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.trashed = append(f.trashed, id)
+	return f.archiveErr
+}
+
+func (f *fakeProvider) MoveToMailbox(_ context.Context, id, mailboxID int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.moved = append(f.moved, [2]int64{id, mailboxID})
 	return f.archiveErr
 }
 
@@ -417,6 +433,7 @@ type seedOptions struct {
 	received  int64
 	bodyText  string
 	bodyHTML  string
+	attached  bool
 }
 
 func (h *harness) seedMessage(accountID, mailboxID int64, uid uint32, opts seedOptions) int64 {
@@ -433,7 +450,7 @@ func (h *harness) seedMessage(accountID, mailboxID int64, uid uint32, opts seedO
 		Sender: "Sender <sender@example.com>", Recipients: "me@example.com",
 		FromJSON: "[]", ToJSON: "[]", CCJSON: "[]", BCCJSON: "[]", ReplyToJSON: "[]", ReferencesJSON: "[]",
 		Snippet: "snippet", BodyText: opts.bodyText, BodyHTML: opts.bodyHTML, BodyState: opts.bodyState,
-		IsRead: opts.read, IsStarred: opts.starred,
+		IsRead: opts.read, IsStarred: opts.starred, HasAttachments: opts.attached,
 		ReceivedAt: opts.received, CreatedAt: opts.received, UpdatedAt: opts.received,
 	}
 	ids, _, err := h.repo.BatchCreateOrUpdateMessages(context.Background(), []ports.MessageInput{{

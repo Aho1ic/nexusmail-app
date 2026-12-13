@@ -178,3 +178,61 @@ func TestReaderListsAttachmentsAndSavesOneToAFile(t *testing.T) {
 		}
 	}
 }
+
+func TestParsedMessageCarriesListUnsubscribe(t *testing.T) {
+	raw := []byte("From: News <news@list.example.com>\r\nSubject: Weekly\r\n" +
+		"List-Unsubscribe: <mailto:leave@list.example.com?subject=unsubscribe>, <https://list.example.com/u/abc>\r\n" +
+		"List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n" +
+		"Content-Type: text/plain\r\n\r\nHello\r\n")
+	encoded, err := ParseMIMEJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed ParsedMessage
+	if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.UnsubscribeHTTPS != "https://list.example.com/u/abc" || !parsed.UnsubscribeOneClick ||
+		parsed.UnsubscribeMailto != "mailto:leave@list.example.com?subject=unsubscribe" {
+		t.Fatalf("unsubscribe = %q %q %v", parsed.UnsubscribeHTTPS, parsed.UnsubscribeMailto, parsed.UnsubscribeOneClick)
+	}
+	// The Swift side decodes these exact keys (BridgeParsed.CodingKeys); a rename must fail here first.
+	for _, key := range []string{`"UnsubscribeHTTPS"`, `"UnsubscribeMailto"`, `"UnsubscribeOneClick"`} {
+		if !strings.Contains(encoded, key) {
+			t.Fatalf("encoded message lacks %s", key)
+		}
+	}
+
+	plain, err := ParseMIMEJSON([]byte("From: a@example.com\r\nSubject: hi\r\nContent-Type: text/plain\r\n\r\nHi\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var none ParsedMessage
+	if err := json.Unmarshal([]byte(plain), &none); err != nil {
+		t.Fatal(err)
+	}
+	if none.UnsubscribeHTTPS != "" || none.UnsubscribeMailto != "" || none.UnsubscribeOneClick {
+		t.Fatal("a message without List-Unsubscribe offered a way to unsubscribe")
+	}
+}
+
+func TestParsedMessageCarriesTheSignInLink(t *testing.T) {
+	raw := []byte("From: Example <no-reply@example.com>\r\nSubject: Sign in to Example\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<p>Hi</p><a href="https://app.example.com/magic?t=1">Sign in</a>` + "\r\n")
+	encoded, err := ParseMIMEJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed ParsedMessage
+	if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.SignInLink != "https://app.example.com/magic?t=1" {
+		t.Fatalf("SignInLink = %q", parsed.SignInLink)
+	}
+	// The Swift side decodes this key (BridgeParsed.CodingKeys).
+	if !strings.Contains(encoded, `"SignInLink"`) {
+		t.Fatal("encoded message lacks SignInLink")
+	}
+}

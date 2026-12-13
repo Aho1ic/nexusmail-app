@@ -101,6 +101,9 @@ type ConnectConfig struct {
 	// AuthType is "oauth2" when the secret passed beside the config is an OAuth access token, sent with SASL
 	// XOAUTH2; empty or "password" logs in with a password. A token is never tried as a password or the reverse.
 	AuthType string
+	// TwoStepXOAUTH2 makes an SMTP XOAUTH2 login wait for the server's 334 before sending the response
+	// (smtpclient.Config.XOAUTH2TwoStep). The Apple client sets it for Outlook; IMAP ignores it.
+	TwoStepXOAUTH2 bool
 }
 
 // usesOAuth reports whether the secret beside cfg is an OAuth access token.
@@ -260,6 +263,15 @@ type ParsedMessage struct {
 	AttachmentsJSON  string
 	RemoteImagesHTML string
 	InlineImagesJSON string
+	// UnsubscribeHTTPS, UnsubscribeMailto and UnsubscribeOneClick are what List-Unsubscribe and
+	// List-Unsubscribe-Post offer (mail.Unsubscribe): an https address, a mailto address, and whether a POST to the
+	// https address unsubscribes on its own (RFC 8058). Empty and false when the message offers neither.
+	UnsubscribeHTTPS    string
+	UnsubscribeMailto   string
+	UnsubscribeOneClick bool
+	// SignInLink is the message's one https sign-in or verification link (mail.DetectSignInLink), empty when it
+	// has none or more than one.
+	SignInLink string
 }
 
 // AttachmentInfo mirrors mail.AttachmentHeader. ListAttachmentsJSON returns a
@@ -349,7 +361,15 @@ func Dial(cfg *ConnectConfig, password string, handle *CancelHandle) (*Session, 
 
 	client, guard, err := dialIMAP(ctx, *cfg, password, nil)
 	if err != nil {
-		return nil, classify(err, ctx)
+		classified := classify(err, ctx)
+		// A failure once the server had greeted and the login was under way says so, ahead of the cause: the app's
+		// diagnostics then tell a refused AUTHENTICATE from a connection that never got that far (stage=login).
+		var during *loginFailure
+		var bridge *BridgeError
+		if errors.As(err, &during) && errors.As(classified, &bridge) {
+			return nil, newError(bridge.Code, "login: "+bridge.Message)
+		}
+		return nil, classified
 	}
 	// The account details are kept for the IDLE connection. go-imap cannot send
 	// a command on a client that is idling, so IDLE is a second, dedicated
@@ -458,9 +478,16 @@ func connectIMAP(
 	return client, guard, conn, nil
 }
 
+// loginFailure marks an error from the login step (LOGIN or AUTHENTICATE), so Dial can say the connection got that
+// far. It wraps the cause unchanged for classify.
+type loginFailure struct{ err error }
+
+func (f *loginFailure) Error() string { return f.err.Error() }
+func (f *loginFailure) Unwrap() error { return f.err }
+
 func authenticate(client *imapclient.Client, cfg ConnectConfig, password string) error {
 	if err := login(client, cfg, password); err != nil {
-		return err
+		return &loginFailure{err: err}
 	}
 	identify(client)
 	return nil
@@ -1445,6 +1472,10 @@ func parseToJSON(raw []byte) (string, error) {
 		}
 	}
 	result.RemoteImagesHTML = mail.ReaderHTML(parsed.HTML, true)
+	result.SignInLink = mail.DetectSignInLink(parsed.Subject, parsed.Text, parsed.HTML)
+	unsubscribe := mail.UnsubscribeFromMessage(raw)
+	result.UnsubscribeHTTPS, result.UnsubscribeMailto, result.UnsubscribeOneClick =
+		unsubscribe.HTTPS, unsubscribe.Mailto, unsubscribe.OneClick
 	if images, imageErr := mail.ReaderInlineImages(bytes.NewReader(raw)); imageErr == nil {
 		if data, encodeErr := json.Marshal(images); encodeErr == nil {
 			result.InlineImagesJSON = string(data)
