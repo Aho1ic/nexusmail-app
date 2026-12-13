@@ -120,6 +120,10 @@ func TestDialReportsARefusedTokenAsAuthFailure(t *testing.T) {
 	if !errors.As(err, &bridge) || bridge.Code != CodeAuthFailed {
 		t.Fatalf("err = %v, want auth_failed", err)
 	}
+	// The connection got as far as the login, and the message says so for the app's diagnostics.
+	if !strings.HasPrefix(bridge.Message, "login: ") {
+		t.Errorf("message = %q, want it marked as a login failure", bridge.Message)
+	}
 	if strings.Contains(err.Error(), "expired-token") {
 		t.Error("the token leaked into the error")
 	}
@@ -146,5 +150,10 @@ func TestProbeSubmissionSignsInWithXOAUTH2(t *testing.T) {
 	}
 	if err := ProbeSubmission(config, "expired-token", nil); err == nil {
 		t.Fatal("a refused token passed the probe")
+	}
+	// The two-step form against go-smtp's own XOAUTH2 handling, which asks with an empty challenge.
+	config.TwoStepXOAUTH2 = true
+	if err := ProbeSubmission(config, "access-token", nil); err != nil {
+		t.Fatalf("two-step probe: %v", err)
 	}
 }

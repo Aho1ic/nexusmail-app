@@ -34,7 +34,7 @@ export type Draft = {
   // shown read-only; the server refuses to save or send it (409 draft_incomplete).
   remote_incomplete?: boolean;
 }
-export type DraftInput = { account_id: number; to: string[]; cc: string[]; bcc: string[]; subject: string; body_text: string }
+export type DraftInput = { account_id: number; source_message_id?: number; to: string[]; cc: string[]; bcc: string[]; subject: string; body_text: string }
 export type EventEnvelope = { type: string; sequence: number; occurred_at: number; data: Record<string, unknown> }
 // One OAuth provider's client credentials as the server reports them. The secret is
 // never returned, so `configured` is the only way to know a secret exists at all,

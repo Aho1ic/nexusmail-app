@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/textproto"
 	"sync"
 	"time"
 
@@ -20,6 +21,10 @@ import (
 type Config struct {
 	Host, Username, TLSMode, AuthType string
 	Port                              int
+	// XOAUTH2TwoStep sends "AUTH XOAUTH2" alone and the SASL response only after the server's empty 334, instead of
+	// on the AUTH line itself. Outlook's SMTP documents both forms; the AUTH line has a 512-byte limit (RFC 5321
+	// 4.5.3.1.4) that a long access token can pass, which RFC 4954 4 answers with the two-step form.
+	XOAUTH2TwoStep bool
 }
 
 type Credential struct {
@@ -74,6 +79,33 @@ const dataStallWindow = 60 * time.Second
 const commitTimeoutFactor = 4
 
 func (c *Client) Send(ctx context.Context, config Config, credential Credential, envelopeFrom string, recipients []string, messageSize int64, message io.Reader) error {
+	err := c.send(ctx, config, credential, envelopeFrom, recipients, messageSize, message)
+	if config.XOAUTH2TwoStep && config.AuthType == "oauth2" && ctx.Err() == nil && TwoStepXOAUTH2Unsupported(err) {
+		// The failure came at AUTH, before MAIL FROM, so the message was never read or offered: sending again on a
+		// fresh connection with the response on the AUTH line cannot deliver it twice.
+		config.XOAUTH2TwoStep = false
+		return c.send(ctx, config, credential, envelopeFrom, recipients, messageSize, message)
+	}
+	return err
+}
+
+// TwoStepXOAUTH2Unsupported reports whether a failed AUTH looks like the server not taking the two-step form rather
+// than refusing the token: a reply Go cannot parse (net/textproto wants "334 " with its space; RFC 5321 also allows
+// a bare "334"), or a 500/501 syntax error. A refused token (535) or a mechanism the server lacks (504) is not.
+func TwoStepXOAUTH2Unsupported(err error) bool {
+	var delivery *DeliveryError
+	if errors.As(err, &delivery) && delivery.Stage != "auth" {
+		return false
+	}
+	var protocol textproto.ProtocolError
+	if errors.As(err, &protocol) {
+		return true
+	}
+	var refusal *gosmtp.SMTPError
+	return errors.As(err, &refusal) && (refusal.Code == 500 || refusal.Code == 501)
+}
+
+func (c *Client) send(ctx context.Context, config Config, credential Credential, envelopeFrom string, recipients []string, messageSize int64, message io.Reader) error {
 	address := net.JoinHostPort(config.Host, fmt.Sprintf("%d", config.Port))
 	dial := c.dialContext
 	if dial == nil {
@@ -126,7 +158,7 @@ func (c *Client) Send(ctx context.Context, config Config, credential Credential,
 	var auth sasl.Client
 	phase(c.timeout)
 	if config.AuthType == "oauth2" {
-		auth = NewXOAUTH2Client(config.Username, credential.AccessToken)
+		auth = NewXOAUTH2ClientFor(config, credential.AccessToken)
 	} else if !client.SupportsAuth("LOGIN") && (config.TLSMode == "implicit" || config.TLSMode == "starttls") && client.SupportsAuth("PLAIN") {
 		auth = sasl.NewPlainClient("", config.Username, credential.Password)
 	} else {
@@ -226,23 +258,55 @@ func classify(stage string, err error, ambiguous bool) error {
 
 type xoauth2Client struct {
 	username, token string
-	challenged      bool
+	// twoStep holds the response back until the server's first (empty) 334; sent records that it went out (from
+	// the start for the one-step form, whose response is on the AUTH line).
+	twoStep, sent bool
+	challenged    bool
 }
 
-// NewXOAUTH2Client returns the RFC 7628-compatible bearer SASL exchange. A
+// NewXOAUTH2Client returns the RFC 7628-compatible bearer SASL exchange with the response on the AUTH line. A
 // challenge is acknowledged without retaining the server-supplied payload.
 func NewXOAUTH2Client(username, token string) sasl.Client {
-	return &xoauth2Client{username: username, token: token}
+	return &xoauth2Client{username: username, token: token, sent: true}
+}
+
+// NewXOAUTH2TwoStepClient returns the same exchange in two steps: "AUTH XOAUTH2", the server's empty 334, then the
+// response (base64-encoded once, by go-smtp). The credentials still go out only once.
+func NewXOAUTH2TwoStepClient(username, token string) sasl.Client {
+	return &xoauth2Client{username: username, token: token, twoStep: true}
+}
+
+// NewXOAUTH2ClientFor picks the form the configuration asks for; the real send and the add-time check share it.
+func NewXOAUTH2ClientFor(config Config, token string) sasl.Client {
+	if config.XOAUTH2TwoStep {
+		return NewXOAUTH2TwoStepClient(config.Username, token)
+	}
+	return NewXOAUTH2Client(config.Username, token)
+}
+
+func (c *xoauth2Client) response() []byte {
+	return []byte(fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", c.username, c.token))
 }
 
 func (c *xoauth2Client) Start() (string, []byte, error) {
 	if c.username == "" || c.token == "" {
 		return "", nil, errors.New("XOAUTH2 credentials are empty")
 	}
-	return "XOAUTH2", []byte(fmt.Sprintf("user=%s\x01auth=Bearer %s\x01\x01", c.username, c.token)), nil
+	if c.twoStep {
+		// nil, not an empty slice: go-smtp sends "=" for an empty initial response.
+		return "XOAUTH2", nil, nil
+	}
+	return "XOAUTH2", c.response(), nil
 }
 
 func (c *xoauth2Client) Next([]byte) ([]byte, error) {
+	if !c.sent {
+		// The two-step form's first 334 asks for the response itself.
+		c.sent = true
+		return c.response(), nil
+	}
+	// After the response, a 334 carries the error details (RFC 7628 3.2.2): acknowledged with an empty line, so
+	// the server finishes with its status code, and never answered with the credentials again.
 	if c.challenged {
 		return nil, errors.New("unexpected repeated XOAUTH2 challenge")
 	}

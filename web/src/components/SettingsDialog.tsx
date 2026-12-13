@@ -6,7 +6,7 @@ import { providerLabel } from './providers'
 import { accountStatusLabel, formatFullDate, messageOf } from '../lib/format'
 import { accountPalette, defaultAccountColor, normalizeHexColor } from '../lib/accountColors'
 import { APIError, api } from '../lib/api'
-import { notificationPermission, requestNotificationPermission, type Preferences } from '../lib/preferences'
+import { notificationPermission, requestNotificationPermission, signatureLimit, tagLimit, type Preferences } from '../lib/preferences'
 import type { Account, OAuthClientStatus } from '../types'
 
 type Props = { preferences: Preferences; accounts: Account[]; onChange: (patch: Partial<Preferences>) => void; onClose: () => void; onAddAccount: () => void; onDeleted: (id: number) => void; onLogout: () => void }
@@ -25,6 +25,14 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
     if (hex) next[String(accountID)] = hex
     else delete next[String(accountID)]
     onChange({ accountColors: next })
+  }
+  // Blank text removes the entry, so a cleared field means "none", not an empty
+  // string that would still be inserted or drawn.
+  function setAccountText(key: 'signatures' | 'accountTags', accountID: number, value: string) {
+    const next = { ...preferences[key] }
+    if (value.trim()) next[String(accountID)] = value
+    else delete next[String(accountID)]
+    onChange({ [key]: next })
   }
   async function remove(account: Account) {
     setDeleting(account.id)
@@ -60,9 +68,9 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
         </SettingsSection>
 
         <SettingsSection icon={<Keyboard size={14} />} title="快捷键">
-          <SettingsToggle label="启用单键快捷键" hint="关闭后 J / K / C / E 不再触发操作，可避免误触归档。" checked={preferences.keyboardShortcuts} onChange={value => onChange({ keyboardShortcuts: value })} />
+          <SettingsToggle label="启用单键快捷键" hint="关闭后下面的单键不再触发操作，可避免误触归档或删除。" checked={preferences.keyboardShortcuts} onChange={value => onChange({ keyboardShortcuts: value })} />
           <div className={`grid grid-cols-2 gap-2 text-xs ${preferences.keyboardShortcuts ? 'text-black/55' : 'text-black/25'}`}>
-            {[['J', '下一封'], ['K', '上一封'], ['C', '写邮件'], ['E', '归档当前邮件']].map(([key, label]) => <div key={key} className="flex items-center gap-2 rounded-2xl bg-paper/70 px-3 py-2"><kbd>{key}</kbd>{label}</div>)}
+            {[['J', '下一封'], ['K', '上一封'], ['C', '写邮件'], ['R', '回复'], ['A', '全部回复'], ['F', '转发'], ['E', '归档当前邮件'], ['#', '移到废纸篓'], ['U', '标为已读 / 未读'], ['S', '收藏 / 取消收藏']].map(([key, label]) => <div key={key} className="flex items-center gap-2 rounded-2xl bg-paper/70 px-3 py-2"><kbd>{key}</kbd>{label}</div>)}
           </div>
         </SettingsSection>
 
@@ -76,6 +84,14 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
             </div>
             <p className="mt-2 text-[11px] text-black/35">{accountStatusLabel(account.status)}{account.last_connected_at ? ` · 最近连接 ${formatFullDate(account.last_connected_at)}` : ''}</p>
             <AccountColorRow color={preferences.accountColors[String(account.id)]} defaultColor={defaultAccountColor(account.id)} onPick={hex => setAccountColor(account.id, hex)} />
+            <label className="mt-2.5 block border-t border-black/5 pt-2.5">
+              <span className="text-[10px] font-bold uppercase tracking-[.18em] text-black/40">邮箱标签</span>
+              <input value={preferences.accountTags[String(account.id)] ?? ''} maxLength={tagLimit} onChange={event => setAccountText('accountTags', account.id, event.target.value)} placeholder="例如“工作”，最多 8 个字" aria-label={`${account.display_name || account.email} 的邮箱标签`} className="mt-1.5 w-full rounded-xl border border-black/10 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-pine/30" />
+            </label>
+            <label className="mt-2.5 block">
+              <span className="text-[10px] font-bold uppercase tracking-[.18em] text-black/40">签名</span>
+              <textarea value={preferences.signatures[String(account.id)] ?? ''} maxLength={signatureLimit} onChange={event => setAccountText('signatures', account.id, event.target.value)} rows={3} placeholder="写邮件、回复和转发时自动附在正文下方" aria-label={`${account.display_name || account.email} 的签名`} className="mt-1.5 w-full resize-y rounded-xl border border-black/10 bg-white px-2.5 py-1.5 text-xs leading-5 outline-none focus:border-pine/30" />
+            </label>
             {account.last_error && <p className="mt-2 break-words rounded-xl bg-red-50 px-2.5 py-2 text-[11px] leading-4 text-red-700" role="alert">{account.last_error}</p>}
             {confirming === account.id
               ? <div className="mt-2.5 rounded-xl bg-red-50 p-3">

@@ -19,14 +19,18 @@ public struct OutgoingMailDTO: Codable, Sendable, Hashable {
     public let fromName: String
     /// The account's address, for a mailbox whose SMTP login is not the address; empty sends from the login.
     public let fromAddress: String
+    /// The SMTP MAIL FROM when it is not `fromAddress`: the mailbox's own address while From is one of its aliases.
+    public let envelopeFrom: String
 
     public init(
         messageId: String, to: String, cc: String = "", bcc: String = "",
         subject: String = "", text: String = "", html: String = "", inReplyTo: String = "", references: [String] = [],
-        attachments: [OutgoingAttachmentDTO] = [], fromName: String = "", fromAddress: String = ""
+        attachments: [OutgoingAttachmentDTO] = [], fromName: String = "", fromAddress: String = "",
+        envelopeFrom: String = ""
     ) {
         self.fromName = fromName
         self.fromAddress = fromAddress
+        self.envelopeFrom = envelopeFrom
         self.messageId = messageId
         self.to = to
         self.cc = cc
@@ -164,6 +168,7 @@ public struct GoMailSubmissionTransport: MailSubmissionTransport {
         value.tlsMode = tlsMode
         value.rootCAPEM = config.rootCAPEM
         value.authType = config.authType == "oauth2" ? "oauth2" : ""
+        value.twoStepXOAUTH2 = config.twoStepXOAUTH2
         return value
     }
 }

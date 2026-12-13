@@ -14,6 +14,9 @@ public struct MailAccountConfig: Sendable, Hashable {
     public let rootCAPEM: String
     /// "oauth2" when `secret` is an OAuth access token (sent with SASL XOAUTH2), otherwise "password".
     public let authType: String
+    /// For SMTP with an access token: send "AUTH XOAUTH2" alone and the response after the server's 334, rather than
+    /// on the AUTH line (Outlook). A server that does not take that form gets the one-line form instead.
+    public let twoStepXOAUTH2: Bool
 
     public init(
         host: String,
@@ -22,7 +25,8 @@ public struct MailAccountConfig: Sendable, Hashable {
         username: String,
         secret: String,
         rootCAPEM: String = "",
-        authType: String = "password"
+        authType: String = "password",
+        twoStepXOAUTH2: Bool = false
     ) {
         self.host = host
         self.port = port
@@ -31,6 +35,7 @@ public struct MailAccountConfig: Sendable, Hashable {
         self.secret = secret
         self.rootCAPEM = rootCAPEM
         self.authType = authType
+        self.twoStepXOAUTH2 = twoStepXOAUTH2
     }
 }
 
@@ -181,6 +186,12 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
     public let attachments: [AttachmentInfoDTO]
     public let remoteImagesHTML: String?
     public let inlineImages: [InlineImageDTO]
+    /// What the message's List-Unsubscribe header offers. Nil for a body cached before it was read, which is not the
+    /// same as a message that offers nothing (an empty `MailUnsubscribeDTO`).
+    public let unsubscribe: MailUnsubscribeDTO?
+    /// The message's one https sign-in or verification link ("magic link"), nil when it has none, more than one, or
+    /// the body was cached before links were looked for.
+    public let signInLink: URL?
 
     public init(
         uid: UInt32,
@@ -200,7 +211,9 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         attachmentCount: Int = 0,
         attachments: [AttachmentInfoDTO] = [],
         remoteImagesHTML: String? = nil,
-        inlineImages: [InlineImageDTO] = []
+        inlineImages: [InlineImageDTO] = [],
+        unsubscribe: MailUnsubscribeDTO? = nil,
+        signInLink: URL? = nil
     ) {
         self.uid = uid
         self.messageId = messageId
@@ -220,6 +233,8 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         self.attachments = attachments
         self.remoteImagesHTML = remoteImagesHTML
         self.inlineImages = inlineImages
+        self.unsubscribe = unsubscribe
+        self.signInLink = signInLink.flatMap { $0.scheme?.lowercased() == "https" && $0.host != nil ? $0 : nil }
     }
 
     public init(from decoder: any Decoder) throws {
@@ -243,7 +258,33 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         attachments = try c.decodeIfPresent([AttachmentInfoDTO].self, forKey: .attachments) ?? []
         remoteImagesHTML = try c.decodeIfPresent(String.self, forKey: .remoteImagesHTML)
         inlineImages = try c.decodeIfPresent([InlineImageDTO].self, forKey: .inlineImages) ?? []
+        unsubscribe = try c.decodeIfPresent(MailUnsubscribeDTO.self, forKey: .unsubscribe)
+        signInLink = try c.decodeIfPresent(URL.self, forKey: .signInLink)
+            .flatMap { $0.scheme?.lowercased() == "https" && $0.host != nil ? $0 : nil }
     }
+}
+
+/// A message's List-Unsubscribe header (RFC 2369) with RFC 8058's one-click flag, as the bridge read it. Only https and
+/// mailto addresses are kept; `oneClick` needs the https one.
+public struct MailUnsubscribeDTO: Sendable, Hashable, Codable {
+    public let https: URL?
+    public let mailto: URL?
+    public let oneClick: Bool
+
+    public init(https: URL? = nil, mailto: URL? = nil, oneClick: Bool = false) {
+        self.https = https
+        self.mailto = mailto
+        self.oneClick = oneClick && https != nil
+    }
+
+    /// From the bridge's strings: an address that does not parse, or has another scheme, is dropped.
+    public init(https: String, mailto: String, oneClick: Bool) {
+        let web = URL(string: https).flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
+        let mail = URL(string: mailto).flatMap { $0.scheme?.lowercased() == "mailto" ? $0 : nil }
+        self.init(https: web, mailto: mail, oneClick: oneClick)
+    }
+
+    public var isEmpty: Bool { https == nil && mailto == nil }
 }
 
 public struct FolderSyncResultDTO: Sendable, Hashable, Codable {

@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FlipWorkspace, useFlipChrome } from './components/flip/FlipWorkspace'
 import { APIError, api, isAuthenticated, onSessionInvalidated, type LogoutOutcome } from './lib/api'
 import { listenForCopyRequests, registerServiceWorker, showOTPNotification } from './lib/notifications'
-import { loadPreferences, savePreferences, type Preferences } from './lib/preferences'
+import { accountTag, loadPreferences, savePreferences, type Preferences } from './lib/preferences'
+import { accountColor } from './lib/accountColors'
 import { messageOf } from './lib/format'
 import { buildListEntries, resolveStackMode, type ListEntry } from './lib/stack'
 import { senderEmail, senderLabel } from './lib/sender'
@@ -18,7 +19,9 @@ import { SenderThreadPane } from './components/SenderThreadPane'
 import { OutboxDialog } from './components/OutboxDialog'
 import { SettingsDialog } from './components/SettingsDialog'
 import { Welcome } from './components/shared'
-import type { Account, Draft, EventEnvelope, Mailbox, Message, MessageDetails, MessagePage } from './types'
+import type { Account, Attachment, Draft, EventEnvelope, Mailbox, Message, MessageDetails, MessagePage } from './types'
+import type { ComposeMode } from './lib/compose'
+import type { ListFilter, RowAction } from './components/MessageList'
 
 type Pane = 'nav' | 'list' | 'detail'
 
@@ -67,9 +70,12 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   const [showAccounts, setShowAccounts] = useState(false)
   const [showComposer, setShowComposer] = useState(false)
   const [composerDraft, setComposerDraft] = useState<Draft | null>(null)
-  // The message being replied to, set only by Reply. New mail from the sidebar
-  // starts empty even while a message is open.
-  const [composerReplyTo, setComposerReplyTo] = useState<Message | null>(null)
+  // What the composer answers, if anything. Kept apart from `selected`: pressing
+  // 写邮件 while a message is open is a new message, not a reply to it.
+  const [composeSource, setComposeSource] = useState<{ mode: ComposeMode; message: Message; attachments: Attachment[] } | null>(null)
+  // The list filter the Mac offers above its list. It narrows whichever view is
+  // on screen, so it is part of viewParams and mark-all-read honours it.
+  const [listFilter, setListFilter] = useState<ListFilter>('all')
   const [showOutbox, setShowOutbox] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [preferences, setPreferences] = useState<Preferences>(loadPreferences)
@@ -110,9 +116,7 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     setPreferences(current => { const next = { ...current, ...patch }; savePreferences(next); return next })
   }, [])
 
-  const compose = useCallback((draft: Draft | null = null, replyTo: Message | null = null) => {
-    setComposerDraft(draft); setComposerReplyTo(draft ? null : replyTo); setShowComposer(true)
-  }, [])
+  const compose = useCallback((draft: Draft | null = null) => { setComposerDraft(draft); setComposeSource(null); setShowComposer(true) }, [])
 
   // One definition of "the current view", shared by the feed and by mark-all-read
   // so the button can never act on a different set than the list shows — including
@@ -121,14 +125,14 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     const params = new URLSearchParams()
     if (starredView) {
       params.set('is_starred', 'true')
-      if (debouncedQuery) params.set('query', debouncedQuery)
-      return params
+    } else {
+      if (selectedAccount) params.set('account_id', String(selectedAccount))
+      if (selectedMailbox) params.set('mailbox_id', String(selectedMailbox)); else params.set('folder', 'inbox')
     }
-    if (selectedAccount) params.set('account_id', String(selectedAccount))
-    if (selectedMailbox) params.set('mailbox_id', String(selectedMailbox)); else params.set('folder', 'inbox')
+    applyListFilter(params, listFilter)
     if (debouncedQuery) params.set('query', debouncedQuery)
     return params
-  }, [starredView, selectedAccount, selectedMailbox, debouncedQuery])
+  }, [starredView, selectedAccount, selectedMailbox, debouncedQuery, listFilter])
 
   // Applies in-flight mark-reads onto a freshly loaded page so switching views,
   // refreshing, or a realtime quiet reload cannot resurrect a row the user already
@@ -395,23 +399,55 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     }
   }
 
-  // The message a change is for is fixed when the button is pressed. The response
-  // can land after another message was opened: it then updates that row in the list
-  // and nothing else, so the reading pane and its buttons stay on the message shown.
-  async function mutateMessage(patch: object) {
-    const target = selected
-    if (!target) return
+  // One PATCH on one message, from the reading pane, a list row or a shortcut.
+  // The message a change is for is fixed when the button is pressed; a response
+  // that lands after another message was opened updates the list and nothing else.
+  // The provider answers first, so nothing changes on screen until it agreed; a
+  // move (archive, junk, trash, another folder) then takes the row out of the list
+  // and, when it was the open message, closes the reading pane.
+  async function mutate(target: Message, patch: { is_read?: boolean; is_starred?: boolean; archive?: boolean; junk?: boolean; trash?: boolean; mailbox_id?: number }, notice?: string) {
     try {
       const updated = await api.patchMessage(target.id, patch)
-      const removed = 'archive' in patch || 'junk' in patch
-      setMessages(items => removed ? items.filter(item => item.id !== target.id) : items.map(item => item.id === updated.id ? updated : item))
-      if (openMessageID.current !== target.id) return
-      if (removed) {
-        setSelected(null); setDetails(null); setStackFocus(null); setPane('list')
-      } else {
-        setSelected(updated)
+      if (patch.is_read === false) pendingReads.current.delete(target.id)
+      if (patch.is_read !== undefined && patch.is_read !== target.is_read && target.direction === 'incoming') {
+        setUnreadTotal(total => Math.max(total + (patch.is_read ? -1 : 1), 0))
       }
-    } catch (err) { setError(messageOf(err)) }
+      const moved = Boolean(patch.archive || patch.junk || patch.trash || patch.mailbox_id)
+      setMessages(items => moved ? items.filter(item => item.id !== target.id) : items.map(item => item.id === updated.id ? updated : item))
+      setStackFocus(current => current && current.messages.some(item => item.id === target.id)
+        ? { ...current, messages: moved ? current.messages.filter(item => item.id !== target.id) : current.messages.map(item => item.id === updated.id ? updated : item) }
+        : current)
+      if (openMessageID.current === target.id) {
+        if (moved) { setSelected(null); setDetails(null); setStackFocus(null); setPane('list') }
+        else { setSelected(updated); setDetails(current => current && current.message.id === updated.id ? { ...current, message: { ...current.message, ...updated } } : current) }
+      }
+      if (notice) announce(notice)
+    } catch (err) {
+      if (err instanceof APIError && err.status === 401) return
+      setError(messageOf(err))
+    }
+  }
+  const mutateMessage = (patch: Parameters<typeof mutate>[1], notice?: string) => { if (selected) void mutate(selected, patch, notice) }
+
+  function rowAction(target: Message, action: RowAction) {
+    if (action === 'read') void mutate(target, { is_read: !target.is_read })
+    else if (action === 'star') void mutate(target, { is_starred: !target.is_starred })
+    else if (action === 'archive') void mutate(target, { archive: true }, '已归档')
+    else void mutate(target, { trash: true }, '已移到废纸篓')
+  }
+
+  // Reply, reply all and forward start from the loaded detail when there is one:
+  // it carries the body to quote and the attachments a forward re-attaches, which
+  // the feed row does not.
+  function answer(mode: ComposeMode) {
+    if (!selected) return
+    const loaded = details && details.message.id === selected.id ? details : null
+    setComposerDraft(null)
+    // Only what the row lacks is taken from the detail; the row stays the source of
+    // the subject and addresses the list shows.
+    const message = loaded ? { ...selected, body_text: loaded.message.body_text ?? selected.body_text, reply_to: loaded.message.reply_to ?? selected.reply_to } : selected
+    setComposeSource({ mode, message, attachments: loaded?.attachments ?? [] })
+    setShowComposer(true)
   }
 
   // Optimistically mark a batch of unread mail read, scoped so a later load
@@ -459,6 +495,7 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
       if (starredView) params.set('is_starred', 'true')
       else if (selectedMailbox) params.set('mailbox_id', String(selectedMailbox))
       else params.set('folder', 'inbox')
+      applyListFilter(params, listFilter)
       const page = await api.messages(params)
       const merged = applyPendingReads(page).items
       setStackFocus(current => current && current.key === entry.key
@@ -483,7 +520,15 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   // composer over the first.
   const dialogOpen = showAccounts || showComposer || showOutbox || showSettings
   useEffect(() => { setBlocking(dialogOpen) }, [dialogOpen, setBlocking])
-  useKeyboard(active && preferences.keyboardShortcuts, dialogOpen, messages, selected, openMessage, () => compose(), () => mutateMessage({ archive: true }))
+  const keyActions = {
+    reply: () => answer('reply'),
+    replyAll: () => answer('replyAll'),
+    forward: () => answer('forward'),
+    trash: () => { if (selected && selected.direction === 'incoming' && currentRole !== 'trash') mutateMessage({ trash: true }, '已移到废纸篓') },
+    toggleRead: () => { if (selected) mutateMessage({ is_read: !selected.is_read }) },
+    toggleStar: () => { if (selected) mutateMessage({ is_starred: !selected.is_starred }) },
+  }
+  useKeyboard(active && preferences.keyboardShortcuts, dialogOpen, messages, selected, openMessage, () => compose(), () => mutateMessage({ archive: true }), keyActions)
 
   // The local session ends either way. Swallowing the failure rather than letting
   // `finally` re-throw keeps a rejected DELETE from escaping the click handler as
@@ -503,6 +548,9 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     setSelectedAccount(null); setSelectedMailbox(null); setSelected(null); setDetails(null); setPane('list')
   }
   const accountMap = useMemo(() => new Map(accounts.map(account => [account.id, account])), [accounts])
+  // The open folder's role decides which moves make sense: trashing from the trash
+  // would be a no-op the list could not show.
+  const currentRole = !starredView && selectedMailbox ? mailboxes.find(box => box.id === selectedMailbox)?.role ?? '' : ''
   const stackMode = resolveStackMode(preferences.stackBySender, preferences.stackConsecutive)
   const listEntries = useMemo(() => buildListEntries(messages, stackMode), [messages, stackMode])
   // The server counts the whole view; the loaded page only holds 40 rows, so
@@ -590,7 +638,8 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
         onSelectMailbox={id => { setStarredView(false); setSelectedMailbox(id); setPane('list') }}
         onShowOutbox={() => setShowOutbox(true)} onShowAccounts={() => setShowAccounts(true)} onShowSettings={() => setShowSettings(true)} onLogout={logout} />
 
-      <MessageList visible={pane === 'list'} title={listTitle} entries={listEntries} accountMap={accountMap} selected={selected} selectedStackKey={stackFocus?.key ?? null} unreadCount={unreadCount} accountColors={preferences.accountColors}
+      <MessageList visible={pane === 'list'} title={listTitle} entries={listEntries} accountMap={accountMap} selected={selected} selectedStackKey={stackFocus?.key ?? null} unreadCount={unreadCount} accountColors={preferences.accountColors} accountTags={preferences.accountTags}
+        filter={listFilter} onFilterChange={setListFilter} showStarredFilter={!starredView} canTrash={currentRole !== 'trash'} onRowAction={rowAction}
         markingRead={markingRead} loading={loading} error={error} query={query} cursor={cursor}
         onOpenNav={() => setPane('nav')} onMarkViewRead={markViewRead} onRefresh={refresh} onQueryChange={setQuery}
         onOpen={openMessage} onOpenStack={openStack} onLoadMore={() => loadMessages(true, cursor)} revealID={revealID} />
@@ -604,14 +653,27 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
               onBack={() => { setStackFocus(null); setPane('list') }}
               onOpen={openMessage} />
           : selected
-            ? <MessageDetail selected={selected} details={details} loadError={detailError} autoLoadRemoteImages={preferences.autoLoadRemoteImages} onBack={() => setPane('list')} onStar={() => mutateMessage({ is_starred: !selected.is_starred })} onArchive={() => mutateMessage({ archive: true })} onJunk={() => mutateMessage({ junk: true })} onReply={() => compose(null, selected)} onNotice={announce} onEnableAutoLoadRemoteImages={() => updatePreferences({ autoLoadRemoteImages: true })} />
+            ? <MessageDetail selected={selected} details={details} loadError={detailError} autoLoadRemoteImages={preferences.autoLoadRemoteImages} tag={accountTag(preferences, selected.account_id)} accountColor={accountColor(selected.account_id, preferences.accountColors)} currentMailboxID={starredView ? null : selectedMailbox} canTrash={selected.direction === 'incoming' && currentRole !== 'trash'}
+                onBack={() => setPane('list')} onStar={() => mutateMessage({ is_starred: !selected.is_starred })} onArchive={() => mutateMessage({ archive: true }, '已归档')} onJunk={() => mutateMessage({ junk: true }, '已移到垃圾邮件')}
+                onTrash={() => mutateMessage({ trash: true }, '已移到废纸篓')} onToggleRead={() => mutateMessage({ is_read: !selected.is_read }, selected.is_read ? '已标为未读' : '已标为已读')}
+                onMove={box => mutateMessage({ mailbox_id: box.id }, `已移到「${box.display_name || box.remote_name}」`)}
+                onReply={() => answer('reply')} onReplyAll={() => answer('replyAll')} onForward={() => answer('forward')}
+                onNotice={announce} onEnableAutoLoadRemoteImages={() => updatePreferences({ autoLoadRemoteImages: true })} />
             : <Welcome count={unreadCount} />}
       </main>
     </div>
     {showAccounts && <AccountDialog onClose={() => setShowAccounts(false)} onCreated={() => { setShowAccounts(false); loadAccounts() }} />}
     {showOutbox && <OutboxDialog onClose={() => setShowOutbox(false)} onEdit={draft => { setShowOutbox(false); compose(draft) }} />}
-    {showComposer && <Composer accounts={accounts} replyTo={composerReplyTo} initialDraft={composerDraft} onClose={() => setShowComposer(false)} onSent={() => { setShowComposer(false); refresh() }} />}
+    {showComposer && <Composer accounts={accounts} replyTo={composerDraft ? null : composeSource?.message ?? null} mode={composeSource?.mode} sourceAttachments={composeSource?.attachments} signatures={preferences.signatures} initialDraft={composerDraft} onClose={() => setShowComposer(false)} onSent={() => { setShowComposer(false); refresh() }} />}
     {showSettings && <SettingsDialog preferences={preferences} accounts={accounts} onChange={updatePreferences} onClose={() => setShowSettings(false)} onAddAccount={() => { setShowSettings(false); setShowAccounts(true) }} onDeleted={forgetAccount} onLogout={logout} />}
     {toast && <div role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-pine px-5 py-2.5 text-xs font-semibold text-white shadow-lift-4">{toast}</div>}
   </div>
+}
+
+// The list filter as feed parameters. "starred" inside the favourites view is
+// already the scope, so setting it again changes nothing.
+function applyListFilter(params: URLSearchParams, filter: ListFilter) {
+  if (filter === 'unread') params.set('is_read', 'false')
+  else if (filter === 'starred') params.set('is_starred', 'true')
+  else if (filter === 'attachments') params.set('has_attachments', 'true')
 }

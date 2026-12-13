@@ -14,7 +14,17 @@ export type Preferences = {
   // state, so they ride with the other preferences in localStorage rather than
   // earning a server round-trip and a contract field.
   accountColors: Record<string, string>
+  // account id (as string) -> signature, inserted below the cursor in new mail,
+  // replies and forwards from that account. Browser-local like the colours: the
+  // Mac keeps its signatures on the device too, and neither leaves for the server.
+  signatures: Record<string, string>
+  // account id (as string) -> a short tag shown beside the sender in the list and
+  // the reading pane, the Mac's 邮箱标签. Empty means no tag.
+  accountTags: Record<string, string>
 }
+
+export const signatureLimit = 4096
+export const tagLimit = 8
 
 const storageKey = 'nexusmail.preferences'
 
@@ -28,6 +38,8 @@ export const defaultPreferences: Preferences = {
   stackBySender: false,
   stackConsecutive: false,
   accountColors: {},
+  signatures: {},
+  accountTags: {},
 }
 
 function coerce(value: unknown, fallback: boolean) {
@@ -47,6 +59,23 @@ function coerceColors(value: unknown): Record<string, string> {
   return out
 }
 
+// Free text keyed by account id. Anything that is not a string is dropped and the
+// value is cut to its limit, so a hand-edited store cannot grow the composer body
+// or the list row without bound.
+function coerceTexts(value: unknown, limit: number): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const out: Record<string, string> = {}
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof raw === 'string' && raw.trim()) out[key] = Array.from(raw).slice(0, limit).join('')
+  }
+  return out
+}
+
+// The tag to draw for an account, trimmed; empty when none was set.
+export function accountTag(preferences: Pick<Preferences, 'accountTags'>, accountID: number) {
+  return (preferences.accountTags[String(accountID)] ?? '').trim()
+}
+
 // localStorage throws in private browsing modes and when storage is blocked, and
 // stored values can be stale from an older shape, so every field falls back to
 // its default rather than letting the app render with undefined settings.
@@ -63,6 +92,8 @@ export function loadPreferences(): Preferences {
       stackBySender: coerce(parsed?.stackBySender, defaultPreferences.stackBySender),
       stackConsecutive: coerce(parsed?.stackConsecutive, defaultPreferences.stackConsecutive),
       accountColors: coerceColors(parsed?.accountColors),
+      signatures: coerceTexts(parsed?.signatures, signatureLimit),
+      accountTags: coerceTexts(parsed?.accountTags, tagLimit),
     }
   } catch { return defaultPreferences }
 }

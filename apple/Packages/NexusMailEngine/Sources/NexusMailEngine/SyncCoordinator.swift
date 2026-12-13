@@ -323,6 +323,15 @@ public actor SyncCoordinator {
         ).compactMap { $0["id"] as? String }
     }
 
+    /// The `recipients` column: To and Cc as ",a,b,", lower case, without duplicates; empty when the header named none.
+    public nonisolated static func recipientsColumn(_ header: MessageHeaderDTO) -> String {
+        var seen = Set<String>()
+        let addresses = (header.to + header.cc)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && !$0.contains(",") && seen.insert($0).inserted }
+        return addresses.isEmpty ? "" : "," + addresses.joined(separator: ",") + ","
+    }
+
     /// Inserts headers not yet cached and refreshes the flags of those that are. A cached row keeps its preview and
     /// attachment flag, which the parsed body may already have corrected.
     private func store(_ remoteHeaders: [MessageHeaderDTO], folderId: String) throws -> Int {
@@ -338,6 +347,7 @@ public actor SyncCoordinator {
                 // cached before they were kept; \Answered only ever turns on here, since a reply sent from this
                 // device marks the row answered without writing the flag to the server.
                 let toMe = addressedToAccount(hdr)
+                let recipients = Self.recipientsColumn(hdr)
                 if !existing.isEmpty {
                     try db.executeStatement(sql: """
                         UPDATE messages SET is_read = ?, is_starred = ?, revision = revision + 1,
@@ -345,19 +355,20 @@ public actor SyncCoordinator {
                             in_reply_to = CASE WHEN in_reply_to = '' THEN ? ELSE in_reply_to END,
                             to_me = CASE WHEN ? THEN ? ELSE to_me END,
                             is_answered = CASE WHEN ? THEN 1 ELSE is_answered END,
-                            is_bulk = ?
+                            is_bulk = ?,
+                            recipients = CASE WHEN recipients = '' THEN ? ELSE recipients END
                         WHERE folder_id = ? AND uid = ?;
                         """, bindings: [hdr.flags.contains(where: { $0.lowercased() == "\\seen" }),
                                          hdr.flags.contains(where: { $0.lowercased() == "\\flagged" }),
                                          hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe != nil, toMe == true,
-                                         hdr.isAnswered, hdr.isBulk, folderId, Int64(hdr.uid)])
+                                         hdr.isAnswered, hdr.isBulk, recipients, folderId, Int64(hdr.uid)])
                     continue
                 }
                 let msgId = UUID().uuidString.lowercased()
                 let insertMsg = """
                     INSERT INTO messages (id, profile_id, account_id, folder_id, uid, from_addr, subject, snippet, received_at_ms, is_read, is_starred, has_attachments,
-                                          header_message_id, in_reply_to, to_me, is_answered, is_bulk)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                          header_message_id, in_reply_to, to_me, is_answered, is_bulk, recipients)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(folder_id, uid) DO NOTHING;
                 """
                 try db.executeStatement(
@@ -374,7 +385,7 @@ public actor SyncCoordinator {
                         hdr.flags.contains(where: { $0.lowercased() == "\\seen" }),
                         hdr.flags.contains(where: { $0.lowercased() == "\\flagged" }),
                         hdr.hasAttachments,
-                        hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe == true, hdr.isAnswered, hdr.isBulk
+                        hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe == true, hdr.isAnswered, hdr.isBulk, recipients
                     ]
                 )
 

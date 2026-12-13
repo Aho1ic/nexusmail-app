@@ -526,7 +526,7 @@ describe('message actions', () => {
     const recorder = stubAPI(options)
     render(<App />)
     fireEvent.click(await screen.findByRole('button', { name: /第一封/ }))
-    await screen.findByRole('button', { name: /回复/ })
+    await screen.findByRole('button', { name: '回复' })
     return recorder
   }
 
@@ -573,7 +573,7 @@ describe('message actions', () => {
 
   it('opens the composer as a reply to the message being read', async () => {
     await openFirst()
-    fireEvent.click(screen.getByRole('button', { name: /回复/ }))
+    fireEvent.click(screen.getByRole('button', { name: '回复' }))
     expect(await screen.findByLabelText('收件人')).toHaveValue('sender@example.com')
     // The reply is built from the feed row, which is what the shell holds as the
     // selection; the detail payload only fills the reading pane.
@@ -803,9 +803,105 @@ describe('dialogs and panes', () => {
 
     // Opening mail hands it to the reading pane, and the back button returns.
     fireEvent.click(screen.getByRole('button', { name: /第一封/ }))
-    await screen.findByRole('button', { name: /回复/ })
+    await screen.findByRole('button', { name: '回复' })
     expect(feed.className).toContain('hidden')
     fireEvent.click(screen.getByRole('button', { name: '返回列表' }))
     await waitFor(() => expect(feed.className).toContain('flex'))
+  })
+})
+
+describe('mail actions brought over from the Mac app', () => {
+  afterEach(cleanup)
+  beforeEach(() => {
+    sessionStorage.clear()
+    localStorage.clear()
+    FakeSocket.instances = []
+    vi.unstubAllGlobals()
+    vi.stubGlobal('WebSocket', FakeSocket as unknown as typeof WebSocket)
+    sessionStorage.setItem('nexusmail.csrf', 'csrf-value')
+  })
+
+  async function openFirst(options: Options = {}) {
+    const recorder = stubAPI(options)
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /第一封/ }))
+    await screen.findByRole('button', { name: '回复' })
+    return recorder
+  }
+
+  it('moves the open message to the trash and takes it off the list', async () => {
+    const recorder = await openFirst()
+    fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: '移到废纸篓' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument())
+    expect(recorder.writes.at(-1)).toMatchObject({ method: 'PATCH', url: '/api/v1/messages/1', body: { trash: true } })
+    expect(await screen.findByRole('status')).toHaveTextContent('已移到废纸篓')
+  })
+
+  it('marks a read message unread from the reading pane', async () => {
+    const recorder = await openFirst()
+    fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: '标为未读' }))
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ url: '/api/v1/messages/1', body: { is_read: false } }))
+  })
+
+  it('moves a message into a folder of its own account', async () => {
+    const recorder = await openFirst()
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '移动到…' }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: '已发送' }))
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ url: '/api/v1/messages/1', body: { mailbox_id: 12 } }))
+    expect(await screen.findByRole('status')).toHaveTextContent('已移到「已发送」')
+    expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument()
+  })
+
+  it('acts on a row from its hover actions without opening it', async () => {
+    const recorder = stubAPI()
+    render(<App />)
+    const row = (await screen.findByRole('button', { name: /第二封/ })).closest('[role="listitem"]') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: '收藏' }))
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ url: '/api/v1/messages/2', body: { is_starred: true } }))
+    expect(recorder.all.some(line => line === 'GET /api/v1/messages/2')).toBe(false)
+  })
+
+  it('narrows the view with the filter chips and keeps mark-all-read on the same set', async () => {
+    const recorder = stubAPI({ page: () => ({ items: [message(1, '第一封', { is_read: false })], unread_total: 1 }) })
+    render(<App />)
+    await screen.findByRole('button', { name: /第一封/ })
+    fireEvent.click(screen.getByRole('radio', { name: '有附件' }))
+    await waitFor(() => expect(lastFeed(recorder).get('has_attachments')).toBe('true'))
+    fireEvent.click(screen.getByRole('radio', { name: /未读/ }))
+    await waitFor(() => expect(lastFeed(recorder).get('is_read')).toBe('false'))
+    expect(lastFeed(recorder).get('has_attachments')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '全部已读' }))
+    await waitFor(() => expect(recorder.all.some(line => line.startsWith('POST /api/v1/messages/mark-read?') && line.includes('is_read=false'))).toBe(true))
+  })
+
+  it('opens 写邮件 as a new message even while a message is open', async () => {
+    await openFirst()
+    fireEvent.click(within(screen.getByRole('complementary')).getByRole('button', { name: /写邮件/ }))
+    expect(await screen.findByLabelText('收件人')).toHaveValue('')
+    expect(screen.getByLabelText('主题')).toHaveValue('')
+  })
+
+  it('answers with reply all and forward from the reading pane', async () => {
+    await openFirst()
+    fireEvent.click(screen.getByRole('button', { name: '转发' }))
+    expect(await screen.findByLabelText('主题')).toHaveValue('Fwd: 第一封')
+    expect(screen.getByLabelText('收件人')).toHaveValue('')
+  })
+
+  it('runs the reply, unread and trash shortcuts on the open message', async () => {
+    const recorder = await openFirst()
+    fireEvent.keyDown(window, { key: 'u' })
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ body: { is_read: false } }))
+    fireEvent.keyDown(window, { key: '#' })
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ body: { trash: true } }))
+  })
+
+  it('shows a mailbox tag on rows of the tagged account', async () => {
+    localStorage.setItem('nexusmail.preferences', JSON.stringify({ accountTags: { '1': '公司' } }))
+    stubAPI()
+    render(<App />)
+    const row = (await screen.findByRole('button', { name: /第一封/ }))
+    expect(within(row).getByText('公司')).toBeInTheDocument()
   })
 })

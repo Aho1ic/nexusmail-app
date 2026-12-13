@@ -147,6 +147,16 @@ export const api = {
   markAllRead: (params: URLSearchParams) => request<MarkReadResult>(`/api/v1/messages/mark-read?${params}`, { method: 'POST' }),
   message: (id: number) => request<MessageDetails>(`/api/v1/messages/${id}`),
   patchMessage: (id: number, patch: object) => request<Message>(`/api/v1/messages/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  // An attachment's bytes, for re-attaching it to a forward. Kept here so the
+  // credentials and the 401 handling stay the one transport's business.
+  async attachmentFile(messageID: number, attachment: { id: number; filename: string; content_type: string }) {
+    const csrf = csrfToken()
+    const response = await fetch(`/api/v1/messages/${messageID}/attachments/${attachment.id}`, { credentials: 'include' })
+    if (response.status === 401 && csrf === csrfToken()) clearSession()
+    if (!response.ok) throw new APIError(response.status, 'attachment_unavailable', `附件 ${attachment.filename} 读取失败（HTTP ${response.status}）`)
+    const blob = await response.blob()
+    return new File([blob], attachment.filename || 'attachment', { type: attachment.content_type || blob.type })
+  },
   translateDisclosure: () => request<TranslateDisclosure>('/api/v1/translate/disclosure'),
   // endpointID is the disclosure the user agreed to; the server refuses with
   // 409 translate_consent_required, sending nothing, when it is not the current

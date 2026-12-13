@@ -110,6 +110,36 @@ func (s *Supervisor) MarkJunk(ctx context.Context, messageID int64) error {
 	})
 }
 
+// MoveToTrash moves a message into the account's trash folder, creating one when
+// the account has none. A message already in the trash stays where it is: the
+// provider's own expiry, not this call, is what finally removes it.
+func (s *Supervisor) MoveToTrash(ctx context.Context, messageID int64) error {
+	return s.onMessageConn(ctx, messageID, func(rt *runtime, client *imapclient.Client, location ports.MessageLocation) error {
+		destination, err := s.ensureTrashMailbox(ctx, rt, client)
+		if err != nil {
+			return err
+		}
+		return s.moveToMailbox(ctx, client, messageID, location, destination)
+	})
+}
+
+// MoveToMailbox moves a message into another stored folder of the account that
+// owns it. A folder of a different account is refused rather than attempted: IMAP
+// has no cross-account move, and the stored remote name would be resolved on the
+// wrong connection.
+func (s *Supervisor) MoveToMailbox(ctx context.Context, messageID, mailboxID int64) error {
+	destination, err := s.repo.GetMailbox(ctx, mailboxID)
+	if err != nil {
+		return err
+	}
+	return s.onMessageConn(ctx, messageID, func(_ *runtime, client *imapclient.Client, location ports.MessageLocation) error {
+		if destination.AccountID != location.Account.ID {
+			return ports.Invalidf("mailbox belongs to another account")
+		}
+		return s.moveToMailbox(ctx, client, messageID, location, destination)
+	})
+}
+
 func (s *Supervisor) archiveOn(ctx context.Context, rt *runtime, client *imapclient.Client, messageID int64, location ports.MessageLocation) error {
 	destination, err := s.ensureArchiveMailbox(ctx, rt, client)
 	if err != nil {
@@ -307,7 +337,27 @@ func archiveCreateOptions(client *imapclient.Client) *goimap.CreateOptions {
 var junkCandidateNames = []string{"Junk", "Spam", "垃圾邮件"}
 
 func (s *Supervisor) ensureJunkMailbox(ctx context.Context, rt *runtime, client *imapclient.Client) (domain.Mailbox, error) {
-	if mailbox, err := s.repo.GetMailboxByRole(ctx, rt.account.ID, "junk"); err == nil {
+	return s.ensureRoleMailbox(ctx, rt, client, "junk", junkCandidateNames, goimap.MailboxAttrJunk)
+}
+
+// trashCandidateNames must each classify as the trash role, for the same reason
+// archiveCandidateNames must classify as archive.
+var trashCandidateNames = []string{"Trash", "Deleted Messages", "已删除"}
+
+func (s *Supervisor) ensureTrashMailbox(ctx context.Context, rt *runtime, client *imapclient.Client) (domain.Mailbox, error) {
+	return s.ensureRoleMailbox(ctx, rt, client, "trash", trashCandidateNames, goimap.MailboxAttrTrash)
+}
+
+// ensureRoleMailbox returns the account's mailbox for role, creating one on the
+// provider when none exists. It is the junk and trash form of
+// ensureArchiveMailbox: look up the role, re-list once in case another client
+// created the folder, and only then CREATE the first candidate name the provider
+// accepts, asking for the special-use attribute where CREATE-SPECIAL-USE exists.
+//
+// The caller must hold the command lock — this issues CREATE and LIST on the
+// command connection.
+func (s *Supervisor) ensureRoleMailbox(ctx context.Context, rt *runtime, client *imapclient.Client, role string, names []string, attr goimap.MailboxAttr) (domain.Mailbox, error) {
+	if mailbox, err := s.repo.GetMailboxByRole(ctx, rt.account.ID, role); err == nil {
 		return mailbox, nil
 	} else if !errors.Is(err, ports.ErrNotFound) {
 		return domain.Mailbox{}, err
@@ -316,40 +366,39 @@ func (s *Supervisor) ensureJunkMailbox(ctx context.Context, rt *runtime, client 
 	if err != nil {
 		return domain.Mailbox{}, err
 	}
-	if mailbox, err := s.repo.GetMailboxByRole(ctx, rt.account.ID, "junk"); err == nil {
+	if mailbox, err := s.repo.GetMailboxByRole(ctx, rt.account.ID, role); err == nil {
 		return mailbox, nil
 	} else if !errors.Is(err, ports.ErrNotFound) {
 		return domain.Mailbox{}, err
 	}
 	var createErrs []error
-	for _, name := range junkCandidateNames {
+	for _, name := range names {
 		for _, candidate := range archivePaths(name, items) {
-			options := junkCreateOptions(client)
-			if err := client.Create(candidate, options).Wait(); err != nil {
+			if err := client.Create(candidate, specialUseCreateOptions(client, attr)).Wait(); err != nil {
 				createErrs = append(createErrs, fmt.Errorf("create %q: %w", candidate, err))
 				continue
 			}
-			slog.Info("created junk mailbox", "account_id", rt.account.ID, "mailbox", candidate)
+			slog.Info("created "+role+" mailbox", "account_id", rt.account.ID, "mailbox", candidate)
 			if _, err := s.refreshMailboxCatalog(ctx, rt, client); err != nil {
 				return domain.Mailbox{}, err
 			}
-			if mailbox, err := s.repo.GetMailboxByRole(ctx, rt.account.ID, "junk"); err == nil {
+			if mailbox, err := s.repo.GetMailboxByRole(ctx, rt.account.ID, role); err == nil {
 				return mailbox, nil
 			}
-			return domain.Mailbox{}, fmt.Errorf("created junk mailbox %q but it did not classify as junk", candidate)
+			return domain.Mailbox{}, fmt.Errorf("created %s mailbox %q but it did not classify as %s", role, candidate, role)
 		}
 	}
 	if len(createErrs) > 0 {
-		return domain.Mailbox{}, ports.Unavailablef("junk mailbox is unavailable: %w", errors.Join(createErrs...))
+		return domain.Mailbox{}, ports.Unavailablef("%s mailbox is unavailable: %w", role, errors.Join(createErrs...))
 	}
-	return domain.Mailbox{}, ports.Unavailablef("junk mailbox is unavailable")
+	return domain.Mailbox{}, ports.Unavailablef("%s mailbox is unavailable", role)
 }
 
-func junkCreateOptions(client *imapclient.Client) *goimap.CreateOptions {
+func specialUseCreateOptions(client *imapclient.Client, attr goimap.MailboxAttr) *goimap.CreateOptions {
 	if !client.Caps().Has(goimap.Cap("CREATE-SPECIAL-USE")) {
 		return nil
 	}
-	return &goimap.CreateOptions{SpecialUse: []goimap.MailboxAttr{goimap.MailboxAttrJunk}}
+	return &goimap.CreateOptions{SpecialUse: []goimap.MailboxAttr{attr}}
 }
 
 // isNoselect reports whether the provider declared this LIST entry unselectable,
