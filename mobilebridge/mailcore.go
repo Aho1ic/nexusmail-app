@@ -633,9 +633,11 @@ func (s *Session) ListFoldersJSON() (string, error) {
 	return string(encoded), nil
 }
 
-// SelectFolderJSON selects one mailbox and returns {"uidvalidity","uidnext"}.
+// SelectFolderJSON selects one mailbox and returns {"uidvalidity","uidnext","messages"}.
 // The client compares UIDVALIDITY across launches to detect a rebuilt mailbox,
-// so the value must come from the server, never a constant.
+// so the value must come from the server, never a constant. "messages" is the
+// EXISTS count: when it grows by less than UIDNEXT does, mail left the mailbox
+// (deleted or moved by another client), which UIDNEXT alone never shows.
 func (s *Session) SelectFolderJSON(mailbox string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -657,9 +659,11 @@ func (s *Session) SelectFolderJSON(mailbox string) (string, error) {
 	encoded, err := json.Marshal(struct {
 		UIDValidity uint32 `json:"uidvalidity"`
 		UIDNext     uint32 `json:"uidnext"`
+		Messages    uint32 `json:"messages"`
 	}{
 		UIDValidity: selected.UIDValidity,
 		UIDNext:     uint32(selected.UIDNext),
+		Messages:    selected.NumMessages,
 	})
 	if err != nil {
 		return "", newError(CodeInternal, err.Error())

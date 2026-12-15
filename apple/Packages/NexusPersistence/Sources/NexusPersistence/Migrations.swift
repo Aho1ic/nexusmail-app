@@ -359,6 +359,16 @@ public struct MigrationRunner: Sendable {
                 "CREATE UNIQUE INDEX IF NOT EXISTS mail_identities_address ON mail_identities(account_id, lower(address));",
                 "ALTER TABLE drafts ADD COLUMN from_address TEXT NOT NULL DEFAULT '';"
             ]
+        ),
+        // Where the folder stood at the last sync (UIDNEXT and the EXISTS count). When the count grows by less than
+        // UIDNEXT did, mail left the folder elsewhere and the cache is checked past the newest page. 0 is unknown.
+        Migration(
+            version: 20,
+            name: "folder_seen_position",
+            upSQL: [
+                "ALTER TABLE folders ADD COLUMN seen_uidnext INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE folders ADD COLUMN seen_messages INTEGER NOT NULL DEFAULT 0;"
+            ]
         )
     ]
 

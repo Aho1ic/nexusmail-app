@@ -565,9 +565,13 @@ func TestListFoldersAndSelectReportServerState(t *testing.T) {
 	var selected struct {
 		UIDValidity uint32 `json:"uidvalidity"`
 		UIDNext     uint32 `json:"uidnext"`
+		Messages    uint32 `json:"messages"`
 	}
 	if err := json.Unmarshal([]byte(selectJSON), &selected); err != nil {
 		t.Fatalf("decode select: %v", err)
+	}
+	if selected.Messages == 0 {
+		t.Fatalf("message count is zero for a mailbox with a seeded message: %s", selectJSON)
 	}
 	if selected.UIDValidity == 0 {
 		t.Fatalf("UIDVALIDITY is zero; the server must report a real value: %s", selectJSON)

@@ -168,6 +168,15 @@ func keywordDistance(run alnumRun, keywordStart, keywordEnd int) (int, bool) {
 // shape regardless of how close a rival sits to the keyword.
 func otpScore(run alnumRun, segment string) int {
 	value := run.value
+	if run.isDashed {
+		// Slack-style "ABC-D3F": two halves of three upper-case letters or digits.
+		// It may have no digit at all, so it ranks below every digit shape and an
+		// all-letter one below a mixed one.
+		if strings.ContainsAny(value, "0123456789") {
+			return 50
+		}
+		return 40
+	}
 	if len(value) < 4 || len(value) > 8 {
 		return 0
 	}
@@ -253,6 +262,9 @@ type alnumRun struct {
 	start       int
 	end         int
 	isSegmented bool
+	// isDashed marks two three-character upper-case halves joined by one
+	// hyphen ("ABC-D3F"), the shape Slack and a few others mail.
+	isDashed bool
 }
 
 func alnumRuns(input string) []alnumRun {
@@ -276,10 +288,14 @@ func alnumRuns(input string) []alnumRun {
 	for i := 0; i < len(basicRuns)-1; i++ {
 		r1 := basicRuns[i]
 		r2 := basicRuns[i+1]
+		sep := input[r1.end:r2.start]
+		if dashedHalves(input, r1, r2) {
+			runs = append(runs, alnumRun{value: r1.value + r2.value, start: r1.start, end: r2.end, isSegmented: true, isDashed: true})
+			continue
+		}
 		if !isAllDigits(r1.value) || !isAllDigits(r2.value) {
 			continue
 		}
-		sep := input[r1.end:r2.start]
 		if sep != " " && sep != "-" {
 			continue
 		}
@@ -303,6 +319,29 @@ func alnumRuns(input string) []alnumRun {
 		}
 	}
 	return runs
+}
+
+// dashedHalves reports "ABC-D3F": two runs of exactly three upper-case letters
+// or digits, at least one of them not all digits (3+3 digits are handled above),
+// joined by a single hyphen and not part of a longer hyphenated chain such as a
+// part number or UUID ("ABC-DEF-GHI").
+func dashedHalves(input string, r1, r2 alnumRun) bool {
+	if len(r1.value) != 3 || len(r2.value) != 3 || input[r1.end:r2.start] != "-" {
+		return false
+	}
+	if isAllDigits(r1.value) && isAllDigits(r2.value) {
+		return false
+	}
+	if r1.value != strings.ToUpper(r1.value) || r2.value != strings.ToUpper(r2.value) {
+		return false
+	}
+	if r1.start > 0 && (input[r1.start-1] == '-' || input[r1.start-1] == '_') {
+		return false
+	}
+	if r2.end < len(input) && (input[r2.end] == '-' || input[r2.end] == '_') {
+		return false
+	}
+	return true
 }
 
 func isAllDigits(s string) bool {

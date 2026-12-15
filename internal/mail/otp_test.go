@@ -175,6 +175,28 @@ func TestDetectOTP(t *testing.T) {
 			text: "动态密码：12 34 56",
 			want: "123456",
 		},
+		// 2026-12-14: Slack mails a six-character code split by a hyphen, which
+		// may be letters only; it was read as a sign-in link instead.
+		{
+			name:    "slack subject with a mixed dashed code",
+			subject: "Slack confirmation code: Q7T-XK2",
+			want:    "Q7TXK2",
+		},
+		{
+			name: "slack body with a letters-only dashed code",
+			html: "<p>Your confirmation code is below — enter it in your open browser window and we'll help you get signed in.</p><p>FQK-WBR</p><p>If you didn't request this email, there's nothing to worry about.</p>",
+			want: "FQKWBR",
+		},
+		{
+			name:    "chinese slack subject",
+			subject: "Slack 确认码：4KP-7ZD",
+			want:    "4KP7ZD",
+		},
+		{
+			name: "a six-digit code beats a dashed code near the same keyword",
+			text: "Your verification code is 482913. Reference ABC-DEF.",
+			want: "482913",
+		},
 		// 2026-12-01 R04: the subject check behind lock-screen previews runs on
 		// this detector, so every language the app extracts in must be here.
 		{
@@ -300,6 +322,26 @@ func TestDetectOTPRejects(t *testing.T) {
 		{
 			name: "date near keyword is not an otp",
 			text: "验证码有效截止日期 2026-10-03 请注意",
+		},
+		{
+			name: "lower-case dashed pair is a phrase, not a code",
+			text: "Your confirmation code is one-two away.",
+		},
+		{
+			name: "longer hyphenated chain is a part number",
+			text: "Confirmation code: ABC-DEF-GHI",
+		},
+		{
+			name: "dashed halves of the wrong lengths",
+			text: "Confirmation code: ABCD-EFG or AB-CDE",
+		},
+		{
+			name: "dashed code without a keyword",
+			text: "Model ABC-123 is back in stock.",
+		},
+		{
+			name: "dashed pair glued to an underscore",
+			text: "Confirmation code: _ABC-DEF",
 		},
 	}
 	for _, testCase := range cases {

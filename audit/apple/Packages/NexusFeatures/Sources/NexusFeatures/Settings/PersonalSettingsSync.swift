@@ -46,6 +46,19 @@ public struct PersonalSettingsSnapshot: Codable, Equatable, Sendable {
     /// Each mailbox's aliases (`MailIdentity`), by mailbox key. Optional: a copy written before aliases existed has
     /// none, and must not clear this device's.
     public var identities: [String: [SyncedIdentity]]?
+    /// The list's avatars and each mailbox's nickname and avatar (photos stay on their device). Optional: a copy
+    /// written before these existed has none, and must not clear this device's.
+    public var avatars: SyncedAvatars?
+
+    public struct SyncedAvatars: Codable, Equatable, Sendable {
+        public var listAvatar: String
+        public var badge: String
+        public var brandAvatars: Bool
+        /// By mailbox key.
+        public var nicknames: [String: String]
+        /// By mailbox key, as `MailboxAvatar.stored`; never a photo.
+        public var mailboxAvatars: [String: String]
+    }
 
     /// A stable fingerprint: keys sorted, so the same settings always hash the same.
     var fingerprint: String {
@@ -155,8 +168,11 @@ public final class PersonalSettingsSync {
     }
     /// Why the last pass over the mailboxes failed; nil when it did not.
     public internal(set) var accountStatus: String?
+    /// Mailboxes other devices still have that were deleted on this one: offered in the settings ("添加到这台设备")
+    /// rather than added by themselves.
+    public internal(set) var pendingAccounts: [SyncedAccount] = []
 
-    @ObservationIgnored private weak var store: PersonalMailStore?
+    @ObservationIgnored weak var store: PersonalMailStore?
     @ObservationIgnored private let backend: any SettingsSyncBackend
     @ObservationIgnored let accountBackend: any AccountSyncBackend
     @ObservationIgnored let defaults: UserDefaults
@@ -350,6 +366,16 @@ public final class PersonalSettingsSync {
         for (id, color) in preferences.accountColors { if let key = keyForID[id] { snapshot.mailboxColors[key] = color } }
         snapshot.mailboxTags = (carried?.mailboxTags ?? [:]).filter { unknown($0.key) }
         for (id, tag) in preferences.accountTags { if let key = keyForID[id] { snapshot.mailboxTags[key] = tag } }
+        var nicknames = (carried?.avatars?.nicknames ?? [:]).filter { unknown($0.key) }
+        for (id, name) in preferences.accountNicknames { if let key = keyForID[id] { nicknames[key] = name } }
+        var mailboxAvatars = (carried?.avatars?.mailboxAvatars ?? [:]).filter { unknown($0.key) }
+        for (id, avatar) in preferences.accountAvatars where avatar != .photo {
+            if let key = keyForID[id] { mailboxAvatars[key] = avatar.stored }
+        }
+        snapshot.avatars = .init(
+            listAvatar: preferences.listAvatar.rawValue, badge: preferences.avatarBadge.rawValue,
+            brandAvatars: preferences.brandAvatars, nicknames: nicknames, mailboxAvatars: mailboxAvatars
+        )
 
         let layout = preferences.mailboxLayout
         snapshot.mailboxOrder = layout.ungrouped.compactMap { keyForID[$0] }
@@ -410,6 +436,22 @@ public final class PersonalSettingsSync {
         var tags: [String: String] = [:]
         for (key, tag) in snapshot.mailboxTags { if let id = idForKey[key] { tags[id] = tag } }
         preferences.replaceMailboxStyles(colors: colors, tags: tags)
+        if let avatars = snapshot.avatars {
+            if let mode = PersonalMailPreferences.ListAvatar(rawValue: avatars.listAvatar), preferences.listAvatar != mode {
+                preferences.listAvatar = mode
+            }
+            if let badge = PersonalMailPreferences.AvatarBadge(rawValue: avatars.badge), preferences.avatarBadge != badge {
+                preferences.avatarBadge = badge
+            }
+            if preferences.brandAvatars != avatars.brandAvatars { preferences.brandAvatars = avatars.brandAvatars }
+            var nicknames: [String: String] = [:]
+            for (key, name) in avatars.nicknames { if let id = idForKey[key] { nicknames[id] = name } }
+            var mailboxAvatars: [String: MailboxAvatar] = [:]
+            for (key, stored) in avatars.mailboxAvatars {
+                if let id = idForKey[key], let avatar = MailboxAvatar(stored: stored) { mailboxAvatars[id] = avatar }
+            }
+            preferences.replaceMailboxIdentities(nicknames: nicknames, avatars: mailboxAvatars)
+        }
 
         let layout = MailboxLayout(
             ungrouped: snapshot.mailboxOrder.compactMap { idForKey[$0] },

@@ -287,6 +287,21 @@ public struct MailUnsubscribeDTO: Sendable, Hashable, Codable {
     public var isEmpty: Bool { https == nil && mailto == nil }
 }
 
+/// Where a folder stands on the server, as SELECT reports it.
+public struct FolderStateDTO: Sendable, Hashable {
+    public let uidvalidity: UInt32
+    public let uidnext: UInt32
+    /// The EXISTS count. Nil when the session cannot tell; then a removal made elsewhere is found only inside the
+    /// newest page.
+    public let messages: UInt32?
+
+    public init(uidvalidity: UInt32, uidnext: UInt32, messages: UInt32?) {
+        self.uidvalidity = uidvalidity
+        self.uidnext = uidnext
+        self.messages = messages
+    }
+}
+
 public struct FolderSyncResultDTO: Sendable, Hashable, Codable {
     public let folder: String
     public let uidvalidity: UInt32
@@ -346,6 +361,8 @@ public protocol MailEngineSession: Sendable {
     func moveMessages(folder: String, uidvalidity: UInt32, uids: [UInt32], to destination: String) async throws
     func listFolders() async throws -> [FolderDTO]
     func selectFolder(name: String) async throws -> (uidvalidity: UInt32, uidnext: UInt32)
+    /// `selectFolder` with the folder's message count, when the session can report it.
+    func folderState(name: String) async throws -> FolderStateDTO
     func fetchBatch(folder: String, uids: [UInt32]) async throws -> [MessageHeaderDTO]
     /// The newest `limit` headers, newest first. Used for a first screen only;
     /// anything that must return a specific message uses `fetchBatch`.
@@ -379,6 +396,10 @@ public protocol MailEngineSession: Sendable {
 }
 
 extension MailEngineSession {
+    public func folderState(name: String) async throws -> FolderStateDTO {
+        let selected = try await selectFolder(name: name)
+        return FolderStateDTO(uidvalidity: selected.uidvalidity, uidnext: selected.uidnext, messages: nil)
+    }
     public func setSeen(folder: String, uidvalidity: UInt32, uids: [UInt32]) async throws {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持标记已读。"))
     }
