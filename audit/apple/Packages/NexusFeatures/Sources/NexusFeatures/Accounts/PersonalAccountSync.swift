@@ -4,8 +4,11 @@ import Security
 import NexusCore
 
 /// One mailbox as it travels between the person's devices: where it is, and the secret it signs in with (an app
-/// password / authorization code, or an OAuth refresh token). A removed mailbox stays as a marker with no secret, so
-/// a device that does not have it is not handed it again.
+/// password / authorization code, or an OAuth refresh token).
+///
+/// Deleting a mailbox on a device adds that device to `removedBy`: it is not added there again by itself, but offered
+/// (`PersonalSettingsSync.pendingAccounts`). `removed` with no secret means no device that syncs has it any more; a
+/// device that still has it writes it back, so the others keep getting it.
 public struct SyncedAccount: Codable, Equatable, Sendable {
     public var key: String
     public var provider: String
@@ -15,6 +18,18 @@ public struct SyncedAccount: Codable, Equatable, Sendable {
     public var secret: String
     public var updatedAtMs: Int64
     public var removed: Bool
+    /// The devices (`PersonalSettingsSync.deviceID`) that deleted it. Optional: copies written before it existed have
+    /// none; a mark from then is `unknownRemover`, since which device deleted it was not kept.
+    public var removedBy: [String]?
+
+    public static let unknownRemover = "unknown"
+
+    /// Whether `deviceID` deleted it (or might have: a mark of unknown origin), so it is offered there rather than
+    /// added.
+    func wasRemoved(by deviceID: String) -> Bool {
+        guard let removedBy else { return false }
+        return removedBy.contains(deviceID) || removedBy.contains(Self.unknownRemover)
+    }
 }
 
 public struct SyncedAccounts: Codable, Equatable, Sendable {
@@ -230,13 +245,19 @@ extension PersonalSettingsSync {
 
         // A mailbox is marked removed only when this device read all of its own and that one is not among them. A
         // database or keychain read that failed says nothing about what the person deleted.
+        // The secret leaves the copy with it; a device that still has the mailbox writes it back in its own pass
+        // below, so a mailbox no device has any more keeps no credential in iCloud.
         for key in known.keys where snapshot.complete && local[key] == nil {
-            if var entry = entries[key], !entry.removed {
-                entry.removed = true
-                entry.secret = ""
-                entry.updatedAtMs = nowMs
-                entries[key] = entry
-                changed = true
+            if var entry = entries[key] {
+                let by = Set(entry.removedBy ?? []).union([deviceID]).sorted()
+                if !entry.removed || entry.removedBy != by {
+                    entry.removed = true
+                    entry.secret = ""
+                    entry.removedBy = by
+                    entry.updatedAtMs = nowMs
+                    entries[key] = entry
+                    changed = true
+                }
             }
             known[key] = nil
         }
@@ -245,12 +266,22 @@ extension PersonalSettingsSync {
             let digest = Self.digest(mailbox.entry.secret)
             let synced = entries[key]
             if known[key] == nil || known[key] != digest {
-                // New here, or its secret changed here.
-                if synced == nil || synced?.removed == true || synced?.secret != mailbox.entry.secret {
-                    entries[key] = mailbox.entry
+                // New here (added here, or added back), or its secret changed here. Added back here, this device
+                // is no longer one that deleted it.
+                var entry = mailbox.entry
+                entry.removedBy = Self.removers(synced?.removedBy, without: deviceID)
+                if synced == nil || synced?.removed == true || synced?.secret != entry.secret || synced?.removedBy != entry.removedBy {
+                    entries[key] = entry
                     changed = true
                 }
                 known[key] = digest
+            } else if let synced, synced.removed {
+                // Deleted on another device and still here: written back, so new devices still get it. A mark from
+                // before `removedBy` existed names no device, and is kept as one of unknown origin.
+                var entry = mailbox.entry
+                entry.removedBy = synced.removedBy ?? [SyncedAccount.unknownRemover]
+                entries[key] = entry
+                changed = true
             } else if let synced, !synced.removed, !synced.secret.isEmpty, synced.secret != mailbox.entry.secret {
                 do {
                     try await store.replaceSyncedSecret(accountID: mailbox.accountID, secret: synced.secret)
@@ -262,8 +293,14 @@ extension PersonalSettingsSync {
         }
 
         var imported = false
+        var pending: [SyncedAccount] = []
         for entry in entries.values.sorted(by: { $0.key < $1.key })
         where !entry.removed && local[entry.key] == nil && known[entry.key] == nil {
+            // Deleted here once: offered, not added behind the person's back.
+            if entry.wasRemoved(by: deviceID) {
+                if !entry.secret.isEmpty { pending.append(entry) }
+                continue
+            }
             do {
                 try await store.importSyncedAccount(entry)
                 known[entry.key] = Self.digest(entry.secret)
@@ -286,7 +323,70 @@ extension PersonalSettingsSync {
             }
         }
         knownAccounts = known
+        pendingAccounts = pending
         accountStatus = nil
         return imported
+    }
+
+    /// The devices that deleted a mailbox, without `deviceID`; nil when none is left.
+    static func removers(_ removedBy: [String]?, without deviceID: String) -> [String]? {
+        let left = (removedBy ?? []).filter { $0 != deviceID }
+        return left.isEmpty ? nil : left
+    }
+
+    /// "添加到这台设备": adds the mailboxes other devices still have that were deleted here. The next pass sees them as
+    /// new here and takes this device off their `removedBy`.
+    public func addPendingAccounts() async {
+        guard let store else { return }
+        for entry in pendingAccounts {
+            do {
+                try await store.importSyncedAccount(entry)
+            } catch let error as PlatformError where error.code == .activeMailboxExists {
+            } catch {
+                accountStatus = PersonalMailActionDiagnostics.record("accounts.sync.import", error)
+            }
+        }
+        pendingAccounts = []
+        await syncNow()
+    }
+
+    /// The "Device sync" section of the diagnostics report. Masked addresses, providers and flags only: never a
+    /// secret, and another device is named only as "another device".
+    func diagnosticsLines() -> [String] {
+        let iso = ISO8601DateFormatter()
+        let last: String = switch status {
+        case .idle: "waiting"
+        case .synced(let date): "synced \(iso.string(from: date))"
+        case .unavailable: "failed (see the failure record)"
+        }
+        var lines = ["settings sync: \(isEnabled ? "on  last: \(last)" : "off")"]
+        lines.append("account sync: \(syncsAccounts ? "on" : "off")\(accountStatus == nil ? "" : "  last pass failed (see the failure record)")")
+        guard isEnabled, syncsAccounts, let store else { return lines }
+        let here = Set(store.syncableAccounts(nowMs: 0).accounts.map(\.entry.key))
+        let known = knownAccounts
+        let copy: SyncedAccounts?
+        do {
+            copy = try accountBackend.load()
+        } catch {
+            lines.append("synced mailboxes: could not be read")
+            return lines
+        }
+        guard let copy else {
+            lines.append("synced mailboxes: none yet")
+            return lines
+        }
+        lines.append("synced mailboxes (\(copy.accounts.count)), \(pendingAccounts.count) offered here:")
+        for entry in copy.accounts.sorted(by: { $0.key < $1.key }) {
+            var parts = ["- \(PersonalDiagnosticsReport.mask(entry.address))", entry.provider]
+            if entry.removed { parts.append("removed") }
+            if let removers = entry.removedBy {
+                let names = removers.map { $0 == deviceID ? "this device" : ($0 == SyncedAccount.unknownRemover ? "unknown" : "another device") }
+                parts.append("removed-by: \(names.joined(separator: ","))")
+            }
+            parts.append("here: \(here.contains(entry.key) ? "yes" : "no")")
+            if known[entry.key] != nil { parts.append("exchanged") }
+            lines.append(parts.joined(separator: "  "))
+        }
+        return lines
     }
 }

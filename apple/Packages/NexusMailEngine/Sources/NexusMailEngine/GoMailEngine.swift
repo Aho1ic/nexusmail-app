@@ -220,10 +220,15 @@ actor MailCoreSession: MailEngineSession {
     }
 
     func selectFolder(name: String) async throws -> (uidvalidity: UInt32, uidnext: UInt32) {
+        let state = try await folderState(name: name)
+        return (state.uidvalidity, state.uidnext)
+    }
+
+    func folderState(name: String) async throws -> FolderStateDTO {
         try ensureOpen()
         let json = try await bridge { session, error in session.selectFolderJSON(name, error: &error) }
         let decoded = try decode(BridgeSelect.self, from: json)
-        return (decoded.uidvalidity, decoded.uidnext)
+        return FolderStateDTO(uidvalidity: decoded.uidvalidity, uidnext: decoded.uidnext, messages: decoded.messages)
     }
 
     func fetchBatch(folder: String, uids: [UInt32]) async throws -> [MessageHeaderDTO] {
@@ -508,6 +513,8 @@ private struct BridgeFolder: Decodable {
 private struct BridgeSelect: Decodable {
     let uidvalidity: UInt32
     let uidnext: UInt32
+    /// Absent from a framework built before the count was added.
+    let messages: UInt32?
 }
 
 private struct BridgeMessage: Decodable {

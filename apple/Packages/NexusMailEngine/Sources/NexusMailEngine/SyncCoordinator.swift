@@ -57,22 +57,32 @@ public actor SyncCoordinator {
     }
 
     /// Executes incremental sync for a folder, strictly handling UIDVALIDITY changes.
-    public func syncFolder(folderName: String) async throws -> SyncSummary {
-        // 1. Select folder on remote server to obtain authoritative UIDVALIDITY and UIDNEXT
-        let (serverUIDValidity, _) = try await session.selectFolder(name: folderName)
+    ///
+    /// Mail removed elsewhere is found in the newest page every time. Past it, the cache is checked again only when
+    /// the folder's message count says more left than the page accounts for (`removedElsewhere`), so a mail archived
+    /// in another client leaves this list at the next sync however old it is. `catchUpRemovals: false` skips that check, for a caller
+    /// about to check the whole cache itself.
+    public func syncFolder(folderName: String, catchUpRemovals: Bool = true) async throws -> SyncSummary {
+        // 1. Select folder on remote server to obtain authoritative UIDVALIDITY, UIDNEXT and the message count
+        let state = try await session.folderState(name: folderName)
+        let serverUIDValidity = state.uidvalidity
 
         // 2. Query local folder record
         let folderQuery = """
-            SELECT id, uidvalidity FROM folders
+            SELECT id, uidvalidity, seen_uidnext, seen_messages FROM folders
             WHERE profile_id = ? AND account_id = ? AND remote_folder = ?;
         """
         let rows = try db.query(sql: folderQuery, bindings: [profileId.rawValue, accountId.rawValue, folderName])
 
         var folderId: String
         var uidvalidityReset = false
+        var seen: FolderPosition?
 
         if let existing = rows.first, let localId = existing["id"] as? String {
             folderId = localId
+            seen = FolderPosition(
+                uidnext: existing["seen_uidnext"] as? Int64 ?? 0, messages: existing["seen_messages"] as? Int64 ?? 0
+            )
             let localUIDValidity = UInt32((existing["uidvalidity"] as? Int64) ?? 0)
 
             if localUIDValidity == 0 {
@@ -124,10 +134,60 @@ public actor SyncCoordinator {
         try Task.checkCancellation()
         let addedCount = try store(remoteHeaders, folderId: folderId)
         try extendPaging(to: remoteHeaders, folderId: folderId)
-        let removedCount = try await removeExpunged(remoteHeaders, limit: Self.firstScreenLimit, folderName: folderName, folderId: folderId)
+        var removedCount = try await removeExpunged(remoteHeaders, limit: Self.firstScreenLimit, folderName: folderName, folderId: folderId)
+        if let messages = state.messages, state.uidnext > 0 {
+            let now = FolderPosition(uidnext: Int64(state.uidnext), messages: Int64(messages))
+            var settled = true
+            let window = Set(remoteHeaders.map(\.uid))
+            let left = Self.removedElsewhere(since: seen, now: now)
+            if catchUpRemovals, !uidvalidityReset, left.map({ $0 > removedCount }) ?? true,
+               try cachesBeyond(window, folderId: folderId) {
+                do {
+                    removedCount += try await reconcileCache(folderName: folderName, folderId: folderId, window: window).removed
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Not recorded, so the next sync checks again.
+                    settled = false
+                }
+            }
+            if settled {
+                try db.executeStatement(
+                    sql: "UPDATE folders SET seen_uidnext = ?, seen_messages = ? WHERE id = ?;",
+                    bindings: [now.uidnext, now.messages, folderId]
+                )
+            }
+        }
         var summary = SyncSummary(folder: folderName, messagesAdded: addedCount, uidvalidityReset: uidvalidityReset, uidValidity: serverUIDValidity, headers: remoteHeaders)
         summary.messagesRemoved = removedCount
         return summary
+    }
+
+    /// A folder's UIDNEXT and message count at one sync.
+    public struct FolderPosition: Sendable, Hashable {
+        public var uidnext: Int64
+        public var messages: Int64
+
+        public init(uidnext: Int64, messages: Int64) {
+            self.uidnext = uidnext
+            self.messages = messages
+        }
+    }
+
+    /// How many messages left the folder between two syncs. Every message added since takes a new UID, so the count
+    /// grows by exactly as much as UIDNEXT unless something was deleted or moved out. Nil when no position is
+    /// recorded yet (the first sync, or the first after this was added): unknown, so mail archived elsewhere before
+    /// is caught up once.
+    public static func removedElsewhere(since seen: FolderPosition?, now: FolderPosition) -> Int? {
+        guard let seen, seen.uidnext > 0 else { return nil }
+        return Int(max(0, (now.uidnext - seen.uidnext) - (now.messages - seen.messages)))
+    }
+
+    /// Whether the folder has cached mail outside the newest page, which only a check of the whole cache can find
+    /// gone.
+    private func cachesBeyond(_ window: Set<UInt32>, folderId: String) throws -> Bool {
+        try db.query(sql: "SELECT uid FROM messages WHERE folder_id = ?;", bindings: [folderId])
+            .contains { row in UInt32(exactly: row["uid"] as? Int64 ?? -1).map { !window.contains($0) } ?? false }
     }
 
     /// The UIDs the newest window says the server no longer has, of `cached`. The window is the server's newest
@@ -203,12 +263,19 @@ public actor SyncCoordinator {
     /// newest window was read a moment before; a fetch that does not return all of it is not to be trusted, and then,
     /// as with an empty window, nothing is removed.
     public func checkCachedMail(folderName: String) async throws -> CachedMailCheck {
-        let window = Set(try await syncFolder(folderName: folderName).headers.map(\.uid))
+        let window = Set(try await syncFolder(folderName: folderName, catchUpRemovals: false).headers.map(\.uid))
         guard let folderId = try db.query(sql: """
             SELECT id FROM folders WHERE profile_id = ? AND account_id = ? AND remote_folder = ?;
             """, bindings: [profileId.rawValue, accountId.rawValue, folderName]).first?["id"] as? String else {
             return CachedMailCheck()
         }
+        return try await reconcileCache(folderName: folderName, folderId: folderId, window: window)
+    }
+
+    /// Asks the server for every cached message of the folder by UID: those it returns get its read and star flags,
+    /// those it does not return leave the cache. `window` is the newest page just read; unless all of it comes back,
+    /// the answer is not trusted and nothing is removed.
+    private func reconcileCache(folderName: String, folderId: String, window: Set<UInt32>) async throws -> CachedMailCheck {
         var ids: [UInt32: String] = [:]
         for row in try db.query(sql: "SELECT id, uid FROM messages WHERE folder_id = ?;", bindings: [folderId]) {
             if let id = row["id"] as? String, let uid = UInt32(exactly: row["uid"] as? Int64 ?? -1) { ids[uid] = id }

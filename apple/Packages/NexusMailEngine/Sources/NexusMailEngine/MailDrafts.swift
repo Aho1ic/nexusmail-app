@@ -127,6 +127,15 @@ public protocol MailDraftTransport: Sendable {
     func list(imap: MailAccountConfig) async throws -> RemoteDraftListing
     func fetch(imap: MailAccountConfig, at location: RemoteDraftLocation, attachmentsInto directory: URL) async throws -> RemoteDraftContent
     func delete(imap: MailAccountConfig, messageId: String) async throws
+    /// Moves the copies of a sent message (by Message-ID) from the account's Sent mailbox to its Trash and returns how
+    /// many it moved. Never erases: an account without a Trash mailbox fails, one without a Sent mailbox moves nothing.
+    func trashSentCopy(imap: MailAccountConfig, messageId: String) async throws -> Int
+}
+
+extension MailDraftTransport {
+    public func trashSentCopy(imap: MailAccountConfig, messageId: String) async throws -> Int {
+        throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持删除已发送的邮件。"))
+    }
 }
 
 public struct GoMailDraftTransport: MailDraftTransport {
@@ -159,6 +168,14 @@ public struct GoMailDraftTransport: MailDraftTransport {
         _ = try await Self.call(imap) { config, handle, error -> String? in
             MobilebridgeDeleteDraft(config, imap.secret, messageId, handle, &error) ? "" : nil
         }
+    }
+
+    public func trashSentCopy(imap: MailAccountConfig, messageId: String) async throws -> Int {
+        let value = try await Self.call(imap) { config, handle, error -> String? in
+            var moved: Int64 = 0
+            return MobilebridgeTrashSentCopy(config, imap.secret, messageId, handle, &moved, &error) ? String(moved) : nil
+        }
+        return Int(value) ?? 0
     }
 
     /// Runs one blocking bridge call off the caller's executor; cancelling the task cancels the call.
