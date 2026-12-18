@@ -1,5 +1,11 @@
 package domain
 
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+)
+
 // TenantMailbox is a temporary mailbox in the unified multi-tenant gateway store.
 // Unlike the embedded single-user TempMailbox, every row is explicitly owned, so
 // the same schema serves the official hosted deployment (many owners) and a
@@ -306,4 +312,19 @@ type OutboxDispatch struct {
 	// ceiling is enforced from stored state rather than from a counter that a
 	// restart would reset.
 	Attempt int
+}
+
+// AddressTombstonePrefix domain-separates the tombstone digest from any other hash
+// of the same address. A pipe is used rather than a NUL because the hosted backend
+// computes the same digest in SQL, where a NUL character is not permitted in text —
+// the two implementations must agree byte for byte or a retired address could be
+// re-issued.
+const AddressTombstonePrefix = "nexusmail-address-tombstone-v1|"
+
+// AddressTombstoneDigest is the digest a retired address is recorded under
+// (gw_address_tombstones). Both stores compute it the same way; the create path
+// asks for it so a caller-chosen address is never issued twice (§9.7).
+func AddressTombstoneDigest(address string) string {
+	sum := sha256.Sum256([]byte(AddressTombstonePrefix + strings.ToLower(strings.TrimSpace(address))))
+	return hex.EncodeToString(sum[:])
 }

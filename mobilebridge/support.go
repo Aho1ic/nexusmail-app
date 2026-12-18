@@ -150,6 +150,21 @@ func classify(err error, ctx context.Context) error {
 	case errors.Is(err, context.DeadlineExceeded):
 		return newError(CodeTimeout, "operation timed out")
 	}
+	var outlook *outlookLoginError
+	if errors.As(err, &outlook) {
+		code := CodeProtocol
+		switch outlook.kind {
+		case "auth_rejected", "expired":
+			code = CodeAuthFailed
+		case "interrupted", "reset":
+			code = CodeNetwork
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				code = CodeTimeout
+			}
+		}
+		return newError(code, outlook.fields)
+	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return newError(CodeTimeout, err.Error())

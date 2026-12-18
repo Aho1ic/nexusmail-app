@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"time"
 
+	"nexusmail/internal/platform/panicinfo"
 	"nexusmail/internal/ports"
 
 	goimap "github.com/emersion/go-imap/v2"
@@ -37,8 +38,10 @@ import (
 func (s *Supervisor) runAccountLoop(ctx context.Context, rt *runtime, name string, loop func(context.Context, *runtime)) {
 	defer func() {
 		if r := recover(); r != nil {
+			// The value's kind only: the value itself may be a message's text
+			// (2026-12-18 R07).
 			slog.Error("mail account loop panicked", "account_id", rt.account.ID, "loop", name,
-				"panic", r, "stack", string(debug.Stack()))
+				"panic", panicinfo.Kind(r), "stack", string(debug.Stack()))
 			// The loop's ctx is often already done — the sibling was cancelled, or
 			// Stop is in flight — so the status write cannot inherit it. Same
 			// reasoning as rollbackCtx on a failed body fetch.

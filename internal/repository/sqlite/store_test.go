@@ -651,3 +651,108 @@ func TestFTSDeleteTriggerShrinksIndex(t *testing.T) {
 	}
 	_ = anchorID
 }
+
+// 2026-12-18 R03: a draft waiting to retry is what the user sent. Another
+// client's newer copy under the same Message-ID becomes a conflict copy beside
+// it instead of changing its recipients and text under the worker.
+func TestRemoteDraftLeavesAQueuedDraftAlone(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	account, mailbox := seedAccountMailbox(t, store)
+	now := time.Now().UnixMilli()
+	validity := uint32(7)
+	local := domain.Draft{
+		AccountID: account.ID, RFCMessageID: "<queued@example.com>", Revision: 1,
+		ToJSON: `["first@example.com"]`, CCJSON: "[]", BCCJSON: "[]", Subject: "sent as", BodyText: "original",
+		Status: "retry_wait", RemoteSyncState: "synced", RemoteMailboxID: &mailbox.ID,
+		RemoteUIDValidity: &validity, RemoteUID: ptr32(42), CreatedAt: now - 60_000, UpdatedAt: now - 60_000,
+	}
+	if err := store.CreateDraft(ctx, &local); err != nil {
+		t.Fatal(err)
+	}
+	remoteTime := now
+	remote := local
+	remote.ID = 0
+	remote.ToJSON, remote.Subject, remote.BodyText = `["someone-else@example.com"]`, "edited elsewhere", "new text"
+	remote.RemoteUID, remote.RemoteUpdatedAt, remote.UpdatedAt = ptr32(43), &remoteTime, remoteTime
+	copy, changed, err := store.ReconcileRemoteDraft(ctx, &remote)
+	if err != nil || !changed || copy.ID == local.ID || copy.ConflictOfID == nil || *copy.ConflictOfID != local.ID {
+		t.Fatalf("remote copy result=%#v changed=%v err=%v", copy, changed, err)
+	}
+	kept, _, err := store.GetDraft(ctx, local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kept.ToJSON != local.ToJSON || kept.BodyText != local.BodyText || kept.Status != "retry_wait" || *kept.RemoteUID != 42 {
+		t.Fatalf("the queued draft changed: %#v", kept)
+	}
+
+	// Its own copy coming back under a new UID only moves where it lives.
+	own := local
+	own.ID = 0
+	own.RemoteUID, own.RemoteUpdatedAt, own.UpdatedAt = ptr32(44), &remoteTime, remoteTime
+	moved, _, err := store.ReconcileRemoteDraft(ctx, &own)
+	if err != nil || moved.ID != local.ID || moved.RemoteUID == nil || *moved.RemoteUID != 44 || moved.BodyText != "original" {
+		t.Fatalf("own copy result=%#v err=%v", moved, err)
+	}
+}
+
+// 2026-12-18 R03 and R15: attachments of a queued draft stay as sent, and an
+// attachment change on an editable draft makes it dirty with a newer
+// updated_at, so a push that read the draft before is not recorded as synced.
+func TestDraftAttachmentChangesFollowTheOutbox(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	account, mailbox := seedAccountMailbox(t, store)
+	now := time.Now().UnixMilli()
+	draft := domain.Draft{
+		AccountID: account.ID, RFCMessageID: "<attach@example.com>", Revision: 1,
+		ToJSON: "[]", CCJSON: "[]", BCCJSON: "[]", Status: "draft", RemoteSyncState: "synced",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if err := store.CreateDraft(ctx, &draft); err != nil {
+		t.Fatal(err)
+	}
+	blob := putBlob(t, store, "durable")
+	first := domain.DraftAttachment{DraftID: draft.ID, BlobID: blob.ID, Filename: "a.bin", ContentType: "application/octet-stream", SizeBytes: 8, CreatedAt: now}
+	if err := store.AddDraftAttachment(ctx, &first); err != nil {
+		t.Fatal(err)
+	}
+	read, _, err := store.GetDraft(ctx, draft.ID)
+	if err != nil || read.RemoteSyncState != "dirty" || read.UpdatedAt <= now {
+		t.Fatalf("after adding: %#v err=%v", read, err)
+	}
+
+	// A push that read the draft, then an attachment added while it ran.
+	second := domain.DraftAttachment{DraftID: draft.ID, BlobID: blob.ID, Filename: "b.bin", ContentType: "application/octet-stream", SizeBytes: 8, CreatedAt: now}
+	if err := store.AddDraftAttachment(ctx, &second); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordDraftPush(ctx, draft.ID, read.UpdatedAt, mailbox.ID, 7, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	pushed, _, err := store.GetDraft(ctx, draft.ID)
+	if err != nil || pushed.RemoteSyncState != "dirty" || pushed.RemoteUID == nil || *pushed.RemoteUID != 1 {
+		t.Fatalf("a push of an older version: %#v err=%v", pushed, err)
+	}
+	if err := store.RecordDraftPush(ctx, draft.ID, pushed.UpdatedAt, mailbox.ID, 7, 2, now); err != nil {
+		t.Fatal(err)
+	}
+	if synced, _, _ := store.GetDraft(ctx, draft.ID); synced.RemoteSyncState != "synced" {
+		t.Fatalf("a push of the current version left %q", synced.RemoteSyncState)
+	}
+
+	if err := store.QueueDraftDelivery(ctx, draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	late := domain.DraftAttachment{DraftID: draft.ID, BlobID: blob.ID, Filename: "c.bin", ContentType: "application/octet-stream", SizeBytes: 8, CreatedAt: now}
+	if err := store.AddDraftAttachment(ctx, &late); !errors.Is(err, ports.ErrConflict) {
+		t.Fatalf("adding to a queued draft: %v, want a conflict", err)
+	}
+	if err := store.DeleteDraftAttachment(ctx, draft.ID, first.ID); !errors.Is(err, ports.ErrConflict) {
+		t.Fatalf("removing from a queued draft: %v, want a conflict", err)
+	}
+	if _, attachments, _ := store.GetDraft(ctx, draft.ID); len(attachments) != 2 {
+		t.Fatalf("the queued draft has %d attachments, want 2", len(attachments))
+	}
+}

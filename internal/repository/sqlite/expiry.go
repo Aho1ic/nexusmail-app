@@ -4,30 +4,21 @@ package sqlite
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"strings"
+	"database/sql"
 
 	"nexusmail/internal/domain"
 )
 
-// AddressTombstonePrefix domain-separates the tombstone digest from any other hash
-// of the same address. A pipe is used rather than a NUL because the hosted backend
-// computes the same digest in SQL, where a NUL character is not permitted in text —
-// the two implementations must agree byte for byte or a retired address could be
-// re-issued.
-const AddressTombstonePrefix = "nexusmail-address-tombstone-v1|"
+// AddressTombstonePrefix is domain.AddressTombstonePrefix, kept for callers here.
+const AddressTombstonePrefix = domain.AddressTombstonePrefix
 
-// AddressDigest is the digest recorded in a tombstone. It is a domain-separated
-// SHA-256, not a keyed one: the reversal resistance comes from the address's own
-// entropy, which §9.3 requires to be at least 128 random bits on the official free
-// tier. A short, guessable custom local part would be reversible by enumeration — the
-// tombstone record is only as private as the address was unguessable, which is why
-// the official path does not accept short custom names.
-func AddressDigest(address string) string {
-	sum := sha256.Sum256([]byte(AddressTombstonePrefix + strings.ToLower(strings.TrimSpace(address))))
-	return hex.EncodeToString(sum[:])
-}
+// AddressDigest is the digest recorded in a tombstone (domain.AddressTombstoneDigest).
+// It is a domain-separated SHA-256, not a keyed one: the reversal resistance comes
+// from the address's own entropy, which §9.3 requires to be at least 128 random bits
+// on the official free tier. A short, guessable custom local part would be reversible
+// by enumeration — the tombstone record is only as private as the address was
+// unguessable, which is why the official path does not accept short custom names.
+func AddressDigest(address string) string { return domain.AddressTombstoneDigest(address) }
 
 // ExpireMailboxes closes mailboxes whose read window has passed and returns the
 // rows it transitioned. The comparison uses the caller's authoritative timestamp,
@@ -150,7 +141,19 @@ func (s *Store) PurgeExpiredMailboxes(ctx context.Context, nowMs, graceMs int64,
 			return nil, err
 		}
 	}
+	// Expired tombstones and the idempotency records of mailboxes already gone are
+	// pruned on every sweep, before the early return below: a sweep with no mailbox
+	// to delete used to skip them, so after the last purge they waited for the next
+	// mailbox to expire, however long that took (2026-12-18 R17).
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM gw_address_tombstones WHERE expires_at_ms <= ?`, nowMs,
+	); err != nil {
+		return nil, err
+	}
 	if len(ids) == 0 {
+		if err := pruneDetachedIdempotency(ctx, tx, nowMs); err != nil {
+			return nil, err
+		}
 		return nil, tx.Commit()
 	}
 
@@ -192,24 +195,25 @@ func (s *Store) PurgeExpiredMailboxes(ctx context.Context, nowMs, graceMs int64,
 	); err != nil {
 		return nil, err
 	}
-	// Expired tombstones are pruned in the same pass, so the table cannot grow without
-	// bound and the retention window is actually enforced rather than documented.
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM gw_address_tombstones WHERE expires_at_ms <= ?`, nowMs,
-	); err != nil {
-		return nil, err
-	}
-	// Idempotency records whose mailbox is gone go once they are past the §9.3 window (2026-12-01 R51).
-	if _, err := tx.ExecContext(ctx,
-		`DELETE FROM gw_idempotency WHERE mailbox_id IS NULL AND created_at_ms <= ?`,
-		nowMs-domain.IdempotencyRetentionMs,
-	); err != nil {
+	// The deleted mailboxes' own idempotency records are detached by the delete,
+	// so they are pruned after it.
+	if err := pruneDetachedIdempotency(ctx, tx, nowMs); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return ids, nil
+}
+
+// pruneDetachedIdempotency drops idempotency records whose mailbox is gone once
+// they are past the §9.3 window (2026-12-01 R51).
+func pruneDetachedIdempotency(ctx context.Context, tx *sql.Tx, nowMs int64) error {
+	_, err := tx.ExecContext(ctx,
+		`DELETE FROM gw_idempotency WHERE mailbox_id IS NULL AND created_at_ms <= ?`,
+		nowMs-domain.IdempotencyRetentionMs,
+	)
+	return err
 }
 
 // TombstoneRetentionMs is how long a retired address stays on record (§9.7 suggests

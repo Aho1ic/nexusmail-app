@@ -26,6 +26,8 @@ export type MessageDetails = { message: Message; attachments: Attachment[]; otp_
 // capped means more unread mail remained than one call may touch; partial means
 // some accounts failed while the reported messages were still applied.
 export type MarkReadResult = { updated: number; capped?: boolean; partial?: boolean }
+// A file stored with a draft (the server's DraftAttachment), sent with it.
+export type DraftAttachment = { id: number; draft_id: number; filename: string; content_type: string; size_bytes: number; position: number; created_at: number }
 export type Draft = {
   id: number; account_id: number; revision: number; to: string; cc: string; bcc: string;
   subject: string; body_text: string; status: string; remote_sync_state: string; updated_at: number;

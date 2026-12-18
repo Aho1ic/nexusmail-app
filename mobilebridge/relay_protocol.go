@@ -73,8 +73,13 @@ var (
 var relayMailPorts = map[int]bool{993: true, 465: true, 587: true, 143: true}
 
 // relayTokenHosts are the only HTTPS hosts the relay forwards to: the OAuth token endpoints a Google or Microsoft
-// mailbox refreshes its access token at. Without them such a mailbox would stop at the refresh, before IMAP.
-var relayTokenHosts = map[string]bool{"oauth2.googleapis.com": true, "login.microsoftonline.com": true}
+// mailbox refreshes its access token at (without them such a mailbox would stop at the refresh, before IMAP), and
+// Microsoft Graph with the host its attachment upload sessions are on, where an Outlook mailbox read over Graph
+// receives and sends its mail.
+var relayTokenHosts = map[string]bool{
+	"oauth2.googleapis.com": true, "login.microsoftonline.com": true,
+	"graph.microsoft.com": true, "outlook.office.com": true,
+}
 
 // Names that only mean something on a local network.
 var relayLocalSuffixes = []string{".local", ".localhost", ".localdomain", ".internal", ".lan", ".home.arpa"}

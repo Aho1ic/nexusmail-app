@@ -9,7 +9,7 @@ import (
 func TestComposeSubmissionCarriesTheDisplayNameSafely(t *testing.T) {
 	message := outgoingFixture()
 	message.FromName = "张三, \"Ops\""
-	mime, from, _, err := composeSubmission("sender@example.test", message)
+	mime, from, _, err := composeSubmission("sender@example.test", message, false)
 	if err != nil || from != "sender@example.test" {
 		t.Fatalf("compose: %v %q", err, from)
 	}
@@ -23,7 +23,7 @@ func TestComposeSubmissionCarriesTheDisplayNameSafely(t *testing.T) {
 	}
 	for _, bad := range []string{"name\r\nBcc: x@y.test", string(make([]byte, 257)), "\xff"} {
 		message.FromName = bad
-		if _, _, _, err := composeSubmission("sender@example.test", message); err == nil {
+		if _, _, _, err := composeSubmission("sender@example.test", message, false); err == nil {
 			t.Fatalf("%q passed validation", bad)
 		}
 	}
@@ -33,7 +33,7 @@ func TestComposeSubmissionCarriesTheDisplayNameSafely(t *testing.T) {
 func TestAnAliasIsTheFromLineAndTheMailboxTheEnvelope(t *testing.T) {
 	message := outgoingFixture()
 	message.EnvelopeFrom = "me@example.test"
-	mime, envelope, _, err := composeSubmission("alias@example.test", message)
+	mime, envelope, _, err := composeSubmission("alias@example.test", message, false)
 	if err != nil || envelope != "me@example.test" {
 		t.Fatalf("compose: %v %q", err, envelope)
 	}
@@ -46,7 +46,7 @@ func TestAnAliasIsTheFromLineAndTheMailboxTheEnvelope(t *testing.T) {
 	}
 	for _, bad := range []string{"not-an-address", "Name <me@example.test>", "me@example.test\r\nBcc: x@y.test"} {
 		message.EnvelopeFrom = bad
-		if _, _, _, err := composeSubmission("alias@example.test", message); err == nil {
+		if _, _, _, err := composeSubmission("alias@example.test", message, false); err == nil {
 			t.Fatalf("envelope %q passed validation", bad)
 		}
 	}

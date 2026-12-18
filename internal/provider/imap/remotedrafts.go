@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/mail"
 	"slices"
@@ -37,7 +38,7 @@ func (s *Supervisor) SyncDraft(ctx context.Context, draftID int64) error {
 	if err != nil {
 		return err
 	}
-	mailbox, err := s.repo.GetMailboxByRole(ctx, draft.AccountID, "drafts")
+	mailbox, err := s.draftMailbox(ctx, draft)
 	if err != nil {
 		return ports.Unavailablef("remote drafts mailbox is unavailable")
 	}
@@ -112,15 +113,32 @@ func (s *Supervisor) SyncDraft(ctx context.Context, draftID int64) error {
 		// The copy is found by its Message-ID instead; if even that fails, no UID is
 		// stored rather than a wrong one.
 		uid, validity := replaceDraftCopies(client, mailbox.RemoteName, draft.RFCMessageID)
-		return s.repo.UpdateDraftRemote(ctx, draft.ID, mailbox.ID, validity, uid, now, "synced", nil)
+		return s.repo.RecordDraftPush(ctx, draft.ID, draft.UpdatedAt, mailbox.ID, validity, uid, now)
 	}
-	if draft.RemoteUID != nil && draft.RemoteUIDValidity != nil && *draft.RemoteUIDValidity == appended.UIDValidity {
+	// The copy being replaced is in this mailbox only when the row says so: a UID
+	// and UIDVALIDITY name a message within one mailbox, and an account may have
+	// several drafts folders whose UIDVALIDITY happen to match (2026-12-18 R02).
+	if draft.RemoteMailboxID != nil && *draft.RemoteMailboxID == mailbox.ID &&
+		draft.RemoteUID != nil && draft.RemoteUIDValidity != nil && *draft.RemoteUIDValidity == appended.UIDValidity {
 		if _, selectErr := client.Select(mailbox.RemoteName, nil).Wait(); selectErr == nil {
 			// Best effort, as it always was: the new copy is in place either way.
 			_ = deleteDraftCopies(client, goimap.UIDSetNum(goimap.UID(*draft.RemoteUID)))
 		}
 	}
-	return s.repo.UpdateDraftRemote(ctx, draft.ID, mailbox.ID, appended.UIDValidity, uint32(appended.UID), now, "synced", nil)
+	return s.repo.RecordDraftPush(ctx, draft.ID, draft.UpdatedAt, mailbox.ID, appended.UIDValidity, uint32(appended.UID), now)
+}
+
+// draftMailbox is where a draft's copy is written: the mailbox its last copy
+// went to while that folder is still known, otherwise the account's drafts
+// folder. Writing the new copy beside the old one lets it be replaced in place.
+func (s *Supervisor) draftMailbox(ctx context.Context, draft domain.Draft) (domain.Mailbox, error) {
+	if draft.RemoteMailboxID != nil {
+		if mailbox, err := s.repo.GetMailbox(ctx, *draft.RemoteMailboxID); err == nil &&
+			mailbox.AccountID == draft.AccountID && mailbox.Role == "drafts" {
+			return mailbox, nil
+		}
+	}
+	return s.repo.GetMailboxByRole(ctx, draft.AccountID, "drafts")
 }
 
 // replaceDraftCopies locates a draft's copies in its remote mailbox by Message-ID,
@@ -195,9 +213,18 @@ func (s *Supervisor) DeleteRemoteDraftCopy(ctx context.Context, draft domain.Dra
 	if draft.RemoteMailboxID == nil {
 		return nil
 	}
-	mailbox, err := s.repo.GetMailboxByRole(ctx, draft.AccountID, "drafts")
+	// The copy is in the mailbox the row recorded, not in whichever folder holds
+	// the drafts role now: with two drafts folders the same UID and UIDVALIDITY
+	// could name another draft (2026-12-18 R02).
+	mailbox, err := s.repo.GetMailbox(ctx, *draft.RemoteMailboxID)
+	if errors.Is(err, ports.ErrNotFound) {
+		return nil
+	}
 	if err != nil {
 		return err
+	}
+	if mailbox.AccountID != draft.AccountID {
+		return nil
 	}
 	rt, err := s.runtime(draft.AccountID)
 	if err != nil {

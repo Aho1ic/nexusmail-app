@@ -99,7 +99,14 @@ func (s *Server) addDraftAttachment(c *gin.Context) {
 	// draft that does not exist used to leave up to MaxOutboundBytes on disk that
 	// nothing can ever reclaim once AddDraftAttachment hit the foreign key. Going
 	// through s.drafts also gives this route the same 404/409 as the rest of them.
-	if _, _, err := s.drafts.Get(c.Request.Context(), id); err != nil {
+	draft, _, err := s.drafts.Get(c.Request.Context(), id)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if err := draftservice.Editable(draft); err != nil {
+		// Refused before the bytes are stored, for the same reason as a missing
+		// draft; AddDraftAttachment checks again under the write lock.
 		writeError(c, err)
 		return
 	}
@@ -123,6 +130,7 @@ func (s *Server) addDraftAttachment(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	s.drafts.AttachmentsChanged(id)
 	c.JSON(201, attachment)
 }
 
@@ -167,6 +175,7 @@ func (s *Server) deleteDraftAttachment(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
+	s.drafts.AttachmentsChanged(draftID)
 	c.Status(204)
 }
 func (s *Server) sendDraft(c *gin.Context) {

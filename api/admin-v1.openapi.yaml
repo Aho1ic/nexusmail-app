@@ -16,6 +16,18 @@ info:
 
     Routes whose data source this deployment lacks answer 501 with a machine code and a reason naming what is
     missing, after the same authorization.
+
+    API keys: a script may call the feedback routes and POST /releases/report with `X-NexusMail-API-Key: nmk_<id>_<secret>` instead of a
+    session (not `Authorization`, which the public entry's proxy uses for its own sign-in and strips). A request
+    carrying the header is judged by the key alone: cookies are ignored, and CSRF, origin and the second factor do
+    not apply. Each feedback route lists the scope that opens it; a route that lists none (banning an account, the
+    AI routes) is session-only and answers a key with 403 `scope_missing`. An unknown, wrong, revoked or expired
+    key answers 401 `api_key_invalid`, the cases not told apart. Keys are managed under /api-keys.
+
+    Scopes: `feedback.posts.read` (summary, posts, a thread, images), `feedback.posts.write` (edit a post, reply,
+    note, follow-up, review a comment), `feedback.requirements.read` (requirements, CSV, tags),
+    `feedback.requirements.write` (create, edit and merge requirements, rename a tag), `releases.report` (report a
+    release seen in a store; it cannot edit or delete anything).
 servers:
   - url: /api/admin/v1
 paths:
@@ -287,6 +299,61 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
 
+  /auth/trusted-devices:
+    get:
+      summary: The browsers still trusted, and the limits the current session works under (any live session)
+      responses:
+        '200':
+          description: Trusted devices
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrustedDeviceList' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Trust this browser (owner.recovery, a second factor from the last 5 minutes, CSRF)
+      description: >-
+        Sets the HttpOnly cookie `__Host-nexusmail_admin_device` for 30 days; the store keeps only a hash of its
+        secret. While the trust holds, this browser's sessions may stay idle 8 hours instead of 15 minutes and a second
+        factor counts 30 minutes instead of 5 for high-risk actions; the 12-hour absolute limit does not change. A
+        sign-out keeps the cookie, so the next sign-in on this browser is trusted again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 60 }
+      responses:
+        '201':
+          description: Trusted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrustedDeviceChange' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /auth/trusted-devices/{id}:
+    delete:
+      summary: Stop trusting a device (a live session and CSRF; no second factor, since it lowers trust)
+      description: >-
+        Every session that carried the device is back to the ordinary limits at once. Revoking the caller's own device
+        also clears its cookie.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Revoked
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TrustedDeviceChange' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
   /auth/logout:
     post:
       summary: End the session and clear its cookies (needs CSRF)
@@ -320,10 +387,874 @@ paths:
                 properties:
                   server_time_ms: { type: integer, format: int64 }
                   environment: { type: string }
-                  timezone: { type: string }
+                  timezone: { type: string, description: 'The IANA zone the console writes times in (NEXUSMAIL_ADMIN_DISPLAY_TIMEZONE, default UTC). Times sent stay UTC milliseconds.' }
                   data_delay_ms: { type: integer, format: int64, description: Omitted when unmeasured. }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+
+  /status:
+    get:
+      summary: Whether each dependency the console reads is reachable now, for the status bar (any session)
+      description: >-
+        Each component is checked with a short timeout. Only a state and a round-trip time are reported; an error's
+        text is never sent, since it can name a host or a database. The gateway is not checked: the console has no
+        dealings with the service that holds users' mail.
+      responses:
+        '200':
+          description: The components
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, checked_at_ms, components]
+                properties:
+                  version: { type: string }
+                  checked_at_ms: { type: integer, format: int64 }
+                  components:
+                    type: array
+                    items:
+                      type: object
+                      required: [key, state, latency_ms]
+                      properties:
+                        key: { type: string, enum: [admin_database, control_database, control_api, feedback_database] }
+                        state: { type: string, enum: [ok, down, 'off'], description: "off: not configured in this deployment" }
+                        latency_ms: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+
+  /api-keys:
+    get:
+      summary: The API keys, newest first (apikeys.manage, fresh second factor)
+      description: A key's value is never listed; only its prefix, which names it without opening anything.
+      responses:
+        '200':
+          description: The keys and what a key may be
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, scopes, header, max_active]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/APIKey' }
+                  scopes:
+                    type: array
+                    items: { $ref: '#/components/schemas/APIKeyScope' }
+                  header: { type: string, description: The request header a key is sent in. }
+                  max_active: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Make a key (apikeys.manage, fresh second factor)
+      description: >-
+        The response carries the key's full value. It is shown this once, stored only as a SHA-256 hash, and never
+        written to the audit chain or a log; the audit records the name, the scopes and the expiry.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scopes, expires_in_days]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 40 }
+                scopes:
+                  type: array
+                  minItems: 1
+                  items: { $ref: '#/components/schemas/APIKeyScope' }
+                expires_in_days: { type: integer, minimum: 1, maximum: 365 }
+      responses:
+        '201':
+          description: The key and its value, sent with Cache-Control no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, value]
+                properties:
+                  key: { $ref: '#/components/schemas/APIKey' }
+                  value: { type: string, description: 'nmk_<id>_<secret>; not retrievable again.' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { description: 'too_many_keys: the active-key limit is reached', $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /api-keys/{id}/revoke:
+    post:
+      summary: Revoke a key at once (apikeys.manage, fresh second factor)
+      description: Revoking a revoked key keeps its first revocation time. Keys are never deleted, so the audit chain's api-key actors stay resolvable.
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The key, now revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key]
+                properties:
+                  key: { $ref: '#/components/schemas/APIKey' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /jobs:
+    get:
+      summary: The control plane's periodic jobs, their last run and the switch (jobs.read)
+      description: >-
+        The jobs are defined in the control plane's code; there is no route to add one. Active jobs come first. A run
+        records counts (`summary`) and a machine `reason`, never an error's text.
+      responses:
+        '200':
+          description: The jobs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [switch, items, poll_every_ms]
+                properties:
+                  switch: { $ref: '#/components/schemas/JobSwitch' }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Job' }
+                  poll_every_ms: { type: integer, description: How long a pause or a run request takes at most to reach the scheduler. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { description: 'not_implemented: no control database is configured', $ref: '#/components/responses/Error' }
+  /jobs/pause-all:
+    post:
+      summary: Pause every job, on top of each job's own pause (jobs.write)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PauseRequest' }
+      responses:
+        '200':
+          description: The switch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [switch]
+                properties:
+                  switch: { $ref: '#/components/schemas/JobSwitch' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { description: 'not_implemented: no control database is configured', $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /jobs/resume-all:
+    post:
+      summary: Lift the pause that covers every job; a job paused on its own stays paused (jobs.write)
+      responses:
+        '200':
+          description: The switch
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [switch]
+                properties:
+                  switch: { $ref: '#/components/schemas/JobSwitch' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { description: 'not_implemented: no control database is configured', $ref: '#/components/responses/Error' }
+  /jobs/runs:
+    get:
+      summary: Runs newest first, kept 14 days, every job's or one job's, optionally of one outcome (jobs.read)
+      parameters:
+        - name: job
+          in: query
+          description: A job's key; absent for every job.
+          schema: { type: string }
+        - name: outcome
+          in: query
+          schema: { type: string, enum: [running, succeeded, failed, interrupted] }
+        - name: before
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+      responses:
+        '200':
+          description: One page of runs, and the kept window's counts by outcome for the same job (or every job), whatever the outcome asked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_before, counts]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/JobRun' }
+                  next_before: { type: integer, format: int64, description: The cursor for the next page; 0 on the last. }
+                  counts:
+                    type: object
+                    required: [all, running, succeeded, failed, interrupted]
+                    properties:
+                      all: { type: integer }
+                      running: { type: integer }
+                      succeeded: { type: integer }
+                      failed: { type: integer }
+                      interrupted: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { description: 'resource_not_found: no such job', $ref: '#/components/responses/Error' }
+        '422': { description: 'validation_failed: an unknown outcome', $ref: '#/components/responses/Error' }
+        '501': { description: 'not_implemented: no control database is configured', $ref: '#/components/responses/Error' }
+  /jobs/{key}/pause:
+    post:
+      summary: Pause a job's runs; a run in progress finishes, a pending run request is dropped (jobs.write)
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PauseRequest' }
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job]
+                properties:
+                  job: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { description: 'not_implemented: no control database is configured', $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { description: 'job_inactive: the control plane does not run this job', $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /jobs/{key}/resume:
+    post:
+      summary: Resume a job (jobs.write)
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job]
+                properties:
+                  job: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { description: 'not_implemented: no control database is configured', $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /jobs/{key}/run:
+    post:
+      summary: Ask the scheduler to run a job within poll_every_ms (jobs.write)
+      description: Refused for a paused job or under the switch (409 job_paused), and for an inactive one (409 job_inactive).
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '202':
+          description: The request is recorded
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job]
+                properties:
+                  job: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { description: 'not_implemented: no control database is configured', $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /github:
+    get:
+      summary: The GitHub workbench's header (feedback.read)
+      description: >-
+        The configured repository as of the last sync, how that sync went, and how many items are unread. `configured`
+        false means NEXUSMAIL_ADMIN_GITHUB_REPO is not set; `synced` false means no sync has succeeded yet.
+      responses:
+        '200':
+          description: The header
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitHubOverview' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /github/sync:
+    post:
+      summary: Read what changed on GitHub now, as the 5-minute timer would (feedback.write)
+      description: >-
+        A sync that reached GitHub and failed still answers 200, with `sync.ok` false and a machine `problem`. Answers 409
+        `github_off` when no repository is configured. Audited with the number of items changed.
+      responses:
+        '200':
+          description: The sync's result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sync]
+                properties:
+                  sync: { $ref: '#/components/schemas/GitHubSync' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+
+  /github/growth:
+    get:
+      summary: The repository's daily counts (feedback.read)
+      parameters:
+        - { name: days, in: query, schema: { type: integer, minimum: 1, maximum: 366, default: 90 } }
+      responses:
+        '200':
+          description: One point per day (UTC) a sync ran, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/GitHubGrowth' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /github/items:
+    get:
+      summary: Issues and pull requests, most recently updated first (feedback.read)
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [issue, pull] } }
+        - { name: state, in: query, schema: { type: string, enum: [open, closed] } }
+        - { name: read, in: query, schema: { type: string, enum: [read, unread] } }
+        - { name: progress, in: query, schema: { type: string, enum: [pending, in_progress, done] } }
+        - { name: label, in: query, schema: { type: string } }
+        - { name: q, in: query, description: 'Searches title, body, author and comments; "#12" finds a number', schema: { type: string, maxLength: 200 } }
+      responses:
+        '200':
+          description: The items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/GitHubItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /github/issues:
+    post:
+      summary: Open an issue on GitHub as the token's account (feedback.write)
+      description: Labels must already exist in the repository. Audited by labels and length, not by the text.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, maxLength: 256 }
+                body: { type: string, maxLength: 65000 }
+                labels: { type: array, maxItems: 20, items: { type: string } }
+      responses:
+        '201':
+          description: The new issue
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item]
+                properties:
+                  item: { $ref: '#/components/schemas/GitHubItem' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /github/items/{number}:
+    get:
+      summary: One item with its whole conversation (feedback.read)
+      description: Reading does not mark it read; the page calls POST /github/items/{number}/read once it has shown it.
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: The thread
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitHubThread' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /github/items/{number}/read:
+    post:
+      summary: Mark read (feedback.read; the console's own state, not audited)
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: The item
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item]
+                properties:
+                  item: { $ref: '#/components/schemas/GitHubItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Mark unread (feedback.read; the console's own state, not audited)
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: The item
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item]
+                properties:
+                  item: { $ref: '#/components/schemas/GitHubItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
+  /github/items/{number}/triage:
+    put:
+      summary: Set the console's progress and linked requirement (feedback.write; never sent to GitHub)
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [progress]
+              properties:
+                progress: { type: string, enum: [pending, in_progress, done] }
+                requirement: { type: string, description: 'REQ-123, or empty to unlink' }
+      responses:
+        '200':
+          description: The item
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item]
+                properties:
+                  item: { $ref: '#/components/schemas/GitHubItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+
+  /github/items/{number}/labels:
+    put:
+      summary: Replace the item's labels on GitHub (feedback.write)
+      description: Every label must already exist in the repository, so a typo cannot create one on a public repository.
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [labels]
+              properties:
+                labels: { type: array, maxItems: 20, items: { type: string } }
+      responses:
+        '200':
+          description: The item
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item]
+                properties:
+                  item: { $ref: '#/components/schemas/GitHubItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /github/items/{number}/state:
+    post:
+      summary: Close or reopen on GitHub (feedback.write)
+      description: Closing moves the console's progress to done; reopening a done item moves it back to pending.
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: { type: string, enum: [open, closed] }
+                reason: { type: string, enum: [completed, not_planned] }
+      responses:
+        '200':
+          description: The item
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item]
+                properties:
+                  item: { $ref: '#/components/schemas/GitHubItem' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /github/items/{number}/comments:
+    post:
+      summary: Comment on GitHub as the token's account (feedback.write)
+      description: Commenting marks the item read. Audited by length, not by the text.
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, maxLength: 65000 }
+      responses:
+        '201':
+          description: The comment
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [comment]
+                properties:
+                  comment: { $ref: '#/components/schemas/GitHubComment' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+
+  /github/items/{number}/translate:
+    post:
+      summary: The thread in Simplified Chinese (feedback.read)
+      description: >-
+        Uses the feedback feature's AI route. The translation is saved and reused until the thread changes. Answers 409
+        `translate_off` when no AI route is configured.
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: The translation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [translation]
+                properties:
+                  translation: { $ref: '#/components/schemas/GitHubTranslation' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
+
+  /products:
+    get:
+      summary: The product matrix, all four platforms in order (products.read)
+      description: >-
+        A platform's versions are not stored on it: `store` and `beta` are the newest published release in each
+        channel of the changelog, null when there is none. A platform nobody has described yet is `unset`.
+      responses:
+        '200':
+          description: The platforms
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, sync]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Product' }
+                  sync: { $ref: '#/components/schemas/ReleaseSync' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /products/sync:
+    post:
+      summary: Read every release source now, as the 30-minute timer would (products.write)
+      description: >-
+        Waits for a sync already running rather than run beside it. Each source's result is in `sync.sources`; one
+        source failing does not stop the others. Answers 409 `sync_off` when the console reads no source. Audited
+        with the number of releases recorded.
+      responses:
+        '200':
+          description: The sources after the check
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sync, recorded]
+                properties:
+                  sync: { $ref: '#/components/schemas/ReleaseSync' }
+                  recorded: { type: integer, description: Releases this check added or published. }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /releases/report:
+    post:
+      summary: Report a release seen in a store (products.write, or an API key with releases.report)
+      description: >-
+        For the release machine (scripts/release-report.py), which checks a store the console cannot reach. The
+        release is published as source `release_script`; a draft of the same version is published with its own
+        notes. Reporting a version already published changes nothing and answers 200 with `recorded` false. The
+        platform's status only moves forward (a store release makes it live, a beta makes an unset or planned one
+        beta, a paused one is left), and an empty store link or minimum system is filled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [product, channel, version]
+              properties:
+                product: { $ref: '#/components/schemas/ProductKey' }
+                channel: { $ref: '#/components/schemas/ReleaseChannel' }
+                version: { type: string, maxLength: 40 }
+                notes: { type: string, description: 'Cut to 8000 characters.' }
+                released_at_ms: { type: integer, format: int64, description: '0 or absent: dated now.' }
+                store_url: { type: string, description: 'An https address, or empty.' }
+                min_os: { type: string, maxLength: 60 }
+      responses:
+        '200':
+          description: Already in the changelog
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReleaseReport' }
+        '201':
+          description: Recorded
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReleaseReport' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /products/{key}:
+    patch:
+      summary: Edit a platform's status, store link, minimum system or note (products.write)
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ProductKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { $ref: '#/components/schemas/ProductStatus' }
+                store_url: { type: string, description: 'An https address, or empty to clear.' }
+                min_os: { type: string, maxLength: 60 }
+                note: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: The platform
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [product]
+                properties:
+                  product: { $ref: '#/components/schemas/Product' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /releases:
+    get:
+      summary: The changelog, drafts first then published newest first (products.read)
+      parameters:
+        - name: product
+          in: query
+          schema: { $ref: '#/components/schemas/ProductKey' }
+        - name: state
+          in: query
+          schema: { type: string, enum: [draft, published] }
+      responses:
+        '200':
+          description: The releases, at most 200
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Release' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Record a draft release (products.write)
+      description: A draft has no release date and does not move the matrix until it is published.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [product, version, channel]
+              properties:
+                product: { $ref: '#/components/schemas/ProductKey' }
+                version: { type: string, minLength: 1, maxLength: 40 }
+                channel: { $ref: '#/components/schemas/ReleaseChannel' }
+                title: { type: string, maxLength: 120 }
+                notes: { type: string, maxLength: 8000 }
+      responses:
+        '201':
+          description: The draft
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [release]
+                properties:
+                  release: { $ref: '#/components/schemas/Release' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { description: 'duplicate_version: the product already has this version in this channel', $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /releases/{id}:
+    patch:
+      summary: Edit a release (products.write)
+      description: >-
+        A draft may change anything but its release date. A published release keeps its product, version and channel
+        (what users were told) but its title, notes and release date may be corrected; the date decides which release
+        the matrix shows as current.
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                product: { $ref: '#/components/schemas/ProductKey' }
+                version: { type: string, minLength: 1, maxLength: 40 }
+                channel: { $ref: '#/components/schemas/ReleaseChannel' }
+                title: { type: string, maxLength: 120 }
+                notes: { type: string, maxLength: 8000 }
+                released_at_ms: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: The release
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [release]
+                properties:
+                  release: { $ref: '#/components/schemas/Release' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a draft (products.write)
+      description: A published release cannot be deleted (409 release_published); users were told about it.
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The deleted draft
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [release]
+                properties:
+                  release: { $ref: '#/components/schemas/Release' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /releases/{id}/publish:
+    post:
+      summary: Publish a draft, dated now (products.write)
+      description: Refused without notes (422), and for a release already published (409 release_published).
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The published release
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [release]
+                properties:
+                  release: { $ref: '#/components/schemas/Release' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
 
   /overview:
     get:
@@ -1176,8 +2107,601 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '501': { $ref: '#/components/responses/NotImplemented' }
 
+  # Feedback board (the public board, cmd/feedback): the 留言 inbox and the 需求单 pool. Data lives in the board's own
+  # PostgreSQL database (NEXUSMAIL_ADMIN_FEEDBACK_DSN); without it every route answers 501.
+  /feedback/summary:
+    get:
+      summary: Inbox counts for the tabs and chips, and whether AI grouping is configured (feedback.read)
+      responses:
+        '200':
+          description: The counts
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FeedbackSummary' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/posts:
+    get:
+      summary: Posts in one inbox tab, filtered (feedback.read)
+      parameters:
+        - { name: tab, in: query, schema: { type: string, enum: [pending, unreplied, handled, all], default: pending } }
+        - { name: review, in: query, schema: { $ref: '#/components/schemas/FeedbackReview' } }
+        - { name: kind, in: query, schema: { $ref: '#/components/schemas/FeedbackKind' } }
+        - { name: product, in: query, schema: { $ref: '#/components/schemas/FeedbackProduct' } }
+        - name: progress
+          in: query
+          description: A progress value, "none" for posts with none, or "closed" for fixed, done and won't do.
+          schema: { type: string }
+        - { name: followup, in: query, schema: { type: string, enum: [replied, unreplied] } }
+        - { name: visibility, in: query, schema: { type: string, enum: [public, private] } }
+        - name: q
+          in: query
+          description: '#id, words of the title or body, the author''s name or email; at most 100 characters.'
+          schema: { type: string, maxLength: 100 }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - $ref: '#/components/parameters/Limit100'
+      responses:
+        '200':
+          description: A page of posts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FeedbackPost' } }
+                  total: { type: integer }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/posts/{id}:
+    get:
+      summary: One post with every comment, internal notes included, its history and its requirement (feedback.read)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The thread
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [post, comments, events, requirement]
+                properties:
+                  post: { $ref: '#/components/schemas/FeedbackPost' }
+                  comments: { type: array, items: { $ref: '#/components/schemas/FeedbackComment' } }
+                  events: { type: array, items: { $ref: '#/components/schemas/FeedbackEvent' }, description: Oldest first }
+                  requirement:
+                    nullable: true
+                    allOf: [{ $ref: '#/components/schemas/FeedbackRequirement' }]
+                  author_banned: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+    patch:
+      summary: Moderate a post, set its progress, mark it handled, or link it to a requirement (feedback.write, audited)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                review: { $ref: '#/components/schemas/FeedbackReview' }
+                progress: { $ref: '#/components/schemas/FeedbackProgress' }
+                handled: { type: boolean }
+                private: { type: boolean }
+                requirement_id: { type: integer, format: int64, description: 0 unlinks. }
+      responses:
+        '200':
+          description: The post as it now is
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [post]
+                properties:
+                  post: { $ref: '#/components/schemas/FeedbackPost' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/posts/{id}/replies:
+    post:
+      summary: Reply as the team (feedback.write, audited by length only)
+      description: >-
+        A public reply shows on the board and approves a post still awaiting review (recorded as the system's
+        change); a reply with public false is seen by the author alone. Either marks the post unread for its author
+        and ends the author's wait if they had written back. progress, when sent, is applied in the same step and
+        recorded as the team's change.
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body, public]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 8000 }
+                public: { type: boolean }
+                progress: { $ref: '#/components/schemas/FeedbackProgress' }
+      responses:
+        '201': { $ref: '#/components/responses/FeedbackCommentCreated' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/posts/{id}/notes:
+    post:
+      summary: Add an internal note only the team sees (feedback.write, audited by length only)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 8000 }
+                progress: { $ref: '#/components/schemas/FeedbackProgress' }
+      responses:
+        '201': { $ref: '#/components/responses/FeedbackCommentCreated' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/posts/{id}/followup:
+    post:
+      summary: Answer the author's message that came after the team's last reply (feedback.write, audited)
+      description: >-
+        resolved marks the post done (a closed progress is kept) and handled; reopened puts it back in progress and
+        out of handled; dismissed changes nothing else. Each ends the author's wait and is recorded in the post's
+        history. 409 nothing_awaiting when the author has not written back since the last reply.
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [resolved, reopened, dismissed] }
+      responses:
+        '200':
+          description: The post as it now is
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [post]
+                properties:
+                  post: { $ref: '#/components/schemas/FeedbackPost' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/posts/{id}/draft-reply:
+    post:
+      summary: Ask the AI route for a reply draft; nothing is sent (feedback.write)
+      description: The post and its public conversation go to the model; internal notes, names and emails do not.
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The draft, for the operator to edit
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [body]
+                properties:
+                  body: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+        '502': { $ref: '#/components/responses/Error' }
+
+  /feedback/comments/{id}/review:
+    post:
+      summary: Approve, hide or mark a user's comment as spam (feedback.write, audited)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [review]
+              properties:
+                review: { $ref: '#/components/schemas/FeedbackReview' }
+      responses:
+        '200':
+          description: The comment
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [comment]
+                properties:
+                  comment: { $ref: '#/components/schemas/FeedbackComment' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/users/{id}/ban:
+    post:
+      summary: Stop or allow a board account posting, commenting and voting (feedback.write, audited)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [banned]
+              properties:
+                banned: { type: boolean }
+      responses:
+        '200':
+          description: The new state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [banned]
+                properties:
+                  banned: { type: boolean }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/images/{id}:
+    get:
+      summary: A post's screenshot, whatever the post's review state (feedback.read)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: PNG, JPEG or WebP bytes, served no-store with a sandboxing CSP
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/videos/{id}:
+    get:
+      summary: A post's screen recording, by a redirect to a signed object-storage address good for ten minutes (feedback.read)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '302':
+          description: Found; Location is the signed address, sent no-store
+          headers:
+            Location: { schema: { type: string, format: uri } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+        '502': { $ref: '#/components/responses/Error' }
+
+  /feedback/requirements:
+    get:
+      summary: The requirement pool, filtered (feedback.read)
+      parameters:
+        - $ref: '#/components/parameters/FeedbackRequirementStatusFilter'
+        - { name: product, in: query, schema: { $ref: '#/components/schemas/FeedbackProduct' } }
+        - { name: type, in: query, schema: { type: string, enum: [feature, improvement, defect] } }
+        - { name: priority, in: query, schema: { type: string, enum: [P0, P1, P2, P3] } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: source, in: query, schema: { type: string, enum: [feedback, internal, github, ai] } }
+        - { name: q, in: query, description: REQ-n, or words of the title, schema: { type: string } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 500 } }
+      responses:
+        '200':
+          description: A page of requirements
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FeedbackRequirement' } }
+                  total: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+    post:
+      summary: Create a requirement, optionally linking posts to it (feedback.write, audited)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FeedbackRequirementInput' }
+      responses:
+        '201': { $ref: '#/components/responses/FeedbackRequirementResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/requirements.csv:
+    get:
+      summary: The filtered pool as CSV (feedback.read, audited)
+      description: >-
+        UTF-8 with a byte-order mark so spreadsheet apps read Chinese correctly; a cell that would start a formula
+        is prefixed with an apostrophe. Takes the same filters as the list, at most 5000 rows.
+      parameters:
+        - $ref: '#/components/parameters/FeedbackRequirementStatusFilter'
+        - { name: product, in: query, schema: { $ref: '#/components/schemas/FeedbackProduct' } }
+        - { name: type, in: query, schema: { type: string } }
+        - { name: priority, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: source, in: query, schema: { type: string } }
+        - { name: q, in: query, schema: { type: string } }
+      responses:
+        '200':
+          description: The CSV file, no-store
+          content:
+            text/csv: { schema: { type: string } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/requirements/{id}:
+    get:
+      summary: One requirement and the posts linked to it (feedback.read)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: The requirement
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requirement, posts]
+                properties:
+                  requirement: { $ref: '#/components/schemas/FeedbackRequirement' }
+                  posts: { type: array, items: { $ref: '#/components/schemas/FeedbackPost' } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+    patch:
+      summary: Change a requirement's fields; post_ids links more posts (feedback.write, audited)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FeedbackRequirementInput' }
+      responses:
+        '200': { $ref: '#/components/responses/FeedbackRequirementResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/requirements/{id}/merge:
+    post:
+      summary: Merge a duplicate into another requirement and close it (feedback.write, audited)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [into]
+              properties:
+                into: { type: integer, format: int64 }
+      responses:
+        '200': { $ref: '#/components/responses/FeedbackRequirementResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/tags:
+    get:
+      summary: Every requirement tag with how many requirements carry it (feedback.read)
+      responses:
+        '200':
+          description: The tags
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [tag, count]
+                      properties:
+                        tag: { type: string }
+                        count: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/tags/rename:
+    post:
+      summary: Rename a tag on every requirement, or remove it when to is empty (feedback.write, audited)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from, to]
+              properties:
+                from: { type: string, minLength: 1 }
+                to: { type: string, maxLength: 20 }
+      responses:
+        '200':
+          description: How many requirements changed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [changed]
+                properties:
+                  changed: { type: integer }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/ai/organize:
+    post:
+      summary: Group approved, unlinked posts into requirement drafts with the AI route (feedback.write, audited)
+      description: >-
+        At most 60 posts a run, leaving out posts an open draft already holds. Only titles, bodies, kinds and
+        products go to the model, never authors or emails. Nothing is created until a draft is accepted.
+      responses:
+        '200':
+          description: The new drafts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, considered]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FeedbackDraft' } }
+                  considered: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+        '502': { $ref: '#/components/responses/Error' }
+
+  /feedback/ai/drafts:
+    get:
+      summary: AI requirement drafts (feedback.read)
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [open, accepted, dismissed, all], default: open } }
+      responses:
+        '200':
+          description: The drafts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, ai_available]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FeedbackDraft' } }
+                  ai_available: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/ai/drafts/{id}/accept:
+    post:
+      summary: Accept a draft, as edited, into a new requirement or the one it matched (feedback.write, audited)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FeedbackRequirementInput' }
+      responses:
+        '200': { $ref: '#/components/responses/FeedbackRequirementResult' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
+  /feedback/ai/drafts/{id}/dismiss:
+    post:
+      summary: Dismiss a draft (feedback.write, audited)
+      parameters:
+        - $ref: '#/components/parameters/ID'
+      responses:
+        '200':
+          description: Dismissed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/AuditFailed' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
+
 components:
   parameters:
+    FeedbackRequirementStatusFilter:
+      name: status
+      in: query
+      description: A status, "open" for every status but released and closed, or "all".
+      schema: { type: string, default: open }
     ID:
       name: id
       in: path
@@ -1202,6 +2726,368 @@ components:
       schema: { type: string, enum: [routes, budgets, features, apps, alerts] }
 
   schemas:
+    PauseRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 1, maxLength: 200 }
+    JobSwitch:
+      type: object
+      required: [paused, paused_at_ms, paused_by, reason]
+      properties:
+        paused: { type: boolean }
+        paused_at_ms: { type: integer, format: int64 }
+        paused_by: { type: string }
+        reason: { type: string }
+    JobRun:
+      type: object
+      required: [id, job_key, trigger, requested_by, started_at_ms, finished_at_ms, outcome, summary, reason]
+      properties:
+        id: { type: integer, format: int64 }
+        job_key: { type: string }
+        trigger: { type: string, enum: [schedule, manual] }
+        requested_by: { type: string }
+        started_at_ms: { type: integer, format: int64 }
+        finished_at_ms: { type: integer, format: int64, description: 0 while running. }
+        outcome: { type: string, enum: [running, succeeded, failed, interrupted] }
+        summary:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+          description: Named counts, such as processed or deleted.
+        reason: { type: string, description: 'Empty, or failed, partial, store_unavailable, apple_unavailable, interrupted.' }
+    Job:
+      type: object
+      required: [key, interval_ms, run_at_start, active, paused, paused_at_ms, paused_by, pause_reason, run_requested_at_ms, next_run_at_ms, last_run, succeeded_24h, failed_24h]
+      properties:
+        key: { type: string, description: 'notifications, reconcile, housekeeping or retention.' }
+        interval_ms: { type: integer, format: int64 }
+        run_at_start: { type: boolean }
+        active: { type: boolean, description: False for a job the running control plane does not run. }
+        paused: { type: boolean }
+        paused_at_ms: { type: integer, format: int64 }
+        paused_by: { type: string }
+        pause_reason: { type: string }
+        run_requested_at_ms: { type: integer, format: int64, description: Nonzero while a run now waits for the scheduler. }
+        next_run_at_ms: { type: integer, format: int64 }
+        last_run:
+          oneOf: [{ $ref: '#/components/schemas/JobRun' }, { type: 'null' }]
+        succeeded_24h: { type: integer }
+        failed_24h: { type: integer }
+    ProductKey: { type: string, enum: [ios, mac, extension, docker] }
+    ProductStatus: { type: string, enum: [unset, planned, beta, in_review, live, paused] }
+    ReleaseChannel: { type: string, enum: [store, beta] }
+    Release:
+      type: object
+      required: [id, product, version, channel, state, source, title, notes, released_at_ms, created_at_ms, updated_at_ms]
+      properties:
+        id: { type: integer, format: int64 }
+        product: { $ref: '#/components/schemas/ProductKey' }
+        version: { type: string }
+        channel: { $ref: '#/components/schemas/ReleaseChannel' }
+        state: { type: string, enum: [draft, published] }
+        source: { $ref: '#/components/schemas/ReleaseSource' }
+        title: { type: string }
+        notes: { type: string }
+        released_at_ms: { type: integer, format: int64, description: 0 for a draft. }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+    ReleaseSource:
+      type: string
+      enum: [manual, testflight, app_store, release_script]
+      description: Who recorded the release, an operator (manual) or one of the release sources.
+    ReleaseSyncSource:
+      type: object
+      required: [source, checked_at_ms, ok, problem, seen, recorded, last_recorded_at_ms]
+      properties:
+        source: { type: string, enum: [testflight, app_store, release_script] }
+        checked_at_ms: { type: integer, format: int64, description: The last check, or the last report for release_script. }
+        ok: { type: boolean }
+        problem: { type: string, description: 'Empty, or unreachable, bad_response, store_error. Never the remote text.' }
+        seen: { type: integer }
+        recorded: { type: integer, description: Releases the last check added. }
+        last_recorded_at_ms: { type: integer, format: int64, description: When this source last added a release; 0 for never. }
+    GitHubLabel:
+      type: object
+      required: [name, color]
+      properties:
+        name: { type: string }
+        color: { type: string }
+    GitHubSync:
+      type: object
+      required: [checked_at_ms, ok, problem, changed, last_success_at_ms, every_ms]
+      properties:
+        checked_at_ms: { type: integer, format: int64 }
+        ok: { type: boolean }
+        problem:
+          type: string
+          description: '"" when ok; otherwise unreachable, unauthorized, forbidden, rate_limited, not_found, rejected, bad_response or store_error'
+        changed: { type: integer }
+        last_success_at_ms: { type: integer, format: int64 }
+        every_ms: { type: integer, format: int64 }
+    GitHubOverview:
+      type: object
+      required: [configured, translates, synced, repo, sync, unread, server_time_ms]
+      properties:
+        configured: { type: boolean }
+        translates: { type: boolean }
+        synced: { type: boolean }
+        repo:
+          type: object
+          required: [full_name, description, html_url, stars, forks, open_issues, open_pulls, labels, viewer, synced_at_ms]
+          properties:
+            full_name: { type: string }
+            description: { type: string }
+            html_url: { type: string }
+            stars: { type: integer }
+            forks: { type: integer }
+            open_issues: { type: integer }
+            open_pulls: { type: integer }
+            labels:
+              type: array
+              items: { $ref: '#/components/schemas/GitHubLabel' }
+            viewer: { type: string, description: The token's account; its comments are never new replies }
+            synced_at_ms: { type: integer, format: int64 }
+        sync: { $ref: '#/components/schemas/GitHubSync' }
+        unread: { type: integer }
+        server_time_ms: { type: integer, format: int64 }
+    GitHubItem:
+      type: object
+      required: [number, kind, state, merged, draft, title, excerpt, author, html_url, labels, comments, created_at_ms, updated_at_ms, closed_at_ms, progress, read_at_ms, requirement, unread, new_replies, last_activity_at_ms]
+      properties:
+        number: { type: integer }
+        kind: { type: string, enum: [issue, pull] }
+        state: { type: string, enum: [open, closed] }
+        merged: { type: boolean }
+        draft: { type: boolean }
+        title: { type: string }
+        excerpt: { type: string, description: The body's first 160 characters on one line }
+        author: { type: string }
+        html_url: { type: string }
+        labels: { type: array, items: { type: string } }
+        comments: { type: integer }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+        closed_at_ms: { type: integer, format: int64 }
+        progress: { type: string, enum: [pending, in_progress, done] }
+        read_at_ms: { type: integer, format: int64 }
+        requirement: { type: string }
+        unread: { type: boolean, description: Something by someone else is newer than the last read }
+        new_replies: { type: integer, description: Comments by someone else since the last read }
+        last_activity_at_ms: { type: integer, format: int64 }
+    GitHubComment:
+      type: object
+      required: [id, author, body, html_url, created_at_ms, mine, new]
+      properties:
+        id: { type: integer, format: int64 }
+        author: { type: string }
+        body: { type: string }
+        html_url: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        mine: { type: boolean }
+        new: { type: boolean }
+    GitHubTranslation:
+      type: object
+      required: [text, created_at_ms]
+      properties:
+        text: { type: string, description: Markdown }
+        created_at_ms: { type: integer, format: int64 }
+    GitHubThread:
+      type: object
+      required: [item, body, comments, translation]
+      properties:
+        item: { $ref: '#/components/schemas/GitHubItem' }
+        body: { type: string }
+        comments:
+          type: array
+          items: { $ref: '#/components/schemas/GitHubComment' }
+        translation:
+          description: The saved translation, when there is one of the thread as it is now
+          oneOf:
+            - { $ref: '#/components/schemas/GitHubTranslation' }
+            - { type: 'null' }
+    GitHubGrowth:
+      type: object
+      required: [day, stars, forks, open_issues, open_pulls]
+      properties:
+        day: { type: string, format: date }
+        stars: { type: integer }
+        forks: { type: integer }
+        open_issues: { type: integer }
+        open_pulls: { type: integer }
+    ReleaseSync:
+      type: object
+      required: [enabled, every_ms, sources]
+      properties:
+        enabled: { type: boolean, description: Whether the console reads sources itself; reports arrive either way. }
+        every_ms: { type: integer, format: int64 }
+        sources:
+          type: array
+          description: The sources checked at least once, in order.
+          items: { $ref: '#/components/schemas/ReleaseSyncSource' }
+    ReleaseReport:
+      type: object
+      required: [release, recorded]
+      properties:
+        release: { $ref: '#/components/schemas/Release' }
+        recorded: { type: boolean }
+    Product:
+      type: object
+      required: [key, status, store_url, min_os, note, updated_at_ms, store, beta, drafts]
+      properties:
+        key: { $ref: '#/components/schemas/ProductKey' }
+        status: { $ref: '#/components/schemas/ProductStatus' }
+        store_url: { type: string }
+        min_os: { type: string }
+        note: { type: string }
+        updated_at_ms: { type: integer, format: int64, description: 0 for a platform never edited. }
+        store:
+          description: The newest published store release, or null.
+          oneOf: [{ $ref: '#/components/schemas/Release' }, { type: 'null' }]
+        beta:
+          description: The newest published beta release, or null.
+          oneOf: [{ $ref: '#/components/schemas/Release' }, { type: 'null' }]
+        drafts: { type: integer, description: Releases being written for this platform. }
+    APIKeyScope: { type: string, enum: [feedback.posts.read, feedback.posts.write, feedback.requirements.read, feedback.requirements.write, releases.report] }
+    APIKey:
+      type: object
+      required: [id, name, prefix, scopes, state, created_at_ms, expires_at_ms, last_used_at_ms, revoked_at_ms]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix: { type: string, description: 'nmk_<id>: recognises the key, cannot be used as one.' }
+        scopes:
+          type: array
+          items: { $ref: '#/components/schemas/APIKeyScope' }
+        state: { type: string, enum: [active, expired, revoked] }
+        created_at_ms: { type: integer, format: int64 }
+        expires_at_ms: { type: integer, format: int64 }
+        last_used_at_ms: { type: integer, format: int64, description: 0 when never used; written at most once a minute. }
+        revoked_at_ms: { type: integer, format: int64, description: 0 when not revoked. }
+    FeedbackKind: { type: string, enum: [feedback, feature, bug, question, praise] }
+    FeedbackProduct: { type: string, enum: [general, ios, mac, extension, docker] }
+    FeedbackReview: { type: string, enum: [pending, approved, hidden, spam] }
+    FeedbackProgress: { type: string, enum: ['', confirmed, in_progress, needs_info, fixed, done, wont_do] }
+    FeedbackSummary:
+      type: object
+      required: [pending, unreplied, handled, all, needs_info, in_progress, closed, wont_do, awaiting_review, pending_comments, open_requirements, ai_available]
+      properties:
+        pending: { type: integer }
+        unreplied: { type: integer }
+        handled: { type: integer }
+        all: { type: integer }
+        needs_info: { type: integer }
+        in_progress: { type: integer }
+        closed: { type: integer }
+        wont_do: { type: integer }
+        awaiting_review: { type: integer }
+        pending_comments: { type: integer }
+        open_requirements: { type: integer }
+        ai_available: { type: boolean }
+    FeedbackPost:
+      type: object
+      required: [id, public_id, url, author, kind, product, title, body, private, review, progress, handled, requirement_id, votes, comments, images, videos, created_at_ms, updated_at_ms, last_team_reply_at_ms, awaiting_team_at_ms, needs_reply]
+      properties:
+        id: { type: integer, format: int64 }
+        public_id: { type: string, description: msg_ followed by 32 hex digits; the board's URL id }
+        url: { type: string, description: The post on the public board }
+        author:
+          type: object
+          required: [id, name, email, provider]
+          properties:
+            id: { type: integer, format: int64 }
+            name: { type: string }
+            email: { type: string, description: Empty when the provider gave no verified email }
+            provider: { type: string, enum: [wechat, google, github, apple] }
+        kind: { $ref: '#/components/schemas/FeedbackKind' }
+        product: { $ref: '#/components/schemas/FeedbackProduct' }
+        title: { type: string }
+        body: { type: string }
+        private: { type: boolean }
+        review: { $ref: '#/components/schemas/FeedbackReview' }
+        progress: { $ref: '#/components/schemas/FeedbackProgress' }
+        handled: { type: boolean }
+        requirement_id: { type: integer, format: int64, description: 0 when unlinked }
+        votes: { type: integer }
+        comments: { type: integer, description: Comments the public can see }
+        images: { type: array, items: { type: integer, format: int64 } }
+        videos: { type: array, items: { type: integer, format: int64 }, description: Screen recordings, at most one; play them through /feedback/videos/{id} }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+        last_team_reply_at_ms: { type: integer, format: int64 }
+        awaiting_team_at_ms: { type: integer, format: int64, description: When the author wrote back after the last reply; 0 when nothing waits }
+        needs_reply: { type: boolean, description: "The next move is the team's: never answered and not handled, or the author wrote back" }
+    FeedbackEvent:
+      type: object
+      required: [id, actor, actor_name, kind, from, to, created_at_ms]
+      properties:
+        id: { type: integer, format: int64 }
+        actor: { type: string, enum: [team, system] }
+        actor_name: { type: string }
+        kind: { type: string, enum: [review, progress, handled, visibility, requirement, followup] }
+        from: { type: string, description: "The old wire value: a review or progress, true/false, public/private, a requirement id (0 for none); empty for followup" }
+        to: { type: string, description: The new wire value; for followup the action }
+        created_at_ms: { type: integer, format: int64 }
+    FeedbackComment:
+      type: object
+      required: [id, author_id, author_name, team, internal, public, body, review, created_at_ms]
+      properties:
+        id: { type: integer, format: int64 }
+        author_id: { type: integer, format: int64, description: 0 for the team }
+        author_name: { type: string }
+        team: { type: boolean }
+        internal: { type: boolean, description: A note only the team sees }
+        public: { type: boolean, description: For a team reply, whether everyone sees it or only the author }
+        body: { type: string }
+        review: { $ref: '#/components/schemas/FeedbackReview' }
+        created_at_ms: { type: integer, format: int64 }
+    FeedbackRequirement:
+      type: object
+      required: [id, code, title, description, tags, priority, status, type, product, target_version, source, people, posts, votes, created_at_ms, updated_at_ms]
+      properties:
+        id: { type: integer, format: int64 }
+        code: { type: string, example: REQ-12 }
+        title: { type: string }
+        description: { type: string }
+        tags: { type: array, items: { type: string } }
+        priority: { type: string, enum: [P0, P1, P2, P3] }
+        status: { type: string, enum: [triage, planned, in_progress, verifying, released, closed] }
+        type: { type: string, enum: [feature, improvement, defect] }
+        product: { type: string, enum: ['', general, ios, mac, extension, docker] }
+        target_version: { type: string }
+        source: { type: string, enum: [feedback, internal, github, ai] }
+        people: { type: integer, description: Distinct authors and voters of the linked posts }
+        posts: { type: integer }
+        votes: { type: integer }
+        created_at_ms: { type: integer, format: int64 }
+        updated_at_ms: { type: integer, format: int64 }
+    FeedbackRequirementInput:
+      type: object
+      description: Every field optional on PATCH and on accepting a draft; title is required on create.
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, maxLength: 8000 }
+        tags: { type: array, maxItems: 8, items: { type: string, maxLength: 20 } }
+        priority: { type: string, enum: [P0, P1, P2, P3] }
+        status: { type: string, enum: [triage, planned, in_progress, verifying, released, closed] }
+        type: { type: string, enum: [feature, improvement, defect] }
+        product: { type: string, enum: ['', general, ios, mac, extension, docker] }
+        target_version: { type: string, maxLength: 32 }
+        source: { type: string, enum: [feedback, internal, github, ai] }
+        post_ids: { type: array, items: { type: integer, format: int64 } }
+    FeedbackDraft:
+      type: object
+      required: [id, title, description, type, priority, product, post_ids, state, requirement_id, created_at_ms]
+      properties:
+        id: { type: integer, format: int64 }
+        title: { type: string }
+        description: { type: string }
+        type: { type: string, enum: [feature, improvement, defect] }
+        priority: { type: string, enum: [P0, P1, P2, P3] }
+        product: { type: string }
+        post_ids: { type: array, items: { type: integer, format: int64 } }
+        state: { type: string, enum: [open, accepted, dismissed] }
+        requirement_id: { type: integer, format: int64, description: An existing requirement the model matched, or 0 }
+        created_at_ms: { type: integer, format: int64 }
     PasskeyOptions:
       type: object
       required: [challenge, rp_id, timeout_ms]
@@ -1238,12 +3124,59 @@ components:
           type: array
           items:
             type: string
-            enum: [metrics.read, users.read, billing.read, billing.reconcile, plans.write, grants.write, security.read, security.write, config.write, exports.create, exports.download, audit.read, owner.recovery]
+            enum: [metrics.read, users.read, billing.read, billing.reconcile, plans.write, grants.write, security.read, security.write, config.write, exports.create, exports.download, audit.read, owner.recovery, feedback.read, feedback.write]
         mfa_at_ms:
           type: [integer, 'null']
           format: int64
           description: When the second factor was last satisfied; null when it has not been in this session.
         server_time_ms: { type: integer, format: int64 }
+        reauth_window_ms:
+          type: integer
+          format: int64
+          description: How long a second factor counts for high-risk actions in this session; 30 minutes on a trusted device, else 5.
+        trusted_until_ms:
+          type: integer
+          format: int64
+          description: When this session's trusted device stops being trusted; 0 when the session is not on one.
+
+    TrustedDevice:
+      type: object
+      required: [id, name, created_at_ms, expires_at_ms, last_used_at_ms, current]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        created_at_ms: { type: integer, format: int64 }
+        expires_at_ms: { type: integer, format: int64 }
+        last_used_at_ms: { type: integer, format: int64, description: The last sign-in that picked the trust up }
+        current: { type: boolean, description: This request's session is on this device }
+
+    SessionLimits:
+      type: object
+      required: [trusted, trusted_until_ms, idle_timeout_ms, reauth_window_ms]
+      properties:
+        trusted: { type: boolean }
+        trusted_until_ms: { type: integer, format: int64 }
+        idle_timeout_ms: { type: integer, format: int64 }
+        reauth_window_ms: { type: integer, format: int64 }
+
+    TrustedDeviceList:
+      type: object
+      required: [items, this_session, max, lifetime_ms, server_time_ms]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TrustedDevice' }
+        this_session: { $ref: '#/components/schemas/SessionLimits' }
+        max: { type: integer }
+        lifetime_ms: { type: integer, format: int64 }
+        server_time_ms: { type: integer, format: int64 }
+
+    TrustedDeviceChange:
+      type: object
+      required: [device, this_session]
+      properties:
+        device: { $ref: '#/components/schemas/TrustedDevice' }
+        this_session: { $ref: '#/components/schemas/SessionLimits' }
 
     Normality:
       type: object
@@ -1633,6 +3566,25 @@ components:
             details: { type: object }
 
   responses:
+    FeedbackCommentCreated:
+      description: The comment as stored and the post as it now is
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [comment, post]
+            properties:
+              comment: { $ref: '#/components/schemas/FeedbackComment' }
+              post: { $ref: '#/components/schemas/FeedbackPost' }
+    FeedbackRequirementResult:
+      description: The requirement as it now is
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [requirement]
+            properties:
+              requirement: { $ref: '#/components/schemas/FeedbackRequirement' }
     Error:
       description: Error response structure
       content:

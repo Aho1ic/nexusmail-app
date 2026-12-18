@@ -319,6 +319,7 @@ public struct FolderSyncResultDTO: Sendable, Hashable, Codable {
 /// Abstract boundary protocol decoupling the Swift client from the Go MailCore runtime.
 public protocol MailEngineProtocol: Sendable {
     func connect(config: MailAccountConfig) async throws -> any MailEngineSession
+    func connectForSignIn(config: MailAccountConfig) async throws -> any MailEngineSession
     /// Logs in to an SMTP submission server and quits without sending, to check settings before they are saved.
     func probeSubmission(config: MailAccountConfig) async throws
     /// Routes every later mail connection through a proxy, or directly with nil (`MailProxyConfiguration`).
@@ -339,8 +340,16 @@ public protocol MailEngineProtocol: Sendable {
     func startMailRelayLoopback() throws -> MailProxyConfiguration
 }
 
+extension MailEngineProtocol {
+    public func connectForSignIn(config: MailAccountConfig) async throws -> any MailEngineSession {
+        try await connect(config: config)
+    }
+}
+
 /// A connected, stateful mail session managing dual connections and folders.
 public protocol MailEngineSession: Sendable {
+    /// Fixed protocol fields from the login exchange, for local diagnostics.
+    var loginSummary: String { get }
     func setSeen(folder: String, uidvalidity: UInt32, uids: [UInt32]) async throws
     func archiveMessage(folder: String, uidvalidity: UInt32, uid: UInt32) async throws
     /// Sets or clears the star (IMAP `\Flagged`) on these UIDs; a changed UIDVALIDITY or a missing UID fails.
@@ -393,9 +402,19 @@ public protocol MailEngineSession: Sendable {
     func waitForIdleUpdate(timeoutSeconds: Int) async throws -> Bool
     func stopIdle() async throws
     func disconnect() async throws
+    /// How often to look for new mail on a session with no IDLE to wait on (Microsoft Graph's: `GraphMailSession`);
+    /// nil for an IMAP session, which tries IDLE first.
+    var pollSeconds: Int? { get }
+    /// On a polled session, whether the folder changed since the last time this was asked (new mail, a message read,
+    /// removed or moved elsewhere), in one cheap request. nil when the session cannot tell (no IDLE-less check of its
+    /// own, the first call, or the check failed): the caller then looks at the folder's state as before.
+    func changedSinceLastCheck(folder: String) async -> Bool?
 }
 
 extension MailEngineSession {
+    public var loginSummary: String { "" }
+    public var pollSeconds: Int? { nil }
+    public func changedSinceLastCheck(folder: String) async -> Bool? { nil }
     public func folderState(name: String) async throws -> FolderStateDTO {
         let selected = try await selectFolder(name: name)
         return FolderStateDTO(uidvalidity: selected.uidvalidity, uidnext: selected.uidnext, messages: nil)

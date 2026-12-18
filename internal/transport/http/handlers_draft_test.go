@@ -433,6 +433,21 @@ func TestAddDraftAttachmentToAMissingDraftStoresNothing(t *testing.T) {
 	}
 }
 
+// 2026-12-18 R03: what the outbox holds is what it delivers. A queued draft
+// takes no new attachment, and the refused upload leaves nothing on disk.
+func TestAddDraftAttachmentToAQueuedDraftIsRefused(t *testing.T) {
+	h := newHarness(t)
+	account := h.seedAccount()
+	draft := h.createDraft(map[string]any{"account_id": account.ID})
+	if err := h.repo.SetDraftDelivery(context.Background(), draft.ID, "queued", 0, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.expectError(h.uploadAttachment(draft.ID, "late.txt", []byte("late bytes")), 409, "conflict")
+	if got := h.storedBlobFiles(); got != 0 {
+		t.Fatalf("blob files on disk = %d after a refused upload, want 0", got)
+	}
+}
+
 func TestAddDraftAttachmentRejectsAMissingFile(t *testing.T) {
 	h := newHarness(t)
 	account := h.seedAccount()

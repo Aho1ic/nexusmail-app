@@ -68,9 +68,9 @@ type CreateOfficialMailboxInput struct {
 	// implement.
 	PaidTerms *PaidTierTerms
 	// AddressRetired is consulted for a caller-supplied address so a retired address
-	// is never issued a second time (§9.7). Generated addresses skip it: they carry
-	// 128 random bits, so a collision with a retired address is not a scenario worth
-	// a query per attempt.
+	// is never issued a second time (§9.7). Left nil, the tenant store's tombstones
+	// answer. Generated addresses skip the default: they carry 128 random bits, so a
+	// collision with a retired address is not a scenario worth a query per attempt.
 	AddressRetired func(address string) (bool, error)
 }
 
@@ -236,8 +236,17 @@ func (s *Service) CreateOfficialMailbox(
 	// would receive mail intended for the previous owner. Generated addresses cannot
 	// collide in practice, so this only bites the explicit-address path — which is
 	// exactly the one a caller can steer.
-	if in.AddressRetired != nil && address != "" {
-		retired, err := in.AddressRetired(address)
+	addressRetired := in.AddressRetired
+	if addressRetired == nil && in.Address != "" {
+		// The store's own record is the default. The HTTP create path used to pass
+		// no callback, so on a self-hosted node, where an owner may name the
+		// address, a purged address could be issued again (2026-12-18 R16).
+		addressRetired = func(candidate string) (bool, error) {
+			return s.tenantStore.AddressRetired(ctx, domain.AddressTombstoneDigest(candidate))
+		}
+	}
+	if addressRetired != nil && address != "" {
+		retired, err := addressRetired(address)
 		if err != nil {
 			return domain.CreateMailboxResult{}, err
 		}

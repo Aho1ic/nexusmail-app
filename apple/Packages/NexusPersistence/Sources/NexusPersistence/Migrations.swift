@@ -369,6 +369,51 @@ public struct MigrationRunner: Sendable {
                 "ALTER TABLE folders ADD COLUMN seen_uidnext INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE folders ADD COLUMN seen_messages INTEGER NOT NULL DEFAULT 0;"
             ]
+        ),
+        // An Outlook mailbox read over Microsoft Graph instead of IMAP ('graph'; '' is IMAP). Graph names a message by
+        // an opaque id, the rest of the app by a UID: `graph_messages` gives each message seen in a folder a UID of its
+        // own, newer mail above the folder's highest, older pages below its lowest (`GraphMailSession`).
+        Migration(
+            version: 21,
+            name: "graph_receiving",
+            upSQL: [
+                "ALTER TABLE mail_accounts ADD COLUMN receiving TEXT NOT NULL DEFAULT '';",
+                """
+                CREATE TABLE IF NOT EXISTS graph_messages (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    graph_id TEXT NOT NULL,
+                    received_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, folder, uid),
+                    UNIQUE (account_id, folder, graph_id)
+                );
+                """
+            ]
+        ),
+        // A Graph message that leaves the folder keeps its row, marked `gone`, and `graph_folders` keeps the folder's
+        // highest and lowest UID ever given, so no UID is ever given to a second message. Apart from 21, which a build
+        // installed for testing already ran: its mappings seed the counters, so no UID it gave is given again.
+        Migration(
+            version: 22,
+            name: "graph_uid_counters",
+            upSQL: [
+                "ALTER TABLE graph_messages ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;",
+                """
+                CREATE TABLE IF NOT EXISTS graph_folders (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder TEXT NOT NULL,
+                    top_uid INTEGER NOT NULL,
+                    bottom_uid INTEGER NOT NULL,
+                    newest_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, folder)
+                );
+                """,
+                """
+                INSERT OR IGNORE INTO graph_folders (account_id, folder, top_uid, bottom_uid, newest_ms)
+                SELECT account_id, folder, MAX(uid), MIN(uid), MAX(received_ms) FROM graph_messages GROUP BY account_id, folder;
+                """
+            ]
         )
     ]
 

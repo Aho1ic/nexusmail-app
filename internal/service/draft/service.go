@@ -140,6 +140,24 @@ func (s *Service) Update(ctx context.Context, id, revision int64, input Input) (
 	return draft, nil
 }
 
+// Editable refuses a draft the outbox holds: its attachments, like its text,
+// are what the user sent (2026-12-18 R03).
+func Editable(draft domain.Draft) error {
+	switch draft.Status {
+	case "draft", "failed", "unknown":
+		return nil
+	}
+	return ports.Conflictf("draft cannot be changed in its current state")
+}
+
+// AttachmentsChanged pushes a draft again after an attachment was added or
+// removed. Without it the provider's copy kept the attachments of the last text
+// edit, or none when the upload outran the first push (2026-12-18 R15).
+func (s *Service) AttachmentsChanged(id int64) {
+	s.events.Publish(ports.Event{Type: "DRAFT_UPDATED", Data: map[string]any{"draft_id": id}})
+	s.schedule(id)
+}
+
 func (s *Service) List(ctx context.Context, status string) ([]domain.Draft, error) {
 	return s.repo.ListDrafts(ctx, status)
 }

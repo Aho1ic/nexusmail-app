@@ -101,6 +101,8 @@ type ConnectConfig struct {
 	// AuthType is "oauth2" when the secret passed beside the config is an OAuth access token, sent with SASL
 	// XOAUTH2; empty or "password" logs in with a password. A token is never tried as a password or the reverse.
 	AuthType string
+	// Interactive gives a manual Outlook sign-in priority over queued sync and IDLE logins.
+	Interactive bool
 	// TwoStepXOAUTH2 makes an SMTP XOAUTH2 login wait for the server's 334 before sending the response
 	// (smtpclient.Config.XOAUTH2TwoStep). The Apple client sets it for Outlook; IMAP ignores it.
 	TwoStepXOAUTH2 bool
@@ -146,8 +148,9 @@ func (h *CancelHandle) Cancel() {
 // Close is the exception: it may be called from any thread while a command is
 // in flight, and it interrupts that command rather than waiting behind it.
 type Session struct {
-	mu     sync.Mutex
-	client *imapclient.Client
+	loginSummary string
+	mu           sync.Mutex
+	client       *imapclient.Client
 	// guard is the stall/cancel wrapper around the socket. imapclient has no
 	// context support, so cancellation reaches an in-flight command through
 	// here; nil when the connection was built without one.
@@ -359,7 +362,8 @@ func Dial(cfg *ConnectConfig, password string, handle *CancelHandle) (*Session, 
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
-	client, guard, err := dialIMAP(ctx, *cfg, password, nil)
+	var login outlookLogin
+	client, guard, err := dialIMAPReporting(ctx, *cfg, password, nil, &login)
 	if err != nil {
 		classified := classify(err, ctx)
 		// A failure once the server had greeted and the login was under way says so, ahead of the cause: the app's
@@ -378,7 +382,8 @@ func Dial(cfg *ConnectConfig, password string, handle *CancelHandle) (*Session, 
 	// Swift.
 	lifetime, shutdown := context.WithCancel(context.Background())
 	return &Session{
-		client: client, guard: guard, lifetime: lifetime, shutdown: shutdown, timeout: commandTimeout,
+		loginSummary: login.summary,
+		client:       client, guard: guard, lifetime: lifetime, shutdown: shutdown, timeout: commandTimeout,
 		config: *cfg, password: password,
 	}, nil
 }
@@ -389,6 +394,16 @@ func dialIMAP(
 	password string,
 	handler *imapclient.UnilateralDataHandler,
 ) (*imapclient.Client, *stallGuard, error) {
+	return dialIMAPReporting(ctx, cfg, password, handler, &outlookLogin{})
+}
+
+func dialIMAPReporting(ctx context.Context, cfg ConnectConfig, password string, handler *imapclient.UnilateralDataHandler, login *outlookLogin) (*imapclient.Client, *stallGuard, error) {
+	if cfg.outlookIMAP() {
+		if err := waitForOutlookLogin(ctx, cfg.Interactive && handler == nil); err != nil {
+			return nil, nil, err
+		}
+		defer finishOutlookLogin()
+	}
 	stall := defaultStall
 	if cfg.StallSeconds > 0 {
 		stall = time.Duration(cfg.StallSeconds) * time.Second
@@ -406,15 +421,20 @@ func dialIMAP(
 		options.TLSConfig.RootCAs = pool
 	}
 	address := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
-	client, guard, conn, err := connectIMAP(ctx, cfg, password, options, address, stall)
+	client, guard, conn, err := connectIMAP(ctx, cfg, password, options, address, stall, login)
 	if err != nil && fallsBackToIPv4(ctx, conn) {
 		// The IPv6 path took the connection and then stalled before the server spoke TLS (a broken PMTU or filtered
 		// ICMPv6 path: the OS's Happy Eyeballs only races the TCP connect, which succeeded). The same server over
 		// IPv4 usually answers at once, and later connections, SMTP's included, go there first.
 		preferIPv4.Store(true)
-		if retried, retryGuard, _, retryErr := connectIMAP(ctx, cfg, password, options, address, stall); retryErr == nil {
-			return retried, retryGuard, nil
+		retried, retryGuard, _, retryErr := connectIMAP(ctx, cfg, password, options, address, stall, login)
+		if retryErr == nil || cfg.outlookIMAP() {
+			client, guard, err = retried, retryGuard, retryErr
 		}
+	}
+	if login.fallback != "" && ctx.Err() == nil {
+		// The first socket was closed on the rejected AUTHENTICATE.
+		client, guard, _, err = connectIMAP(ctx, cfg, password, options, address, stall, login)
 	}
 	return client, guard, err
 }
@@ -422,7 +442,7 @@ func dialIMAP(
 // connectIMAP is one connection attempt: connect, TLS (implicit or STARTTLS), login. It returns the connection it
 // used even when the attempt failed, so the caller can tell which address family stalled.
 func connectIMAP(
-	ctx context.Context, cfg ConnectConfig, password string, options *imapclient.Options, address string, stall time.Duration,
+	ctx context.Context, cfg ConnectConfig, password string, options *imapclient.Options, address string, stall time.Duration, report *outlookLogin,
 ) (*imapclient.Client, *stallGuard, net.Conn, error) {
 	if cfg.TLSMode == "starttls" {
 		conn, err := mailDial(ctx, address, tcpConnectTimeout)
@@ -439,7 +459,7 @@ func connectIMAP(
 			_ = conn.Close()
 			return nil, nil, conn, err
 		}
-		if err := authenticate(client, cfg, password); err != nil {
+		if err := authenticate(client, cfg, password, report); err != nil {
 			_ = client.Close()
 			return nil, nil, nil, err
 		}
@@ -463,7 +483,7 @@ func connectIMAP(
 	}
 	guard.watch(ctx)
 	client := imapclient.New(secure, options)
-	if err := authenticate(client, cfg, password); err != nil {
+	if err := authenticate(client, cfg, password, report); err != nil {
 		_ = client.Close()
 		return nil, nil, nil, err
 	}
@@ -485,8 +505,14 @@ type loginFailure struct{ err error }
 func (f *loginFailure) Error() string { return f.err.Error() }
 func (f *loginFailure) Unwrap() error { return f.err }
 
-func authenticate(client *imapclient.Client, cfg ConnectConfig, password string) error {
-	if err := login(client, cfg, password); err != nil {
+func authenticate(client *imapclient.Client, cfg ConnectConfig, password string, report *outlookLogin) error {
+	var err error
+	if cfg.outlookIMAP() {
+		err = report.run(client, cfg.Username, password)
+	} else {
+		err = login(client, cfg, password)
+	}
+	if err != nil {
 		return &loginFailure{err: err}
 	}
 	identify(client)
@@ -1445,7 +1471,8 @@ func ParseMIMEJSON(raw []byte) (string, error) {
 func parseToJSON(raw []byte) (string, error) {
 	parsed, err := mail.Parse(bytes.NewReader(raw))
 	if err != nil {
-		return "", newError(CodeProtocol, err.Error())
+		// The parser's error can quote the line it stopped at: a subject, or the code in it. Only the kind leaves.
+		return "", newError(CodeProtocol, "the message could not be parsed")
 	}
 	references := parsed.References
 	if references == nil {
