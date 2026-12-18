@@ -1,5 +1,5 @@
 import type {
-  Account, Attachment, Draft, DraftInput, Mailbox, MarkReadResult, Message, MessageDetails,
+  Account, Attachment, Draft, DraftAttachment, DraftInput, Mailbox, MarkReadResult, Message, MessageDetails,
   MessagePage, OAuthClientStatus, TempDomain, TempMailbox, TempMailboxesResponse,
   TempMessage, TempMessagePage, GatewayConfig, MailPolicy, PublicShare, PublicShareView, GatewayLog, DomainDNSInfo,
   TranslateDisclosure,
@@ -164,11 +164,12 @@ export const api = {
   translateMessage: (id: number, targetLang: string, endpointID: string, signal?: AbortSignal) =>
     request<{ text: string; detected_source_lang?: string }>(`/api/v1/messages/${id}/translate`, { method: 'POST', body: JSON.stringify({ target_lang: targetLang, endpoint_id: endpointID }), signal }),
   drafts: (status = '') => request<{ items: Draft[] }>(`/api/v1/drafts${status ? `?status=${status}` : ''}`),
-  draft: (id: number) => request<{ draft: Draft; attachments: Attachment[] }>(`/api/v1/drafts/${id}`),
+  draft: (id: number) => request<{ draft: Draft; attachments: DraftAttachment[] }>(`/api/v1/drafts/${id}`),
   createDraft: (input: DraftInput) => request<Draft>('/api/v1/drafts', { method: 'POST', body: JSON.stringify(input) }),
   updateDraft: (id: number, revision: number, input: DraftInput) => request<Draft>(`/api/v1/drafts/${id}`, { method: 'PATCH', headers: { 'If-Match': String(revision) }, body: JSON.stringify(input) }),
   deleteDraft: (id: number) => request(`/api/v1/drafts/${id}`, { method: 'DELETE' }),
-  uploadAttachment: (id: number, file: File) => { const body = new FormData(); body.set('file', file); return request(`/api/v1/drafts/${id}/attachments`, { method: 'POST', body }) },
+  uploadAttachment: (id: number, file: File) => { const body = new FormData(); body.set('file', file); return request<DraftAttachment>(`/api/v1/drafts/${id}/attachments`, { method: 'POST', body }) },
+  deleteAttachment: (id: number, attachmentID: number) => request(`/api/v1/drafts/${id}/attachments/${attachmentID}`, { method: 'DELETE' }),
   sendDraft: (id: number) => request(`/api/v1/drafts/${id}/send`, { method: 'POST' }),
   retryDraft: (id: number) => request(`/api/v1/drafts/${id}/retry`, { method: 'POST' }),
   oauthClients: () => request<{ items: OAuthClientStatus[] }>('/api/v1/oauth/clients'),

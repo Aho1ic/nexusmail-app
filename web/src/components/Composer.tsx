@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { LoaderCircle, Paperclip, Send, X } from 'lucide-react'
+import { FileText, LoaderCircle, Paperclip, Send, TriangleAlert, X } from 'lucide-react'
 import { APIError, api } from '../lib/api'
 import { Dialog } from './shared'
-import { decodeAddressList, messageOf, splitEmails } from '../lib/format'
+import { decodeAddressList, formatBytes, messageOf, splitEmails } from '../lib/format'
 import { bodyWith, composePrefill, type ComposeMode } from '../lib/compose'
-import type { Account, Attachment, Draft, DraftInput, Message } from '../types'
+import type { Account, Attachment, Draft, DraftAttachment, DraftInput, Message } from '../types'
 
 type Props = {
   accounts: Account[]
@@ -18,6 +18,25 @@ type Props = {
   initialDraft: Draft | null
   onClose: () => void
   onSent: () => void
+}
+
+// One file that goes with the mail, as the list under the subject shows it. Every file the server will send is
+// listed, including those stored with a draft opened again: the list used to show only a new forward's files, and
+// a reopened draft sent its earlier attachments unseen to whoever it was now addressed to (2026-12-18 R05). Each
+// file keeps its own state, so one that failed is not forgotten when the next one succeeds (R06).
+type FileItem = {
+  key: number
+  name: string
+  size?: number
+  // stored: already on the server with the draft; chosen: picked here; forward: copied from the original.
+  origin: 'stored' | 'chosen' | 'forward'
+  // pending: a forward's file waiting for the first save, which gives it a draft to go to.
+  state: 'pending' | 'uploading' | 'added' | 'failed'
+  id?: number
+  file?: File
+  source?: Attachment
+  // Removed while its upload ran: the stored copy is deleted when the upload answers.
+  removed?: boolean
 }
 
 export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments = [], signatures = {}, initialDraft, onClose, onSent }: Props) {
@@ -53,7 +72,19 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // first save, the moment a draft exists to hold them; inline parts are left out,
   // because the forwarded body is plain text with nowhere to show them.
   const forwarded = useMemo(() => (mode === 'forward' && replyTo && !initialDraft ? sourceAttachments.filter(item => !item.content_id) : []), [mode, replyTo, initialDraft, sourceAttachments])
-  const pendingForward = useRef(forwarded)
+  const nextKey = useRef(0)
+  const newKey = () => ++nextKey.current
+  // The list is mirrored in a ref: send reads what the uploads have settled, not what the last render held.
+  const filesRef = useRef<FileItem[]>([])
+  const [files, setFiles] = useState<FileItem[]>(() => {
+    filesRef.current = forwarded.map(source => ({ key: newKey(), name: source.filename, size: source.size_bytes, origin: 'forward', state: 'pending', source }))
+    return filesRef.current
+  })
+  const putFiles = useCallback((next: FileItem[]) => { filesRef.current = next; setFiles(next) }, [])
+  const changeFile = useCallback((key: number, patch: Partial<FileItem>) => putFiles(filesRef.current.map(item => item.key === key ? { ...item, ...patch } : item)), [putFiles])
+  const dropFile = useCallback((key: number) => putFiles(filesRef.current.filter(item => item.key !== key)), [putFiles])
+  // Forwarded files that could not be copied, offered to the person before the send goes without them.
+  const [missing, setMissing] = useState<string[] | null>(null)
   const [busy, setBusy] = useState(false)
   // A draft imported without its attachments or full body is shown, not edited:
   // saving it would replace the provider's copy with a text-only one (2026-12-01 R02).
@@ -62,9 +93,6 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // by the worker claiming the draft without the file (2026-12-01 R13).
   const uploads = useRef(new Set<Promise<void>>())
   const [uploading, setUploading] = useState(0)
-  // The name of a file whose upload failed and has not been followed by one that
-  // succeeded: sending then would leave out a file the person chose.
-  const failedUpload = useRef<string | null>(null)
   const [status, setStatus] = useState('尚未保存')
   const timer = useRef<number | undefined>(undefined)
   // True from a user edit until the save that carries it starts. Closing the
@@ -90,22 +118,61 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // Four paths adopt a stored draft — create, update, the conflict re-read and the
   // retry after it — and each has to move the ref and the state together. The ref is
   // what the next save reads; the state is what disables the account picker.
-  const remember = useCallback((saved: Draft) => { draftRef.current = saved; setDraft(saved); return saved }, [])
+  // The picker also follows the stored draft: the server keeps the account a draft
+  // was created on, and sending goes out from it, so the picker must show that one
+  // even if it was changed while the create was in flight (2026-12-18 R04).
+  const remember = useCallback((saved: Draft) => { draftRef.current = saved; setDraft(saved); setAccountID(saved.account_id); return saved }, [])
+  // True while the first save is creating the draft. The picker is locked from
+  // then on: the account is decided by that request, not by the answer to it.
+  const [creating, setCreating] = useState(false)
 
-  // copyForwarded uploads the forward's attachments once. A file that cannot be
-  // read is reported and skipped: the rest of the forward is still worth sending,
-  // and the status line says which one is missing before the user presses send.
+  // finishUpload settles one file's upload. A file removed while it ran is deleted from the draft again.
+  const finishUpload = useCallback(async (key: number, draftID: number, upload: () => Promise<DraftAttachment>) => {
+    changeFile(key, { state: 'uploading' })
+    try {
+      const stored = await upload()
+      if (filesRef.current.find(item => item.key === key)?.removed) {
+        dropFile(key)
+        await api.deleteAttachment(draftID, stored.id).catch(() => undefined)
+        return true
+      }
+      changeFile(key, { state: 'added', id: stored.id })
+      return true
+    } catch (err) {
+      if (filesRef.current.find(item => item.key === key)?.removed) dropFile(key)
+      else changeFile(key, { state: 'failed' })
+      throw err
+    }
+  }, [changeFile, dropFile])
+
+  const copyOne = useCallback(async (item: FileItem, draftID: number) => {
+    if (!replyTo || !item.source) return
+    const source = item.source
+    await finishUpload(item.key, draftID, async () => api.uploadAttachment(draftID, await api.attachmentFile(replyTo.id, source)))
+  }, [replyTo, finishUpload])
+
+  // copyForwarded copies the forward's files once, when the first save gives them a draft. A file that cannot be
+  // read stays in the list as failed, with a retry; the send asks before it goes without it.
   const copyForwarded = useCallback(async (saved: Draft) => {
-    const pending = pendingForward.current
-    pendingForward.current = []
-    if (!replyTo || pending.length === 0) return
+    const pending = filesRef.current.filter(item => item.origin === 'forward' && item.state === 'pending')
     const failed: string[] = []
-    for (const attachment of pending) {
-      try { await api.uploadAttachment(saved.id, await api.attachmentFile(replyTo.id, attachment)) }
-      catch { failed.push(attachment.filename) }
+    for (const item of pending) {
+      try { await copyOne(item, saved.id) } catch { failed.push(item.name) }
     }
     if (failed.length) setStatus(`未能转发附件：${failed.join('、')}`)
-  }, [replyTo])
+  }, [copyOne])
+
+  // A draft opened again lists what is stored with it: the server sends all of it.
+  useEffect(() => {
+    if (!initialDraft) return
+    let live = true
+    api.draft(initialDraft.id).then(detail => {
+      if (!live) return
+      const stored: FileItem[] = (detail?.attachments ?? []).map(item => ({ key: newKey(), name: item.filename, size: item.size_bytes, origin: 'stored', state: 'added', id: item.id }))
+      putFiles([...stored, ...filesRef.current])
+    }).catch(err => { if (live) setStatus(`附件列表读取失败：${messageOf(err)}`) })
+    return () => { live = false }
+  }, [initialDraft, putFiles])
 
   // persist writes the newest input and returns the stored draft. Callers never
   // pass the draft in: whether this is a create or an update is decided at the
@@ -115,7 +182,9 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       const payload = latest.current!
       const current = draftRef.current
       if (!current) {
-        const created = remember(await api.createDraft(payload))
+        setCreating(true)
+        let created: Draft
+        try { created = remember(await api.createDraft(payload)) } finally { setCreating(false) }
         await copyForwarded(created)
         return created
       }
@@ -181,8 +250,10 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     persist().catch(() => undefined)
   }, [persist])
 
-  async function send() {
+  // without is set when the person chose to send without the forwarded files that could not be copied.
+  async function send(without = false) {
     setBusy(true)
+    setMissing(null)
     // A pending autosave would otherwise land after the send and revive the draft.
     window.clearTimeout(timer.current)
     unsaved.current = false
@@ -192,27 +263,23 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
         setStatus('等待附件上传完成…')
         await Promise.allSettled([...uploads.current])
       }
-      if (failedUpload.current) throw new Error(`附件 ${failedUpload.current} 没有上传成功，请重新添加后再发送`)
+      const unsent = failedChosen(filesRef.current)
+      if (unsent.length) throw new Error(`先重试或移除${unsent.join('、')}`)
       const saved = await persist()
+      // A forward sent before its first save copies its files just now; one that could not be copied is not left
+      // out without the person saying so (2026-12-18 R06).
+      const lost = filesRef.current.filter(item => item.origin === 'forward' && item.state === 'failed').map(item => item.name)
+      if (lost.length && !without) {
+        setMissing(lost)
+        setBusy(false)
+        return
+      }
       await api.sendDraft(saved.id); onSent()
     } catch (err) { setStatus(messageOf(err)); setBusy(false) }
   }
-  // Every user edit goes through here, which is what makes `unsaved` mean typed.
-  const edited = <T,>(set: (value: T) => void) => (value: T) => { unsaved.current = true; set(value) }
-  async function attach(file?: File) {
-    if (!file) return
-    const upload = (async () => {
-      try {
-        setStatus(`正在上传 ${file.name}…`)
-        const saved = await persist()
-        await api.uploadAttachment(saved.id, file)
-        failedUpload.current = null
-        setStatus(`已添加 ${file.name}`)
-      } catch (err) {
-        failedUpload.current = file.name
-        setStatus(messageOf(err))
-      }
-    })()
+  // track counts a file operation as running, so send waits for it and the button shows it.
+  async function track(work: Promise<unknown>) {
+    const upload = work.then(() => undefined, () => undefined)
     uploads.current.add(upload)
     setUploading(count => count + 1)
     try { await upload } finally {
@@ -220,19 +287,91 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       setUploading(count => count - 1)
     }
   }
+  // Every user edit goes through here, which is what makes `unsaved` mean typed.
+  const edited = <T,>(set: (value: T) => void) => (value: T) => { unsaved.current = true; set(value) }
+  async function upload(item: FileItem) {
+    const file = item.file!
+    try {
+      setStatus(`正在上传 ${file.name}…`)
+      changeFile(item.key, { state: 'uploading' })
+      const saved = await persist()
+      await finishUpload(item.key, saved.id, () => api.uploadAttachment(saved.id, file))
+      setStatus(`已添加 ${file.name}`)
+    } catch (err) {
+      // The draft the upload needed could not be saved: the file never left, so it is failed (or gone, if removed).
+      const entry = filesRef.current.find(other => other.key === item.key)
+      if (entry?.removed) dropFile(item.key)
+      else if (entry && entry.state !== 'failed') changeFile(item.key, { state: 'failed' })
+      setStatus(messageOf(err))
+    }
+  }
+  async function attach(file?: File) {
+    if (!file) return
+    const item: FileItem = { key: newKey(), name: file.name, size: file.size, origin: 'chosen', state: 'uploading', file }
+    putFiles([...filesRef.current, item])
+    await track(upload(item))
+  }
+  async function retry(item: FileItem) {
+    if (item.origin === 'chosen') return track(upload(item))
+    const current = draftRef.current
+    if (!current) return
+    await track(copyOne(item, current.id).then(() => setStatus(`已添加 ${item.name}`), err => setStatus(messageOf(err))))
+  }
+  async function remove(item: FileItem) {
+    if (item.state === 'uploading') { changeFile(item.key, { removed: true }); return }
+    const current = draftRef.current
+    if (item.state !== 'added' || item.id === undefined || !current) { dropFile(item.key); return }
+    changeFile(item.key, { state: 'uploading' })
+    try {
+      await api.deleteAttachment(current.id, item.id)
+      dropFile(item.key)
+      setStatus(`已移除 ${item.name}`)
+    } catch (err) {
+      changeFile(item.key, { state: 'added' })
+      setStatus(messageOf(err))
+    }
+  }
+  const shownFiles = files.filter(item => !item.removed)
+  const blocked = failedChosen(shownFiles)
   return <Dialog label="新邮件" onClose={onClose} className="flex h-[min(92vh,760px)] w-[min(94vw,760px)] flex-col overflow-hidden rounded-panel bg-white shadow-glass-high">
     <header className="flex items-center justify-between border-b border-black/5 px-5 py-4"><div><h2 className="font-serif text-2xl">{initialDraft ? '编辑草稿' : !replyTo ? '新邮件' : mode === 'forward' ? '转发' : mode === 'replyAll' ? '全部回复' : '回复'}</h2><p className="text-[10px] text-black/35">{status}</p></div><button onClick={onClose} aria-label="关闭" className="icon-button"><X size={19} /></button></header>
     <div className="flex-1 overflow-y-auto p-5">
       {readOnly && <p role="note" className="mb-3 rounded-card bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">这封草稿来自邮箱服务商的草稿箱，带有附件或正文过大，网页版无法完整保存。请在原来的邮件客户端里编辑或发送；这里只能查看。</p>}
-      <select value={accountID} disabled={Boolean(draft) || readOnly} onChange={event => edited(setAccountID)(Number(event.target.value))} className="input mb-2 disabled:opacity-60">{accounts.map(account => <option key={account.id} value={account.id}>{account.display_name || account.email}</option>)}</select>
+      <select value={accountID} disabled={Boolean(draft) || creating || readOnly} onChange={event => edited(setAccountID)(Number(event.target.value))} className="input mb-2 disabled:opacity-60">{accounts.map(account => <option key={account.id} value={account.id}>{account.display_name || account.email}</option>)}</select>
       <ComposerField label="收件人" value={to} onChange={edited(setTo)} readOnly={readOnly} placeholder="name@example.com，多个地址用逗号分隔" />
       <div className="grid grid-cols-2 gap-2"><ComposerField label="抄送" value={cc} onChange={edited(setCC)} readOnly={readOnly} /><ComposerField label="密送" value={bcc} onChange={edited(setBCC)} readOnly={readOnly} /></div>
       <ComposerField label="主题" value={subject} onChange={edited(setSubject)} readOnly={readOnly} />
-      {forwarded.length > 0 && <p className="mt-3 text-xs text-black/45">将附上原邮件的 {forwarded.length} 个附件：{forwarded.map(item => item.filename).join('、')}</p>}
+      {shownFiles.length > 0 && <FileList files={shownFiles} readOnly={readOnly} onRetry={item => { void retry(item) }} onRemove={item => { void remove(item) }} />}
       <textarea value={body} readOnly={readOnly} onChange={event => edited(setBody)(event.target.value)} className="mt-3 min-h-[320px] w-full resize-none rounded-card border border-black/5 bg-paper/50 p-4 text-sm leading-6 outline-none focus:ring-2 focus:ring-pine/20" placeholder="写点什么…" />
     </div>
-    <footer className="flex items-center justify-between border-t border-black/5 px-5 py-4"><label className={readOnly ? 'icon-button cursor-not-allowed opacity-40' : 'icon-button cursor-pointer'}><Paperclip size={18} /><input type="file" aria-label="添加附件" disabled={readOnly} className="hidden" onChange={event => attach(event.target.files?.[0])} /></label><button disabled={busy || readOnly || uploading > 0 || !accountID || !to.trim()} onClick={send} className="button-primary">{busy || uploading > 0 ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
+    {missing && <div role="alertdialog" aria-label="附件没能带上" className="mx-5 mb-3 rounded-card border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900"><p>有 {missing.length} 个附件没能带上：{missing.join('、')}。要不带它发出吗？</p><div className="mt-2 flex justify-end gap-2"><button onClick={() => setMissing(null)} className="button-secondary">返回</button><button onClick={() => { void send(true) }} className="button-secondary">仍然发送</button></div></div>}
+    <footer className="flex items-center justify-between gap-3 border-t border-black/5 px-5 py-4"><label className={readOnly ? 'icon-button cursor-not-allowed opacity-40' : 'icon-button cursor-pointer'}><Paperclip size={18} /><input type="file" aria-label="添加附件" disabled={readOnly} className="hidden" onChange={event => attach(event.target.files?.[0])} /></label>{blocked.length > 0 && <p className="min-w-0 flex-1 truncate text-right text-xs text-red-700">先重试或移除{blocked.join('、')}</p>}<button disabled={busy || readOnly || uploading > 0 || blocked.length > 0 || !accountID || !to.trim()} onClick={() => { void send() }} className="button-primary">{busy || uploading > 0 ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
   </Dialog>
+}
+
+// failedChosen names the files picked here whose upload failed: the send waits until each is retried or removed.
+function failedChosen(files: FileItem[]) {
+  return files.filter(item => !item.removed && item.origin === 'chosen' && item.state === 'failed').map(item => item.name)
+}
+
+function FileList({ files, readOnly, onRetry, onRemove }: { files: FileItem[]; readOnly: boolean; onRetry: (item: FileItem) => void; onRemove: (item: FileItem) => void }) {
+  return <div className="mt-3">
+    <p className="mb-1.5 text-xs text-black/45">随信附件 {files.length} 个</p>
+    <ul aria-label="随信附件" className="flex flex-col gap-1.5">{files.map(item => {
+      const failed = item.state === 'failed'
+      const label = failed ? (item.origin === 'forward' ? `${item.name} 没能从原邮件复制` : `${item.name} 没有上传成功`) : `${item.name}${item.size !== undefined ? ` · ${formatBytes(item.size)}` : ''}`
+      const state = item.state === 'uploading' ? '上传中…' : item.state === 'pending' ? '待附上' : item.state === 'added' ? (item.origin === 'forward' ? '已转发' : '已添加') : ''
+      // A forward's file that could not be copied has no remove: the send asks whether to go without it.
+      const removable = !readOnly && !(failed && item.origin === 'forward')
+      return <li key={item.key} className={failed ? 'flex items-center gap-2 rounded-card border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs text-red-700' : 'flex items-center gap-2 rounded-card border border-black/5 px-2.5 py-1.5 text-xs'}>
+        {failed ? <TriangleAlert size={14} aria-hidden="true" /> : <FileText size={14} aria-hidden="true" className="text-black/45" />}
+        <span className="min-w-0 flex-1 truncate">{label}</span>
+        {state && <span className={item.state === 'added' ? 'text-pine' : 'text-black/45'}>{state}</span>}
+        {failed && !readOnly && <button onClick={() => onRetry(item)} className="underline">重试</button>}
+        {removable && <button onClick={() => onRemove(item)} aria-label={`移除 ${item.name}`} className="text-black/45 hover:text-black"><X size={14} /></button>}
+      </li>
+    })}</ul>
+  </div>
 }
 
 // blankBody is the body the composer opened with when that is only the signature.

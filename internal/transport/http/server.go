@@ -12,6 +12,7 @@ import (
 	"nexusmail/internal/config"
 	"nexusmail/internal/domain"
 	"nexusmail/internal/platform/cryptobox"
+	"nexusmail/internal/platform/panicinfo"
 	"nexusmail/internal/ports"
 	"nexusmail/internal/provider/oauth"
 	"nexusmail/internal/realtime"
@@ -366,7 +367,7 @@ func recoveredPanic(c *gin.Context, recovered any) {
 		"request_id", c.GetString("request_id"),
 		"method", c.Request.Method,
 		"route", c.FullPath(),
-		"panic", fmt.Sprint(recovered),
+		"panic", panicinfo.Kind(recovered),
 		"stack", string(debug.Stack()))
 	fail(c, http.StatusInternalServerError, "internal_error", "internal server error", nil)
 	c.Abort()

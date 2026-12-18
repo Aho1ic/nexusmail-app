@@ -109,7 +109,7 @@ func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectCon
 	if message.FromAddress != "" {
 		sender = message.FromAddress
 	}
-	mime, from, recipients, err := composeSubmission(sender, message)
+	mime, from, recipients, err := composeSubmission(sender, message, false)
 	if err != nil {
 		return "", err
 	}
@@ -194,7 +194,7 @@ func submissionRoots(pem string) (*x509.CertPool, error) {
 	return appendRootCA(pool, pem)
 }
 
-func composeSubmission(sender string, input outgoingSubmission) ([]byte, string, []string, error) {
+func composeSubmission(sender string, input outgoingSubmission, writeBCC bool) ([]byte, string, []string, error) {
 	bad := func() ([]byte, string, []string, error) {
 		return nil, "", nil, newError(CodeInvalidArgument, "invalid outgoing message")
 	}
@@ -269,7 +269,7 @@ func composeSubmission(sender string, input outgoingSubmission) ([]byte, string,
 	mime, err := mail.Compose(mail.Outgoing{
 		MessageID: input.MessageID, From: *from, To: parsed[0], CC: parsed[1], BCC: parsed[2],
 		Subject: input.Subject, BodyText: input.Text, BodyHTML: input.HTML, InReplyTo: input.InReplyTo, References: input.References,
-		Attachments: attachments,
+		Attachments: attachments, WriteBCC: writeBCC,
 	})
 	if err != nil {
 		return bad()

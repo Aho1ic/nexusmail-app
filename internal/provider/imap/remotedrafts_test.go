@@ -909,3 +909,128 @@ func TestParsePartIDRejectsWhatCannotBeAPart(t *testing.T) {
 		}
 	}
 }
+
+// twoDraftsFolders stands up an account with two folders classified as drafts
+// and returns them: the one the drafts role resolves to, and the other.
+func twoDraftsFolders(t *testing.T) (*harness, domain.Mailbox, domain.Mailbox) {
+	t.Helper()
+	h := newHarness(t)
+	for _, name := range []string{"Drafts", "Sent", "Old Drafts"} {
+		if err := h.user.Create(name, nil); err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := h.supervisor.Start(ctx); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); h.supervisor.Stop() })
+	waitConnected(t, h)
+	var drafts []domain.Mailbox
+	waitFor(t, 30*time.Second, func() bool {
+		all, err := h.repo.ListMailboxes(context.Background(), h.account.ID)
+		if err != nil {
+			return false
+		}
+		drafts = drafts[:0]
+		for _, mailbox := range all {
+			if mailbox.Role == "drafts" {
+				drafts = append(drafts, mailbox)
+			}
+		}
+		return len(drafts) == 2
+	})
+	primary, err := h.repo.GetMailboxByRole(context.Background(), h.account.ID, "drafts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := drafts[0]
+	if other.ID == primary.ID {
+		other = drafts[1]
+	}
+	return h, primary, other
+}
+
+// appendRemote puts a message in a mailbox as another client would and returns
+// its UID and the mailbox's UIDVALIDITY.
+func appendRemote(t *testing.T, h *harness, mailbox, subject string) (uint32, uint32) {
+	t.Helper()
+	client := h.connect(t, context.Background())
+	defer func() { _ = client.Logout().Wait() }()
+	payload := []byte(rawMessage(subject))
+	command := client.Append(mailbox, int64(len(payload)), &goimap.AppendOptions{Flags: []goimap.Flag{goimap.FlagDraft}})
+	if _, err := command.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Close(); err != nil {
+		t.Fatal(err)
+	}
+	appended, err := command.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uint32(appended.UID), appended.UIDValidity
+}
+
+// 2026-12-18 R02: a UID and UIDVALIDITY name a message within one mailbox. With
+// two drafts folders whose UIDVALIDITY happen to match, removing a copy from the
+// second folder used to select the first one by role and delete a stranger there.
+func TestDeleteRemoteDraftCopyStaysInTheFolderItWasIn(t *testing.T) {
+	h, primary, other := twoDraftsFolders(t)
+	ctx := context.Background()
+	strangerUID, primaryValidity := appendRemote(t, h, primary.RemoteName, "stranger")
+	ownUID, otherValidity := appendRemote(t, h, other.RemoteName, "own")
+	if strangerUID != ownUID {
+		t.Fatalf("setup: UIDs %d and %d differ", strangerUID, ownUID)
+	}
+	mailboxID, uid := other.ID, ownUID
+	draft := domain.Draft{AccountID: h.account.ID, RFCMessageID: "<own@example.com>", RemoteMailboxID: &mailboxID, RemoteUID: &uid}
+
+	// The coincidence: the row's UIDVALIDITY is also the role folder's.
+	draft.RemoteUIDValidity = &primaryValidity
+	if err := h.supervisor.DeleteRemoteDraftCopy(ctx, draft); err != nil {
+		t.Fatalf("delete remote copy: %v", err)
+	}
+	if live := liveRemote(remoteMessages(t, h, primary.RemoteName)); len(live) != 1 || live[0].subject != "stranger" {
+		t.Fatalf("the role folder holds %+v, want the untouched stranger", live)
+	}
+
+	draft.RemoteUIDValidity = &otherValidity
+	if err := h.supervisor.DeleteRemoteDraftCopy(ctx, draft); err != nil {
+		t.Fatalf("delete remote copy: %v", err)
+	}
+	if live := liveRemote(remoteMessages(t, h, other.RemoteName)); len(live) != 0 {
+		t.Fatalf("the draft's own folder still holds %+v", live)
+	}
+	if live := liveRemote(remoteMessages(t, h, primary.RemoteName)); len(live) != 1 || live[0].subject != "stranger" {
+		t.Fatalf("the role folder holds %+v, want the untouched stranger", live)
+	}
+}
+
+// A synced draft whose copy sits in the second drafts folder is saved again
+// there, and only its own old copy is replaced.
+func TestSyncDraftReplacesItsCopyInTheFolderItWasIn(t *testing.T) {
+	h, primary, other := twoDraftsFolders(t)
+	ctx := context.Background()
+	appendRemote(t, h, primary.RemoteName, "stranger")
+	ownUID, otherValidity := appendRemote(t, h, other.RemoteName, "own")
+	draft := storeDraft(t, h, domain.Draft{RFCMessageID: "<own@example.com>", Subject: "own"})
+	if err := h.repo.UpdateDraftRemote(ctx, draft.ID, other.ID, otherValidity, ownUID, time.Now().UnixMilli(), "dirty", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.supervisor.SyncDraft(ctx, draft.ID); err != nil {
+		t.Fatalf("sync draft: %v", err)
+	}
+	if live := liveRemote(remoteMessages(t, h, primary.RemoteName)); len(live) != 1 || live[0].subject != "stranger" {
+		t.Fatalf("the role folder holds %+v, want the untouched stranger", live)
+	}
+	live := liveRemote(remoteMessages(t, h, other.RemoteName))
+	if len(live) != 1 || live[0].uid == goimap.UID(ownUID) {
+		t.Fatalf("the draft's own folder holds %+v, want only the new copy", live)
+	}
+	stored, _, err := h.repo.GetDraft(ctx, draft.ID)
+	if err != nil || stored.RemoteMailboxID == nil || *stored.RemoteMailboxID != other.ID {
+		t.Fatalf("the row records mailbox %v (%v), want %d", stored.RemoteMailboxID, err, other.ID)
+	}
+}

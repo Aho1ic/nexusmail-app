@@ -483,9 +483,7 @@ func (h *harness) attachWithSize(t *testing.T, draftID int64, filename string, s
 		ContentType: "application/octet-stream", SizeBytes: size,
 		CreatedAt: time.Now().UnixMilli(),
 	}
-	if err := h.repo.AddDraftAttachment(ctx, &attachment); err != nil {
-		t.Fatal(err)
-	}
+	h.addAttachment(t, &attachment)
 }
 
 // captureLogs redirects the default logger for the duration of one test. Safe

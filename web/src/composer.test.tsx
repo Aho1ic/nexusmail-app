@@ -15,6 +15,7 @@ function json(payload: unknown, status = 200) {
 }
 
 const account = { id: 1, email: 'mail@example.com', display_name: 'Mail', provider: 'qq', status: 'connected' }
+const second = { id: 2, email: 'other@example.com', display_name: 'Other', provider: 'qq', status: 'connected' }
 
 function draft(id: number, revision: number) {
   return {
@@ -34,6 +35,7 @@ describe('the composer persists exactly one draft', () => {
   // Resolves the pending createDraft response, so a test can hold the create in
   // flight while it types again — which is what produced two drafts.
   let releaseCreate: (() => void) | null
+  let accounts: typeof account[]
 
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -44,12 +46,13 @@ describe('the composer persists exactly one draft', () => {
     updates = []
     sent = []
     releaseCreate = null
+    accounts = [account]
     vi.stubGlobal('WebSocket', FakeSocket as unknown as typeof WebSocket)
     sessionStorage.setItem('nexusmail.csrf', 'csrf-value')
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
-      if (url === '/api/v1/accounts') return json({ items: [account] })
+      if (url === '/api/v1/accounts') return json({ items: accounts })
       if (url.includes('/mailboxes')) return json({ items: [] })
       if (url === '/api/v1/drafts' && method === 'POST') {
         created++
@@ -115,6 +118,27 @@ describe('the composer persists exactly one draft', () => {
     release()
     await waitFor(() => expect(updates).toEqual(['101@1']))
     expect(created).toBe(1)
+  })
+
+  // 2026-12-18 R04: the server keeps the account a draft was created on, and the
+  // send goes out from it, so the picker cannot move while the create is in flight
+  // and afterwards shows the stored account.
+  it('locks the account picker from the first save on', async () => {
+    accounts = [account, second]
+    releaseCreate = () => undefined
+    const to = await openComposer()
+    const picker = within(screen.getByRole('dialog', { name: '新邮件' })).getByRole('combobox') as HTMLSelectElement
+    expect(picker.value).toBe('1')
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    await waitFor(() => expect(picker.disabled).toBe(true))
+    expect(createdBodies[0].account_id).toBe(1)
+
+    const release = releaseCreate as unknown as () => void
+    release()
+    await waitFor(() => expect(picker.disabled).toBe(true))
+    expect(picker.value).toBe('1')
   })
 
   it('sends the draft it just saved rather than creating another one', async () => {

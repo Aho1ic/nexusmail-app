@@ -139,6 +139,10 @@ type DraftRepo interface {
 	UpdateDraft(context.Context, *domain.Draft, int64) error
 	ReconcileRemoteDraft(context.Context, *domain.Draft) (domain.Draft, bool, error)
 	UpdateDraftRemote(context.Context, int64, int64, uint32, uint32, int64, string, *string) error
+	// RecordDraftPush records where a push put the draft's copy, and calls the
+	// draft synced only if it is unchanged since the push read it (its
+	// updated_at); otherwise it stays dirty for the next push.
+	RecordDraftPush(ctx context.Context, id, readUpdatedAt, mailboxID int64, uidValidity, uid uint32, remoteUpdatedAt int64) error
 	DeleteDraft(context.Context, int64) error
 	AddDraftAttachment(context.Context, *domain.DraftAttachment) error
 	DeleteDraftAttachment(context.Context, int64, int64) error

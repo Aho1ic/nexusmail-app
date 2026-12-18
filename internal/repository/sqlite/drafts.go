@@ -106,7 +106,25 @@ func (s *Store) ReconcileRemoteDraft(ctx context.Context, remote *domain.Draft) 
 		if delta < 0 {
 			delta = -delta
 		}
-		if local.RemoteSyncState == "dirty" && delta <= 5_000 {
+		// A draft the outbox holds (queued, scheduled, waiting to retry, sending,
+		// sent) is the content the user sent; another client's newer copy must not
+		// change its recipients or text under the worker, or a retry delivers the
+		// local attachments to whoever that copy names (2026-12-18 R03). The copy
+		// is kept beside it as a conflict copy, as a same-moment edit is.
+		inOutbox := !editableDraftStatus(local.Status)
+		if inOutbox && sameDraftContent(local, *remote) {
+			// Our own copy coming back under a UID the push could not learn: only
+			// where it lives is news.
+			location := map[string]any{
+				"remote_mailbox_id": remote.RemoteMailboxID, "remote_uid_validity": remote.RemoteUIDValidity,
+				"remote_uid": remote.RemoteUID, "remote_updated_at": remote.RemoteUpdatedAt,
+			}
+			if err := tx.Model(&local).Updates(location).Error; err != nil {
+				return err
+			}
+			return tx.First(&result, local.ID).Error
+		}
+		if inOutbox || (local.RemoteSyncState == "dirty" && delta <= 5_000) {
 			conflictOf := local.ID
 			copy := *remote
 			copy.ID = 0
@@ -145,6 +163,37 @@ func (s *Store) ReconcileRemoteDraft(ctx context.Context, remote *domain.Draft) 
 		return nil
 	})
 	return result, changed, err
+}
+
+// sameDraftContent reports whether a remote copy says what the row says.
+func sameDraftContent(local, remote domain.Draft) bool {
+	return !remote.RemoteIncomplete && local.ToJSON == remote.ToJSON && local.CCJSON == remote.CCJSON &&
+		local.BCCJSON == remote.BCCJSON && local.Subject == remote.Subject && local.BodyText == remote.BodyText
+}
+
+// editableDraftStatus is the states UpdateDraft accepts: the user may still
+// change the draft, and nothing is delivering it.
+func editableDraftStatus(status string) bool {
+	return status == "draft" || status == "failed" || status == "unknown"
+}
+
+// RecordDraftPush records where a push put the draft's copy, as UpdateDraftRemote
+// does (a uid of 0 is stored as no UID). The draft is synced only if nothing
+// changed it since the push read it: an attachment added while the APPEND ran is
+// not in that copy, and calling it synced would leave the provider's copy
+// without it until the next text edit (2026-12-18 R15).
+func (s *Store) RecordDraftPush(ctx context.Context, id, readUpdatedAt, mailboxID int64, uidValidity, uid uint32, remoteUpdatedAt int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	var remoteUID, remoteValidity any = uid, uidValidity
+	if uid == 0 {
+		remoteUID, remoteValidity = nil, nil
+	}
+	return s.db.WithContext(ctx).Model(&domain.Draft{}).Where("id = ?", id).Updates(map[string]any{
+		"remote_mailbox_id": mailboxID, "remote_uid_validity": remoteValidity, "remote_uid": remoteUID,
+		"remote_updated_at": remoteUpdatedAt, "last_error": nil,
+		"remote_sync_state": gorm.Expr("CASE WHEN updated_at = ? THEN 'synced' ELSE 'dirty' END", readUpdatedAt),
+	}).Error
 }
 
 // UpdateDraftRemote records where a draft's remote copy lives.
@@ -349,16 +398,65 @@ func (s *Store) DeleteUnreferencedBlob(ctx context.Context, id int64) (bool, err
 	return n > 0, nil
 }
 
+// touchEditableDraft marks a draft changed for an attachment edit, under the
+// same status guard as UpdateDraft: what the outbox holds is what it delivers,
+// so attachments of a queued or retrying draft stay as the user sent them
+// (2026-12-18 R03). The change also makes the draft dirty with a newer
+// updated_at, so the provider's copy is pushed again and a push already under
+// way is not taken for this version (R15).
+func touchEditableDraft(tx *gorm.DB, draftID int64) error {
+	result := tx.Model(&domain.Draft{}).
+		Where("id = ? AND status IN ('draft', 'failed', 'unknown')", draftID).
+		Updates(map[string]any{
+			"remote_sync_state": "dirty",
+			"updated_at":        gorm.Expr("MAX(?, updated_at + 1)", time.Now().UnixMilli()),
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 1 {
+		return nil
+	}
+	var count int64
+	if err := tx.Model(&domain.Draft{}).Where("id = ?", draftID).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 0 {
+		return ports.NotFoundf("draft %d not found", draftID)
+	}
+	return ports.Conflictf("draft cannot be changed in its current state")
+}
+
 func (s *Store) AddDraftAttachment(ctx context.Context, attachment *domain.DraftAttachment) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.db.WithContext(ctx).Create(attachment).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := touchEditableDraft(tx, attachment.DraftID); err != nil {
+			return err
+		}
+		return tx.Create(attachment).Error
+	})
 }
 
 func (s *Store) DeleteDraftAttachment(ctx context.Context, draftID, attachmentID int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	result := s.db.WithContext(ctx).Where("id = ? AND draft_id = ?", attachmentID, draftID).Delete(&domain.DraftAttachment{})
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return deleteDraftAttachment(tx, draftID, attachmentID)
+	})
+}
+
+func deleteDraftAttachment(tx *gorm.DB, draftID, attachmentID int64) error {
+	var count int64
+	if err := tx.Model(&domain.DraftAttachment{}).Where("id = ? AND draft_id = ?", attachmentID, draftID).Count(&count).Error; err != nil {
+		return err
+	}
+	if count == 1 {
+		if err := touchEditableDraft(tx, draftID); err != nil {
+			return err
+		}
+	}
+	result := tx.Where("id = ? AND draft_id = ?", attachmentID, draftID).Delete(&domain.DraftAttachment{})
 	if result.Error != nil {
 		return result.Error
 	}

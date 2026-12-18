@@ -82,11 +82,14 @@ public struct MailSubmissionResult: Sendable, Hashable, Codable {
     public let sentArchiveFailed: Bool
     public let stage: String
     public let smtpCode: Int
+    /// How long the server asked to be left alone before a retry (Graph's Retry-After on 429 and 503), in seconds.
+    public let retryAfterSeconds: Int?
 
     public init(
         outcome: MailSubmissionOutcome, messageId: String, sentArchiveFailed: Bool = false,
-        stage: String = "", smtpCode: Int = 0
+        stage: String = "", smtpCode: Int = 0, retryAfterSeconds: Int? = nil
     ) {
+        self.retryAfterSeconds = retryAfterSeconds
         self.outcome = outcome
         self.messageId = messageId
         self.sentArchiveFailed = sentArchiveFailed

@@ -57,6 +57,9 @@ type Outgoing struct {
 	// Draft composes a copy for the Drafts mailbox rather than for delivery: recipients may be missing, and Bcc is
 	// written into the header, because a draft is read back by the author's other devices, never sent as is.
 	Draft bool
+	// WriteBCC writes the Bcc header into a message for delivery too: Microsoft Graph's sendMail takes the
+	// recipients from the headers and strips Bcc from the copies it delivers.
+	WriteBCC bool
 	// DraftRich, for a draft only, is the app's formatting record, written base64-encoded into X-NexusMail-Rich.
 	DraftRich string
 }
@@ -73,7 +76,7 @@ func Compose(input Outgoing) ([]byte, error) {
 	if len(input.CC) > 0 {
 		writeHeader(&output, "Cc", joinAddresses(input.CC))
 	}
-	if input.Draft && len(input.BCC) > 0 {
+	if (input.Draft || input.WriteBCC) && len(input.BCC) > 0 {
 		writeHeader(&output, "Bcc", joinAddresses(input.BCC))
 	}
 	writeHeader(&output, "Subject", encodeUnstructured(input.Subject))

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -384,6 +385,10 @@ func TestConnectSrcIsSelfOnly(t *testing.T) {
 // slog handler entirely.
 func TestPanicIsRecoveredWithoutDumpingTheRequest(t *testing.T) {
 	server := newTestServer(t)
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 	var dump bytes.Buffer
 	original := gin.DefaultErrorWriter
 	gin.DefaultErrorWriter = &dump
@@ -418,6 +423,11 @@ func TestPanicIsRecoveredWithoutDumpingTheRequest(t *testing.T) {
 
 	if dump.Len() != 0 {
 		t.Fatalf("gin wrote %d bytes to DefaultErrorWriter: %s", dump.Len(), dump.String())
+	}
+	// The structured line names the panic's kind, never its text (2026-12-18 R07).
+	if !strings.Contains(logged.String(), "request panicked") || strings.Contains(logged.String(), "handler exploded") ||
+		strings.Contains(logged.String(), "session-token-that-must-not-be-logged") {
+		t.Fatalf("the panic log line is %s", logged.String())
 	}
 }
 

@@ -3,7 +3,10 @@
 package imap
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +32,10 @@ func TestPanickedLoopParksTheAccountAndStaysDown(t *testing.T) {
 	h := newHarness(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var logged bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logged, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	var starts atomic.Int32
 	loop := func(context.Context, *runtime) {
@@ -67,6 +74,10 @@ func TestPanickedLoopParksTheAccountAndStaysDown(t *testing.T) {
 	}
 	if account.LastError != nil {
 		t.Errorf("last_error is %q, want empty: the panic value may carry mail or credentials", *account.LastError)
+	}
+	// Nor the log (2026-12-18 R07): the kind and the stack, not the value.
+	if !strings.Contains(logged.String(), "mail account loop panicked") || strings.Contains(logged.String(), "secret-body-text") {
+		t.Errorf("the panic log line is %s", logged.String())
 	}
 
 	// Parked, not retried. `backoff` is the status that means a retry is coming.

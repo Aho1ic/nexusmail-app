@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Composer } from './components/Composer'
 import type { Account, Draft, Message } from './types'
@@ -262,7 +262,8 @@ describe('composer attachments', () => {
 
     await screen.findByText('已添加 a.pdf')
     expect(calls.filter(call => call.url === '/api/v1/drafts' && call.method === 'POST')).toHaveLength(0)
-    expect(calls[0].method).toBe('PATCH')
+    // The draft's stored files are read first (2026-12-18 R05); the save before the upload is an update.
+    expect(calls.find(call => call.method !== 'GET')?.method).toBe('PATCH')
   })
 
   it('does nothing when the picker is dismissed', async () => {
@@ -325,9 +326,61 @@ describe('composer attachments', () => {
     open({ initialDraft: draft({ to: '["a@example.com"]' }) })
     pick('lost.pdf')
     await screen.findByText('上传中断')
+    expect(screen.getByText('lost.pdf 没有上传成功')).toBeInTheDocument()
+    expect(screen.getByText('先重试或移除lost.pdf')).toBeInTheDocument()
+    expect(sendButton()).toBeDisabled()
     fireEvent.click(sendButton())
-    expect(await screen.findByText('附件 lost.pdf 没有上传成功，请重新添加后再发送')).toBeInTheDocument()
     expect(calls.some(call => call.url.endsWith('/send'))).toBe(false)
+  })
+
+  // 2026-12-18 R06: each file keeps its own result. A later file that uploads does not clear an earlier one that
+  // failed, and the send waits until that one is retried or removed.
+  it('keeps a failed file failed when another one uploads, until it is retried', async () => {
+    let failing = true
+    const calls = stubAPI(call => {
+      if (call.method === 'PATCH') return json(draft({ id: 501, revision: 4, to: '["a@example.com"]' }))
+      if (call.url === '/api/v1/drafts/501/attachments' && call.body === 'form:a.pdf' && failing) return json({ error: { code: 'internal', message: '上传中断' } }, 500)
+      if (call.url === '/api/v1/drafts/501/attachments') return json({ id: call.body === 'form:a.pdf' ? 11 : 12, filename: call.body?.slice(5) }, 201)
+      if (call.url === '/api/v1/drafts/501/send') return json({ id: 501, status: 'queued' }, 202)
+      return json({})
+    })
+    const { onSent } = open({ initialDraft: draft({ to: '["a@example.com"]' }) })
+    pick('a.pdf')
+    await screen.findByText('a.pdf 没有上传成功')
+    pick('b.pdf')
+    await screen.findByText('已添加 b.pdf')
+    expect(screen.getByText('a.pdf 没有上传成功')).toBeInTheDocument()
+    expect(sendButton()).toBeDisabled()
+
+    failing = false
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    await waitFor(() => expect(screen.queryByText('a.pdf 没有上传成功')).toBeNull())
+    await waitFor(() => expect(sendButton()).toBeEnabled())
+    fireEvent.click(sendButton())
+    await waitFor(() => expect(onSent).toHaveBeenCalled())
+    expect(calls.filter(call => call.url === '/api/v1/drafts/501/attachments')).toHaveLength(3)
+  })
+
+  // 2026-12-18 R05: a draft opened again lists the files stored with it, and one removed here is removed from the
+  // draft, so the list is what the mail will carry.
+  it('lists the files stored with a reopened draft and removes one from the draft', async () => {
+    const calls = stubAPI(call => {
+      if (call.method === 'GET' && call.url === '/api/v1/drafts/501') {
+        return json({ draft: draft(), attachments: [
+          { id: 31, draft_id: 501, filename: '旧报告.pdf', content_type: 'application/pdf', size_bytes: 2048, position: 0, created_at: 0 },
+          { id: 32, draft_id: 501, filename: '旧表格.xlsx', content_type: 'application/vnd.ms-excel', size_bytes: 10, position: 1, created_at: 0 },
+        ] })
+      }
+      if (call.method === 'DELETE') return new Response(null, { status: 204 })
+      return json({})
+    })
+    open({ initialDraft: draft() })
+    expect(await screen.findByText('旧报告.pdf · 2.0 KB')).toBeInTheDocument()
+    expect(screen.getByText('随信附件 2 个')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '移除 旧报告.pdf' }))
+    await waitFor(() => expect(screen.queryByText('旧报告.pdf · 2.0 KB')).toBeNull())
+    expect(calls.some(call => call.method === 'DELETE' && call.url === '/api/v1/drafts/501/attachments/31')).toBe(true)
+    expect(screen.getByText('随信附件 1 个')).toBeInTheDocument()
   })
 
   it('reports a failure to create the draft the upload needed', async () => {
@@ -492,10 +545,12 @@ describe('composer autosave feedback', () => {
     const calls = stubAPI(() => json(draft({ revision: 4 })))
     open({ initialDraft: draft({ to: '["a@example.com"]', subject: '周报', body_text: '正文' }) })
     await vi.advanceTimersByTimeAsync(3000)
-    expect(calls).toHaveLength(0)
+    // Only the read of its stored files (2026-12-18 R05): nothing is written.
+    const writes = () => calls.filter(call => call.method !== 'GET').map(call => call.method)
+    expect(writes()).toEqual([])
     fireEvent.change(field('主题'), { target: { value: '周报（改）' } })
     await vi.advanceTimersByTimeAsync(2100)
-    expect(calls.map(call => call.method)).toEqual(['PATCH'])
+    expect(writes()).toEqual(['PATCH'])
   })
 
   it('shows a draft imported without its attachments read-only', async () => {
@@ -507,7 +562,7 @@ describe('composer autosave feedback', () => {
     expect(sendButton()).toBeDisabled()
     expect(screen.getByLabelText('添加附件')).toBeDisabled()
     await vi.advanceTimersByTimeAsync(3000)
-    expect(calls).toHaveLength(0)
+    expect(calls.filter(call => call.method !== 'GET')).toHaveLength(0)
   })
 
   it('does not autosave when no account can own the draft', async () => {
@@ -619,7 +674,9 @@ describe('composer autosave feedback', () => {
         { id: 72, message_id: 9, filename: 'logo.png', content_type: 'image/png', content_id: '<logo@x>', size_bytes: 3, fetch_state: 'ready' },
       ],
     })
-    expect(screen.getByText(/将附上原邮件的 1 个附件/)).toBeInTheDocument()
+    expect(screen.getByText('报价.pdf · 9 B')).toBeInTheDocument()
+    expect(screen.getByText('待附上')).toBeInTheDocument()
+    expect(screen.queryByText(/logo\.png/)).toBeNull()
     fireEvent.change(field('收件人'), { target: { value: 'bob@example.com' } })
     fireEvent.click(sendButton())
     await waitFor(() => expect(calls.some(call => call.url.endsWith('/send'))).toBe(true))
@@ -628,6 +685,36 @@ describe('composer autosave feedback', () => {
     expect(upload).toBeGreaterThan(-1)
     expect(upload).toBeLessThan(order.indexOf('POST /api/v1/drafts/905/send'))
     expect(order.some(line => line.includes('attachments/72'))).toBe(false)
+  })
+
+  // 2026-12-18 R06: a forward sent before its first save copies its files then; one that could not be copied is
+  // not left out unless the person says so.
+  it('asks before a forward goes without a file it could not copy', async () => {
+    const calls = stubAPI(call => {
+      if (call.method === 'POST' && call.url === '/api/v1/drafts') return json(draft({ id: 906, revision: 1 }), 201)
+      if (call.method === 'PATCH') return json(draft({ id: 906, revision: 2 }))
+      if (call.url === '/api/v1/messages/9/attachments/71') return new Response('gone', { status: 404 })
+      return json({}, 200)
+    })
+    const { onSent } = open({
+      mode: 'forward', replyTo: message(),
+      sourceAttachments: [{ id: 71, message_id: 9, filename: '照片.heic', content_type: 'image/heic', size_bytes: 9, fetch_state: 'ready' }],
+    })
+    fireEvent.change(field('收件人'), { target: { value: 'bob@example.com' } })
+    fireEvent.click(sendButton())
+    const ask = await screen.findByRole('alertdialog', { name: '附件没能带上' })
+    expect(within(ask).getByText(/有 1 个附件没能带上：照片\.heic/)).toBeInTheDocument()
+    expect(screen.getByText('照片.heic 没能从原邮件复制')).toBeInTheDocument()
+    expect(calls.some(call => call.url.endsWith('/send'))).toBe(false)
+
+    fireEvent.click(within(ask).getByRole('button', { name: '返回' }))
+    expect(screen.queryByRole('alertdialog')).toBeNull()
+    expect(onSent).not.toHaveBeenCalled()
+
+    fireEvent.click(sendButton())
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: '仍然发送' }))
+    await waitFor(() => expect(calls.some(call => call.url === '/api/v1/drafts/906/send')).toBe(true))
+    expect(onSent).toHaveBeenCalled()
   })
 
   it('opens a fresh compose with the account signature and does not save it untouched', async () => {

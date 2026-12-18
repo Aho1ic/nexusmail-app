@@ -291,6 +291,7 @@ func TestRelayTargetPolicy(t *testing.T) {
 	cases := map[string]bool{
 		"imap.gmail.com:993": true, "smtp.gmail.com:465": true, "smtp.gmail.com:587": true, "imap.qq.com:143": true,
 		"oauth2.googleapis.com:443": true, "login.microsoftonline.com:443": true, "OAUTH2.GOOGLEAPIS.COM.:443": true,
+		"graph.microsoft.com:443": true, "outlook.office.com:443": true, "graph.microsoft.com:80": false,
 		"accounts.google.com:443": false, "imap.gmail.com:443": false, "imap.gmail.com:25": false,
 		"8.8.8.8:993": true, "[2606:4700::1111]:993": true, "[64:ff9b::808:808]:993": true, "[64:ff9b::a00:1]:993": false,
 		"[::ffff:10.0.0.1]:993": false, "198.18.1.1:993": false, "imap_gmail.com:993": false, "router.home.arpa:993": false,

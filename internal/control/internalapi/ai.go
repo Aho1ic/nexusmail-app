@@ -79,8 +79,11 @@ type AISettleRequest struct {
 	LatencyMs     int64          `json:"latency_ms"`
 }
 
-// AISettleResponse reports the spend this month of each route the request used, so the relay keeps to budgets.
+// AISettleResponse reports the spend of each route the request used in the month its reservation was made, so
+// the relay keeps to budgets. Month is that UTC month ("2006-01"): a request reserved before a month ended can
+// settle after it, and its spend belongs to the month before.
 type AISettleResponse struct {
+	Month                 string           `json:"month"`
 	RouteMonthSpendMicros map[string]int64 `json:"route_month_spend_micros"`
 }
 

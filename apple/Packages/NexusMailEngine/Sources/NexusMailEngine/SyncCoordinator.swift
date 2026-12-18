@@ -134,7 +134,9 @@ public actor SyncCoordinator {
         try Task.checkCancellation()
         let addedCount = try store(remoteHeaders, folderId: folderId)
         try extendPaging(to: remoteHeaders, folderId: folderId)
-        var removedCount = try await removeExpunged(remoteHeaders, limit: Self.firstScreenLimit, folderName: folderName, folderId: folderId)
+        var removedCount = try await removeExpunged(
+            remoteHeaders, limit: Self.firstScreenLimit, folderEmpty: state.messages == 0, folderName: folderName, folderId: folderId
+        )
         if let messages = state.messages, state.uidnext > 0 {
             let now = FolderPosition(uidnext: Int64(state.uidnext), messages: Int64(messages))
             var settled = true
@@ -194,10 +196,11 @@ public actor SyncCoordinator {
     /// `limit` messages by sequence number, so a UID from its lowest up that it doesn't list was expunged since it
     /// was cached: deleted or moved in another client. When the window holds fewer than `limit`, it is the whole
     /// folder and any UID it doesn't list is gone. UIDs below a full window are older pages it says nothing about.
-    /// An empty window removes nothing: a server answering with no messages by mistake must not empty the cache, and
-    /// a folder emptied elsewhere is rare enough to wait for the user to refresh it.
-    public static func expunged(cached: [UInt32], window: [UInt32], limit: Int) -> Set<UInt32> {
-        guard !window.isEmpty else { return [] }
+    /// An empty window removes nothing, unless the server also counts no messages in the folder (`folderEmpty`): a
+    /// server answering with no messages by mistake must not empty the cache. Every candidate is still asked for by
+    /// UID before it goes (`removeExpunged`).
+    public static func expunged(cached: [UInt32], window: [UInt32], limit: Int, folderEmpty: Bool = false) -> Set<UInt32> {
+        guard !window.isEmpty else { return folderEmpty ? Set(cached) : [] }
         let present = Set(window)
         let floor = window.count < limit ? 0 : (window.min() ?? 0)
         return Set(cached.filter { $0 >= floor && !present.contains($0) })
@@ -212,14 +215,14 @@ public actor SyncCoordinator {
     /// command the server answers only for messages it has, and only those it does not return leave the cache. When
     /// that check cannot be made, nothing leaves this round; the next sync tries again.
     private func removeExpunged(
-        _ remoteHeaders: [MessageHeaderDTO], limit: Int, folderName: String, folderId: String
+        _ remoteHeaders: [MessageHeaderDTO], limit: Int, folderEmpty: Bool = false, folderName: String, folderId: String
     ) async throws -> Int {
         let rows = try db.query(sql: "SELECT id, uid FROM messages WHERE folder_id = ?;", bindings: [folderId])
         var ids: [UInt32: String] = [:]
         for row in rows {
             if let id = row["id"] as? String, let uid = UInt32(exactly: row["uid"] as? Int64 ?? -1) { ids[uid] = id }
         }
-        let candidates = Self.expunged(cached: Array(ids.keys), window: remoteHeaders.map(\.uid), limit: limit)
+        let candidates = Self.expunged(cached: Array(ids.keys), window: remoteHeaders.map(\.uid), limit: limit, folderEmpty: folderEmpty)
         guard !candidates.isEmpty else { return 0 }
         let gone: Set<UInt32>
         do {

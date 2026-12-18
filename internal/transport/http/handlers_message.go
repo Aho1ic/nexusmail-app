@@ -14,6 +14,7 @@ import (
 
 	"nexusmail/internal/domain"
 	mailparser "nexusmail/internal/mail"
+	"nexusmail/internal/platform/panicinfo"
 	"nexusmail/internal/ports"
 	messageservice "nexusmail/internal/service/message"
 
@@ -134,7 +135,7 @@ func (s *Server) getMessage(c *gin.Context) {
 					// gin.Recovery only covers the request goroutine, not this
 					// background fetch. A panic in MIME parsing or in the FTS5
 					// trigger path here would crash the whole process.
-					done <- fmt.Errorf("body fetch panicked: %v", r)
+					done <- fmt.Errorf("body fetch panicked: %s", panicinfo.Kind(r))
 				}
 			}()
 			ctx, cancel := context.WithTimeout(s.appCtx, 30*time.Second)

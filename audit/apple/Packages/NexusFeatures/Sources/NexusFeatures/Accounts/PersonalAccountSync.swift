@@ -21,6 +21,9 @@ public struct SyncedAccount: Codable, Equatable, Sendable {
     /// The devices (`PersonalSettingsSync.deviceID`) that deleted it. Optional: copies written before it existed have
     /// none; a mark from then is `unknownRemover`, since which device deleted it was not kept.
     public var removedBy: [String]?
+    /// `graph` for a mailbox read over Microsoft Graph (`MailReceiving`); nil for IMAP, and in copies written before
+    /// it existed. Another device adds the mailbox the same way, since its IMAP may well refuse it.
+    public var receiving: String? = nil
 
     public static let unknownRemover = "unknown"
 
@@ -46,24 +49,29 @@ public protocol AccountSyncBackend: Sendable {
 /// The mailboxes and their secrets as one item in iCloud Keychain, apart from the settings item: end-to-end
 /// encrypted by Apple, shared by the devices of one Apple Account, and never sent to a NexusMail server — the secrets
 /// are personal-mail credentials.
+///
+/// Which mailboxes are read over Microsoft Graph is also kept in an item of its own (`receivingAccount`): a device
+/// with a version from before Graph reads and writes the list without `receiving`, and would otherwise drop it for
+/// every device. That item is one such a version never touches; `load` puts its marks back on the list.
 public final class KeychainAccountSyncBackend: AccountSyncBackend {
     private let service: String
     private static let account = "personal-accounts"
+    private static let receivingAccount = "personal-accounts-receiving"
 
     public init(service: String = "com.nexusmail.account-sync.v1") { self.service = service }
 
-    private var query: [String: Any] {
+    private func query(_ account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: Self.account,
+            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: true,
             kSecUseDataProtectionKeychain as String: true,
         ]
     }
 
-    public func load() throws -> SyncedAccounts? {
-        var request = query
+    private func read(_ account: String) throws -> Data? {
+        var request = query(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -72,14 +80,13 @@ public final class KeychainAccountSyncBackend: AccountSyncBackend {
         guard status == errSecSuccess, let data = result as? Data else {
             throw PlatformError(code: .unknown, message: String(localized: "无法读取同步的邮箱，请解锁设备后重试。"))
         }
-        return try JSONDecoder().decode(SyncedAccounts.self, from: data)
+        return data
     }
 
-    public func save(_ value: SyncedAccounts) throws {
-        let data = try JSONEncoder().encode(value)
-        var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+    private func write(_ data: Data, _ account: String) throws {
+        var status = SecItemUpdate(query(account) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
-            var item = query
+            var item = query(account)
             item[kSecValueData as String] = data
             item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
             status = SecItemAdd(item as CFDictionary, nil)
@@ -87,6 +94,35 @@ public final class KeychainAccountSyncBackend: AccountSyncBackend {
         guard status == errSecSuccess else {
             throw PlatformError(code: .unknown, message: String(localized: "无法写入同步的邮箱，请确认已开启 iCloud 钥匙串。"))
         }
+    }
+
+    public func load() throws -> SyncedAccounts? {
+        guard let data = try read(Self.account) else { return nil }
+        let value = try JSONDecoder().decode(SyncedAccounts.self, from: data)
+        let marks = (try? read(Self.receivingAccount)).flatMap { $0 }
+            .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        return SyncedAccounts.merged(value, receiving: marks)
+    }
+
+    public func save(_ value: SyncedAccounts) throws {
+        try write(try JSONEncoder().encode(value), Self.account)
+        try write(try JSONEncoder().encode(value.receivingMarks), Self.receivingAccount)
+    }
+}
+
+extension SyncedAccounts {
+    /// The mailboxes read over Graph, by key: what the item of its own keeps.
+    var receivingMarks: [String: String] {
+        Dictionary(accounts.compactMap { entry in entry.receiving.map { (entry.key, $0) } }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// The list with the marks a version from before Graph left out put back (an entry that has its own keeps it).
+    static func merged(_ value: SyncedAccounts, receiving marks: [String: String]) -> SyncedAccounts {
+        var merged = value
+        for index in merged.accounts.indices where merged.accounts[index].receiving == nil {
+            merged.accounts[index].receiving = marks[merged.accounts[index].key]
+        }
+        return merged
     }
 }
 
@@ -108,7 +144,7 @@ extension PersonalMailStore {
     /// Every local mailbox whose address and secret can be read, as synced entries.
     func syncableAccounts(nowMs: Int64) -> SyncableAccounts {
         guard let rows = try? openDatabase().query(sql: """
-            SELECT a.id, a.provider, a.credential_ref, a.server_settings FROM mail_accounts a
+            SELECT a.id, a.provider, a.credential_ref, a.server_settings, a.receiving FROM mail_accounts a
             JOIN profiles p ON p.id = a.profile_id
             WHERE p.kind = ? AND p.is_active = 1 AND a.health != 'deleting_local' ORDER BY a.id;
             """, bindings: [ProfileKind.localA.rawValue]) else { return SyncableAccounts(accounts: [], complete: false) }
@@ -128,7 +164,8 @@ extension PersonalMailStore {
             return SyncableAccount(accountID: id, entry: SyncedAccount(
                 key: "\(provider):\(address.lowercased())", provider: provider, address: address,
                 serverSettings: provider == MailServerSettings.customProvider ? (row["server_settings"] as? String ?? "") : "",
-                secret: credential.secret, updatedAtMs: nowMs, removed: false
+                secret: credential.secret, updatedAtMs: nowMs, removed: false,
+                receiving: row["receiving"] as? String == MailReceiving.graph ? MailReceiving.graph : nil
             ))
         }
         return SyncableAccounts(accounts: accounts, complete: complete)
@@ -178,9 +215,10 @@ extension PersonalMailStore {
                     bindings: [profileID, "Personal", ProfileKind.localA.rawValue, Int64(Date().timeIntervalSince1970 * 1000)]
                 )
                 try db.executeStatement(
-                    sql: "INSERT INTO mail_accounts (id, profile_id, provider, credential_ref, health, server_settings) VALUES (?, ?, ?, ?, ?, ?);",
+                    sql: "INSERT INTO mail_accounts (id, profile_id, provider, credential_ref, health, server_settings, receiving) VALUES (?, ?, ?, ?, ?, ?, ?);",
                     bindings: [accountID.rawValue, profileID, entry.provider, reference, "sync_pending",
-                               entry.provider == MailServerSettings.customProvider ? settings.encoded : ""]
+                               entry.provider == MailServerSettings.customProvider ? settings.encoded : "",
+                               entry.provider == MailProvider.outlook.rawValue && entry.receiving == MailReceiving.graph ? MailReceiving.graph : ""]
                 )
             }
         } catch {
@@ -200,6 +238,7 @@ extension PersonalMailStore {
               let current = try credentialStore.load(reference: reference) else { return }
         try credentialStore.replace(PersonalAccountCredential(username: current.username, secret: secret), reference: reference)
         await OAuthTokenCache.shared.forget(reference: reference)
+        await GraphTokenCache.shared.forget(reference: reference)
         let id = accountID
         Task { [weak self] in await self?.refresh(accountID: id) }
     }
@@ -270,7 +309,11 @@ extension PersonalSettingsSync {
                 // is no longer one that deleted it.
                 var entry = mailbox.entry
                 entry.removedBy = Self.removers(synced?.removedBy, without: deviceID)
-                if synced == nil || synced?.removed == true || synced?.secret != entry.secret || synced?.removedBy != entry.removedBy {
+                // A device reading the mailbox over IMAP does not take Graph away from the others: their IMAP may
+                // well refuse it.
+                if entry.receiving == nil, synced?.removed == false { entry.receiving = synced?.receiving }
+                if synced == nil || synced?.removed == true || synced?.secret != entry.secret || synced?.removedBy != entry.removedBy
+                    || synced?.receiving != entry.receiving {
                     entries[key] = entry
                     changed = true
                 }
@@ -280,6 +323,7 @@ extension PersonalSettingsSync {
                 // before `removedBy` existed names no device, and is kept as one of unknown origin.
                 var entry = mailbox.entry
                 entry.removedBy = synced.removedBy ?? [SyncedAccount.unknownRemover]
+                if entry.receiving == nil { entry.receiving = synced.receiving }
                 entries[key] = entry
                 changed = true
             } else if let synced, !synced.removed, !synced.secret.isEmpty, synced.secret != mailbox.entry.secret {
@@ -378,6 +422,7 @@ extension PersonalSettingsSync {
         lines.append("synced mailboxes (\(copy.accounts.count)), \(pendingAccounts.count) offered here:")
         for entry in copy.accounts.sorted(by: { $0.key < $1.key }) {
             var parts = ["- \(PersonalDiagnosticsReport.mask(entry.address))", entry.provider]
+            if let receiving = entry.receiving { parts.append("receiving: \(receiving)") }
             if entry.removed { parts.append("removed") }
             if let removers = entry.removedBy {
                 let names = removers.map { $0 == deviceID ? "this device" : ($0 == SyncedAccount.unknownRemover ? "unknown" : "another device") }

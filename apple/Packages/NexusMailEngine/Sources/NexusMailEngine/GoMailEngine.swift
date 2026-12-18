@@ -28,6 +28,14 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
     public static func decodedHeader(_ text: String) -> String { MobilebridgeDecodeHeaderText(text) }
 
     public func connect(config: MailAccountConfig) async throws -> any MailEngineSession {
+        try await connect(config: config, interactive: false)
+    }
+
+    public func connectForSignIn(config: MailAccountConfig) async throws -> any MailEngineSession {
+        try await connect(config: config, interactive: true)
+    }
+
+    private func connect(config: MailAccountConfig, interactive: Bool) async throws -> any MailEngineSession {
         guard !config.host.isEmpty, config.port > 0, !config.username.isEmpty else {
             throw PlatformError(code: .invalidRequest, message: "Invalid mail account configuration")
         }
@@ -38,6 +46,7 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         bridgeConfig.tlsMode = config.tlsMode == "starttls" ? "starttls" : "implicit"
         bridgeConfig.rootCAPEM = config.rootCAPEM
         bridgeConfig.authType = config.authType == "oauth2" ? "oauth2" : ""
+        bridgeConfig.interactive = interactive
         guard let handle = MobilebridgeNewCancelHandle() else {
             throw PlatformError(code: .unknown, message: "Could not create a cancellation handle")
         }
@@ -130,6 +139,7 @@ private final class BoolBox: @unchecked Sendable {
 /// session — including `stopIdle`, which is what a caller reaches for when a
 /// fetch appears hung.
 actor MailCoreSession: MailEngineSession {
+    nonisolated let loginSummary: String
     private let session: MobilebridgeSession
     private var closed = false
     private var idleRunning = false
@@ -141,6 +151,7 @@ actor MailCoreSession: MailEngineSession {
 
     init(session: MobilebridgeSession) {
         self.session = session
+        self.loginSummary = session.loginSummary()
     }
 
     func listFolders() async throws -> [FolderDTO] {
@@ -303,8 +314,16 @@ actor MailCoreSession: MailEngineSession {
         return try decode(AttachmentInfoDTO.self, from: json)
     }
 
-    private func parsedDetail(_ json: String) throws -> MessageDetailDTO {
-        let parsed = try decode(BridgeParsed.self, from: json)
+    private func parsedDetail(_ json: String) throws -> MessageDetailDTO { try Self.parsedDetail(json) }
+
+    /// The bridge's parsed message (`ParsedMessage`) as a detail; `GraphMailSession` reads its bodies the same way.
+    static func parsedDetail(_ json: String) throws -> MessageDetailDTO {
+        let parsed: BridgeParsed
+        do {
+            parsed = try JSONDecoder().decode(BridgeParsed.self, from: Data(json.utf8))
+        } catch {
+            throw PlatformError(code: .unknown, message: "The mail bridge returned an unexpected payload")
+        }
         let attachments = parsed.attachmentsJSON.flatMap { try? JSONDecoder().decode([AttachmentInfoDTO].self, from: Data($0.utf8)) } ?? []
         let inlineImages = parsed.inlineImagesJSON.flatMap { try? JSONDecoder().decode([InlineImageDTO].self, from: Data($0.utf8)) } ?? []
         let references = parsed.referencesJSON.flatMap { try? JSONDecoder().decode([String].self, from: Data($0.utf8)) } ?? []

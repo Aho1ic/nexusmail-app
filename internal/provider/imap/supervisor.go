@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"nexusmail/internal/domain"
+	"nexusmail/internal/platform/panicinfo"
 	"nexusmail/internal/ports"
 	accountservice "nexusmail/internal/service/account"
 )
@@ -119,7 +120,7 @@ func (s *Supervisor) Start(ctx context.Context) error {
 			// down.
 			defer func() {
 				if r := recover(); r != nil {
-					slog.Error("body worker panicked", "panic", r, "stack", string(debug.Stack()))
+					slog.Error("body worker panicked", "panic", panicinfo.Kind(r), "stack", string(debug.Stack()))
 				}
 			}()
 			s.bodyWorker(workerCtx)

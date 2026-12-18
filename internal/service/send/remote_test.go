@@ -631,10 +631,32 @@ func (h *harness) attach(t *testing.T, draftID int64, filename string, content [
 		ContentType: "application/octet-stream", SizeBytes: int64(len(content)),
 		CreatedAt: time.Now().UnixMilli(),
 	}
-	if err := h.repo.AddDraftAttachment(ctx, &attachment); err != nil {
+	h.addAttachment(t, &attachment)
+	return blob.ID
+}
+
+// addAttachment attaches a file to a queued draft as the user did before
+// sending it: the repository refuses attachment changes while the outbox holds
+// the draft (2026-12-18 R03), so the draft is put back to queued afterwards.
+func (h *harness) addAttachment(t *testing.T, attachment *domain.DraftAttachment) {
+	t.Helper()
+	ctx := context.Background()
+	draft, _, err := h.repo.GetDraft(ctx, attachment.DraftID)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return blob.ID
+	if draft.Status != "queued" {
+		t.Fatalf("addAttachment expects a queued draft, got %q", draft.Status)
+	}
+	if err := h.repo.SetDraftDelivery(ctx, draft.ID, "draft", 0, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.repo.AddDraftAttachment(ctx, attachment); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.repo.SetDraftDelivery(ctx, draft.ID, "queued", 0, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // removeBlobFile deletes the stored bytes while leaving the row, which is the
