@@ -30,6 +30,11 @@ const (
 	relayPreferFor = 30 * time.Minute
 )
 
+// relayTunnelTimeout bounds opening a tunnel as a whole: reaching the Mac, which takes milliseconds when it is there,
+// and the Mac reaching the server. A login has 25 seconds (dialTimeout), and where the relay goes first the phone's own
+// path needs the rest of them. A variable only so tests can shorten it.
+var relayTunnelTimeout = 17 * time.Second
+
 // relayRoute is the phone's way to its Mac: the addresses Bonjour found, the pairing key and the name the phone gives
 // itself. Servers whose own path failed are remembered here, so the next connection to them does not wait out a
 // timeout again.
@@ -200,7 +205,7 @@ func noteRelayResult(err error) {
 		relayLastFailure.Store("")
 	case errors.Is(err, context.Canceled):
 	case errors.Is(err, errRelayUnauthenticated), errors.Is(err, errRelayNotAllowed), errors.Is(err, errRelayUnreachable),
-		errors.Is(err, errRelayBusy), errors.Is(err, errRelayBadRequest):
+		errors.Is(err, errRelayServerSlow), errors.Is(err, errRelayBusy), errors.Is(err, errRelayBadRequest):
 		relayLastFailure.Store(err.Error())
 	case errors.As(err, &timeout) && timeout.Timeout():
 		relayLastFailure.Store("the Mac did not answer in time")
@@ -242,7 +247,10 @@ func (r *relayRoute) mailDial(ctx context.Context, address string, directTimeout
 		return primaryDial(ctx, address, directTimeout)
 	}
 	host = strings.ToLower(host)
-	if r.prefers(host) {
+	// Whether the relay has had its try in this call. One is enough: asked again, a Mac that could not reach the server
+	// would spend what is left of the caller's time the same way.
+	relayStarted := r.prefers(host)
+	if relayStarted {
 		if conn, err := r.dial(ctx, address); err == nil {
 			return conn, nil
 		}
@@ -264,7 +272,6 @@ func (r *relayRoute) mailDial(ctx context.Context, address string, directTimeout
 		conn, err := primaryDial(raceCtx, address, directTimeout)
 		results <- attempt{conn: conn, err: err}
 	}()
-	relayStarted := false
 	startRelay := func() {
 		if relayStarted || ctx.Err() != nil {
 			return
@@ -332,7 +339,7 @@ func (r *relayRoute) openTunnel(ctx context.Context, address string) (net.Conn, 
 	if !relayTargetAllowed(host, port) {
 		return nil, errRelayNotAllowed
 	}
-	ctx, cancel := context.WithTimeout(ctx, proxyConnectTimeout)
+	ctx, cancel := context.WithTimeout(ctx, relayTunnelTimeout)
 	defer cancel()
 	r.mu.Lock()
 	order := make([]string, 0, len(r.addresses))

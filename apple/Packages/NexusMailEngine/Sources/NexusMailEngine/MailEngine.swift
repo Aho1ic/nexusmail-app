@@ -43,6 +43,8 @@ public struct FolderDTO: Sendable, Hashable, Codable {
     public let name: String
     public let delimiter: String
     public let attributes: [String]
+    /// On the inbox of a list known to leave folders out: a folder missing from it may still be on the server.
+    public static let partialList = "partial-list"
 
     public init(name: String, delimiter: String = "/", attributes: [String] = []) {
         self.name = name
@@ -73,6 +75,13 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
     public let cc: [String]
     /// Sent to a list or by a machine (List-Id, List-Unsubscribe, Precedence, Auto-Submitted).
     public let isBulk: Bool
+    /// The inbox category the engine read from the header: "" for mail a person wrote, "subscription" or
+    /// "notification". Nil when the engine did not say (a MailCore from before categories, Graph): the list then
+    /// estimates it from `isBulk` and the sender.
+    public let category: String?
+    /// An automatic answer to a message, such as an out-of-office note, by the header. Nil when the engine does not say:
+    /// the follow-ups then go by the subject.
+    public let isAutoReply: Bool?
 
     public init(
         uid: UInt32,
@@ -86,7 +95,9 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
         inReplyTo: String? = nil,
         to: [String] = [],
         cc: [String] = [],
-        isBulk: Bool = false
+        isBulk: Bool = false,
+        category: String? = nil,
+        isAutoReply: Bool? = nil
     ) {
         self.uid = uid
         self.messageId = messageId
@@ -100,10 +111,13 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
         self.to = to
         self.cc = cc
         self.isBulk = isBulk
+        self.category = category
+        self.isAutoReply = isAutoReply
     }
 
     private enum CodingKeys: String, CodingKey {
-        case uid, messageId, from, subject, dateMs, flags, sizeBytes, hasAttachments, inReplyTo, to, cc, isBulk
+        case uid, messageId, from, subject, dateMs, flags, sizeBytes, hasAttachments, inReplyTo, to, cc, isBulk, category,
+             isAutoReply
     }
 
     /// Headers encoded before the attachment hint existed decode without one.
@@ -122,10 +136,15 @@ public struct MessageHeaderDTO: Sendable, Hashable, Codable {
         to = try c.decodeIfPresent([String].self, forKey: .to) ?? []
         cc = try c.decodeIfPresent([String].self, forKey: .cc) ?? []
         isBulk = try c.decodeIfPresent(Bool.self, forKey: .isBulk) ?? false
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        isAutoReply = try c.decodeIfPresent(Bool.self, forKey: .isAutoReply)
     }
 
     /// Replied to (`\Answered`), here or in another client.
     public var isAnswered: Bool { flags.contains { $0.caseInsensitiveCompare("\\Answered") == .orderedSame } }
+
+    /// Read (`\Seen`), here or in another client.
+    public var isSeen: Bool { flags.contains { $0.caseInsensitiveCompare("\\Seen") == .orderedSame } }
 }
 
 /// One message's parsed body, as returned by the bridge's MIME parser.
@@ -180,8 +199,12 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
     public let snippet: String
     public let otpCode: String?
     /// The domain whose DKIM signature verified on the device and vouches for `from`; checked only for a message
-    /// with a code, nil when unchecked, unsigned or not verified (the bridge's `SignedBy`).
-    public let signedBy: String?
+    /// with a code, nil when unchecked, unsigned or not verified (the bridge's `SignedBy`). Nil too while
+    /// `signatureCheck` is not zero: `GoMailEngine.signatureChecked` waits for the answer.
+    public private(set) var signedBy: String?
+    /// The bridge's number for a check that was still running when the text was handed over; zero when there is none.
+    /// It means nothing to another launch, so it is not encoded.
+    public private(set) var signatureCheck: Int64 = 0
     public let attachmentCount: Int
     public let attachments: [AttachmentInfoDTO]
     public let remoteImagesHTML: String?
@@ -192,6 +215,18 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
     /// The message's one https sign-in or verification link ("magic link"), nil when it has none, more than one, or
     /// the body was cached before links were looked for.
     public let signInLink: URL?
+    /// Reasons to doubt who sent the message (the bridge's `PhishingJSON`, `mail.DetectPhishing`), danger first. Empty
+    /// when there are none, and for a body cached before they were looked for.
+    public let phishing: [PhishingSignalDTO]
+    /// The From domain when the receiving provider's own results confirm the message came from it (the bridge's
+    /// `VerifiedDomain`); nil otherwise, and for a body cached before it was looked for.
+    public let verifiedDomain: String?
+    /// The message's first iCalendar object (an invitation's `text/calendar` part or its .ics attachment), at most
+    /// 256 KB; nil when it has none, and for a body cached before calendars were read (the bridge's `CalendarICS`).
+    public let calendarICS: String?
+    /// The message's S/MIME signature and whether it is encrypted (the bridge's `SecurityJSON`). Nil for a body cached
+    /// before either was looked at, which is not the same as an ordinary message (an empty `MailSecurityDTO`).
+    public let security: MailSecurityDTO?
 
     public init(
         uid: UInt32,
@@ -208,12 +243,17 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         snippet: String = "",
         otpCode: String? = nil,
         signedBy: String? = nil,
+        signatureCheck: Int64 = 0,
         attachmentCount: Int = 0,
         attachments: [AttachmentInfoDTO] = [],
         remoteImagesHTML: String? = nil,
         inlineImages: [InlineImageDTO] = [],
         unsubscribe: MailUnsubscribeDTO? = nil,
-        signInLink: URL? = nil
+        signInLink: URL? = nil,
+        phishing: [PhishingSignalDTO] = [],
+        verifiedDomain: String? = nil,
+        calendarICS: String? = nil,
+        security: MailSecurityDTO? = nil
     ) {
         self.uid = uid
         self.messageId = messageId
@@ -229,12 +269,31 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         self.snippet = snippet
         self.otpCode = otpCode
         self.signedBy = signedBy
+        self.signatureCheck = signatureCheck
         self.attachmentCount = attachmentCount
         self.attachments = attachments
         self.remoteImagesHTML = remoteImagesHTML
         self.inlineImages = inlineImages
         self.unsubscribe = unsubscribe
         self.signInLink = signInLink.flatMap { $0.scheme?.lowercased() == "https" && $0.host != nil ? $0 : nil }
+        self.phishing = phishing
+        self.verifiedDomain = verifiedDomain.flatMap { $0.isEmpty ? nil : $0 }
+        self.calendarICS = calendarICS.flatMap { $0.isEmpty ? nil : $0 }
+        self.security = security
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case uid, messageId, inReplyTo, replyTo, references, from, to, cc, subject, textBody, htmlBody, snippet, otpCode, signedBy,
+             attachmentCount, attachments, remoteImagesHTML, inlineImages, unsubscribe, signInLink, phishing, verifiedDomain,
+             calendarICS, security
+    }
+
+    /// The same message once its signature check has answered.
+    public func signed(by domain: String) -> MessageDetailDTO {
+        var checked = self
+        checked.signedBy = domain.isEmpty ? nil : domain
+        checked.signatureCheck = 0
+        return checked
     }
 
     public init(from decoder: any Decoder) throws {
@@ -261,6 +320,109 @@ public struct MessageDetailDTO: Sendable, Hashable, Codable {
         unsubscribe = try c.decodeIfPresent(MailUnsubscribeDTO.self, forKey: .unsubscribe)
         signInLink = try c.decodeIfPresent(URL.self, forKey: .signInLink)
             .flatMap { $0.scheme?.lowercased() == "https" && $0.host != nil ? $0 : nil }
+        phishing = try c.decodeIfPresent([PhishingSignalDTO].self, forKey: .phishing) ?? []
+        verifiedDomain = try c.decodeIfPresent(String.self, forKey: .verifiedDomain).flatMap { $0.isEmpty ? nil : $0 }
+        calendarICS = try c.decodeIfPresent(String.self, forKey: .calendarICS).flatMap { $0.isEmpty ? nil : $0 }
+        security = try c.decodeIfPresent(MailSecurityDTO.self, forKey: .security)
+    }
+
+    /// A body cached before signatures were read, of a message that is signed or encrypted: it lists the signature or
+    /// the whole wrapped message as a file, and a signed message's own text may be missing. Worth fetching again.
+    public var predatesSecurityCheck: Bool {
+        security == nil && attachments.contains { attachment in
+            ["application/pkcs7-signature", "application/x-pkcs7-signature", "application/pkcs7-mime",
+             "application/x-pkcs7-mime", "application/pgp-encrypted"].contains(attachment.contentType.lowercased())
+                || ["smime.p7s", "smime.p7m"].contains(attachment.filename.lowercased())
+        }
+    }
+}
+
+/// How a message as a whole is protected, as the engine read it on the device (`mail.MessageSecurity`).
+public struct MailSecurityDTO: Sendable, Hashable, Codable {
+    public enum Encryption: String, Sendable, Hashable, Codable { case smime, pgp }
+
+    /// Set when the body is encrypted, which this app cannot undo.
+    public let encrypted: Encryption?
+    /// The S/MIME signature over the whole body.
+    public let signature: MailSignatureDTO?
+
+    public init(encrypted: Encryption? = nil, signature: MailSignatureDTO? = nil) {
+        self.encrypted = encrypted; self.signature = signature
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        encrypted = try c.decodeIfPresent(String.self, forKey: .encrypted).flatMap(Encryption.init(rawValue:))
+        signature = try c.decodeIfPresent(MailSignatureDTO.self, forKey: .signature)
+    }
+}
+
+/// An S/MIME signature as the engine checked it (`mail.MessageSignature`): only that the body is what the certificate's
+/// holder signed. `name`, `issuer` and `addresses` are the certificate's own words, which anybody can put in one; they
+/// mean something once the system trusts `certificates` (DER, the signer's first).
+public struct MailSignatureDTO: Sendable, Hashable, Codable {
+    public enum Status: String, Sendable, Hashable, Codable { case intact, altered, unchecked }
+
+    public let status: Status
+    /// Why it was not checked, a stable machine code: `algorithm`, `signing-time`, `key-usage`, `malformed`, `too-large`.
+    public let reason: String
+    public let name: String
+    public let addresses: [String]
+    public let issuer: String
+    /// The certificate's validity, Unix milliseconds; 0 when there is no certificate.
+    public let notBefore: Int64
+    public let notAfter: Int64
+    /// The message has one From address, and the certificate is for it.
+    public let fromMatches: Bool
+    public let certificates: [Data]
+
+    public init(
+        status: Status, reason: String = "", name: String = "", addresses: [String] = [], issuer: String = "",
+        notBefore: Int64 = 0, notAfter: Int64 = 0, fromMatches: Bool = false, certificates: [Data] = []
+    ) {
+        self.status = status; self.reason = reason; self.name = name; self.addresses = addresses; self.issuer = issuer
+        self.notBefore = notBefore; self.notAfter = notAfter; self.fromMatches = fromMatches
+        self.certificates = certificates
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // A status this version does not know says nothing good about the message.
+        status = Status(rawValue: try c.decode(String.self, forKey: .status)) ?? .unchecked
+        reason = try c.decodeIfPresent(String.self, forKey: .reason) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        addresses = try c.decodeIfPresent([String].self, forKey: .addresses) ?? []
+        issuer = try c.decodeIfPresent(String.self, forKey: .issuer) ?? ""
+        notBefore = try c.decodeIfPresent(Int64.self, forKey: .notBefore) ?? 0
+        notAfter = try c.decodeIfPresent(Int64.self, forKey: .notAfter) ?? 0
+        fromMatches = try c.decodeIfPresent(Bool.self, forKey: .fromMatches) ?? false
+        certificates = try c.decodeIfPresent([Data].self, forKey: .certificates) ?? []
+    }
+}
+
+/// One reason to doubt who sent a message, as the engine found it on the device (`mail.PhishingSignal`). `kind` and
+/// `level` are stable machine codes the app words itself; `shown` is what the message shows (a display name, a link's
+/// text), `actual` what is really there (the sender's domain, the link's host), `href` the link for the link kinds.
+public struct PhishingSignalDTO: Sendable, Hashable, Codable {
+    public let kind: String
+    public let level: String
+    public let brand: String
+    public let shown: String
+    public let actual: String
+    public let href: String
+
+    public init(kind: String, level: String, brand: String = "", shown: String = "", actual: String = "", href: String = "") {
+        self.kind = kind; self.level = level; self.brand = brand; self.shown = shown; self.actual = actual; self.href = href
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        level = try c.decode(String.self, forKey: .level)
+        brand = try c.decodeIfPresent(String.self, forKey: .brand) ?? ""
+        shown = try c.decodeIfPresent(String.self, forKey: .shown) ?? ""
+        actual = try c.decodeIfPresent(String.self, forKey: .actual) ?? ""
+        href = try c.decodeIfPresent(String.self, forKey: .href) ?? ""
     }
 }
 
@@ -270,18 +432,22 @@ public struct MailUnsubscribeDTO: Sendable, Hashable, Codable {
     public let https: URL?
     public let mailto: URL?
     public let oneClick: Bool
+    /// The list's List-Id identifier, lower case; nil when the message names none, and for a body cached before it
+    /// was read. The reader remembers an unsubscribe by it.
+    public let listID: String?
 
-    public init(https: URL? = nil, mailto: URL? = nil, oneClick: Bool = false) {
+    public init(https: URL? = nil, mailto: URL? = nil, oneClick: Bool = false, listID: String? = nil) {
         self.https = https
         self.mailto = mailto
         self.oneClick = oneClick && https != nil
+        self.listID = listID.flatMap { $0.isEmpty ? nil : $0.lowercased() }
     }
 
     /// From the bridge's strings: an address that does not parse, or has another scheme, is dropped.
-    public init(https: String, mailto: String, oneClick: Bool) {
+    public init(https: String, mailto: String, oneClick: Bool, listID: String = "") {
         let web = URL(string: https).flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
         let mail = URL(string: mailto).flatMap { $0.scheme?.lowercased() == "mailto" ? $0 : nil }
-        self.init(https: web, mailto: mail, oneClick: oneClick)
+        self.init(https: web, mailto: mail, oneClick: oneClick, listID: listID)
     }
 
     public var isEmpty: Bool { https == nil && mailto == nil }
@@ -299,6 +465,46 @@ public struct FolderStateDTO: Sendable, Hashable {
         self.uidvalidity = uidvalidity
         self.uidnext = uidnext
         self.messages = messages
+    }
+}
+
+/// What this device has cached of one folder, to compare with the server (`MailEngineSession.compareCache`): the UIDs,
+/// and which of those it shows as unread, starred and answered.
+public struct CachedMessagesDTO: Sendable, Hashable, Codable {
+    public var uids: [UInt32]
+    public var unread: [UInt32]
+    public var starred: [UInt32]
+    public var answered: [UInt32]
+
+    public init(uids: [UInt32], unread: [UInt32] = [], starred: [UInt32] = [], answered: [UInt32] = []) {
+        self.uids = uids
+        self.unread = unread
+        self.starred = starred
+        self.answered = answered
+    }
+}
+
+/// Where the server differs from what was cached. Mail that is as it was cached is not named.
+public struct CacheDifferencesDTO: Sendable, Hashable, Codable {
+    /// Not in the server's list of the folder. A list that leaves a message out is no proof that it is gone.
+    public var missing: [UInt32]
+    public var read: [UInt32]
+    public var unread: [UInt32]
+    public var starred: [UInt32]
+    public var unstarred: [UInt32]
+    /// Answered in another client. The reverse is not told: a reply sent from here marks the message in the app alone.
+    public var answered: [UInt32]
+
+    public init(
+        missing: [UInt32] = [], read: [UInt32] = [], unread: [UInt32] = [], starred: [UInt32] = [], unstarred: [UInt32] = [],
+        answered: [UInt32] = []
+    ) {
+        self.missing = missing
+        self.read = read
+        self.unread = unread
+        self.starred = starred
+        self.unstarred = unstarred
+        self.answered = answered
     }
 }
 
@@ -372,6 +578,9 @@ public protocol MailEngineSession: Sendable {
     func selectFolder(name: String) async throws -> (uidvalidity: UInt32, uidnext: UInt32)
     /// `selectFolder` with the folder's message count, when the session can report it.
     func folderState(name: String) async throws -> FolderStateDTO
+    /// Where the folder stood a moment ago, when this session was just asked that; otherwise it asks. For a sync that
+    /// starts because of the answer: mail that comes between the two is found by whoever looks next.
+    func recentFolderState(name: String) async throws -> FolderStateDTO
     func fetchBatch(folder: String, uids: [UInt32]) async throws -> [MessageHeaderDTO]
     /// The newest `limit` headers, newest first. Used for a first screen only;
     /// anything that must return a specific message uses `fetchBatch`.
@@ -382,17 +591,32 @@ public protocol MailEngineSession: Sendable {
     /// The newest `limit` headers the server finds for `query` in headers or body (IMAP SEARCH TEXT), in a mailbox
     /// whose UIDVALIDITY must still be `uidvalidity`.
     func search(folder: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO]
+    /// The headers of the messages in a mailbox whose Message-ID is exactly `messageID`, however old; empty when there
+    /// is none. The mailbox's UIDVALIDITY must still be `uidvalidity`. A session that cannot look one up refuses with
+    /// `capabilityNotAllowed`.
+    func find(folder: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO]
     /// The newest `limit` headers of mail starred on the server (IMAP SEARCH FLAGGED), in a mailbox whose UIDVALIDITY
     /// must still be `uidvalidity`.
     func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO]
+    /// Where the server differs from what this device has cached of a folder, told by UID without reading a header: at
+    /// most 10,000 messages at a time, in a mailbox whose UIDVALIDITY must still be `uidvalidity`. nil when the session
+    /// has no such question to ask, or its server refuses to answer it: the caller then reads the headers (`fetchBatch`).
+    func compareCache(folder: String, uidvalidity: UInt32, with cached: CachedMessagesDTO) async throws -> CacheDifferencesDTO?
     /// One message's parsed body by UID. Throws `.invalidRequest` when the UID
     /// is not in the mailbox, rather than returning an empty body that would
     /// render as a blank message.
     func fetchMessage(folder: String, uid: UInt32) async throws -> MessageDetailDTO
     func fetchMessage(folder: String, uid: UInt32, uidvalidity: UInt32) async throws -> MessageDetailDTO
+    /// The same for a message shorter than `atMost` bytes, and nil for any other, once that much of it came. For a
+    /// connection that has other work to do, which a large attachment must not hold. A session whose requests do not wait
+    /// for each other reads any message.
+    func fetchSmallMessage(folder: String, uid: UInt32, uidvalidity: UInt32, atMost: Int) async throws -> MessageDetailDTO?
     /// Writes one attachment of a message to `destination` (a file URL in the app's container) and returns what it
     /// wrote. A changed UIDVALIDITY or a missing attachment fails; the bytes never pass through memory twice.
     func saveAttachment(folder: String, uid: UInt32, uidvalidity: UInt32, index: Int, to destination: URL) async throws -> AttachmentInfoDTO
+    /// Writes the message's original as the provider keeps it (its .eml) to `destination`, a file URL, and returns
+    /// its size. The message stays unread. A changed UIDVALIDITY fails.
+    func saveRawMessage(folder: String, uid: UInt32, uidvalidity: UInt32, to destination: URL) async throws -> Int64
     /// Starts IDLE on the session's monitoring connection. Throws when the
     /// server does not advertise the capability, which the caller is expected to
     /// treat as "poll instead" rather than as a failure.
@@ -415,9 +639,14 @@ extension MailEngineSession {
     public var loginSummary: String { "" }
     public var pollSeconds: Int? { nil }
     public func changedSinceLastCheck(folder: String) async -> Bool? { nil }
+    public func compareCache(folder: String, uidvalidity: UInt32, with cached: CachedMessagesDTO) async throws -> CacheDifferencesDTO? { nil }
     public func folderState(name: String) async throws -> FolderStateDTO {
         let selected = try await selectFolder(name: name)
         return FolderStateDTO(uidvalidity: selected.uidvalidity, uidnext: selected.uidnext, messages: nil)
+    }
+    public func recentFolderState(name: String) async throws -> FolderStateDTO { try await folderState(name: name) }
+    public func fetchSmallMessage(folder: String, uid: UInt32, uidvalidity: UInt32, atMost: Int) async throws -> MessageDetailDTO? {
+        try await fetchMessage(folder: folder, uid: uid, uidvalidity: uidvalidity)
     }
     public func setSeen(folder: String, uidvalidity: UInt32, uids: [UInt32]) async throws {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持标记已读。"))
@@ -437,6 +666,9 @@ extension MailEngineSession {
     public func saveAttachment(folder: String, uid: UInt32, uidvalidity: UInt32, index: Int, to destination: URL) async throws -> AttachmentInfoDTO {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持下载附件。"))
     }
+    public func saveRawMessage(folder: String, uid: UInt32, uidvalidity: UInt32, to destination: URL) async throws -> Int64 {
+        throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持导出原件。"))
+    }
     public func headers(folder: String, uidvalidity: UInt32, before uid: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持加载更早的邮件。"))
     }
@@ -445,6 +677,9 @@ extension MailEngineSession {
     }
     public func search(folder: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO] {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持服务器搜索。"))
+    }
+    public func find(folder: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO] {
+        throw PlatformError(code: .capabilityNotAllowed, message: "the session has no lookup by Message-ID")
     }
     public func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此邮箱连接不支持加载更早的邮件。"))

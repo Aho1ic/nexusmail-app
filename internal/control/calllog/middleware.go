@@ -2,6 +2,7 @@ package calllog
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -9,6 +10,16 @@ import (
 
 // ruleHitKey is the gin context key a handler sets when a protective rule refused or shaped the request.
 const ruleHitKey = "calllog.rule_hit"
+
+// reasonKey is the gin context key a handler sets when it refused a credential.
+const reasonKey = "calllog.reason"
+
+// MarkReason records why this request's credential was refused. A word outside Reasons is not recorded.
+func MarkReason(c *gin.Context, reason string) {
+	if slices.Contains(Reasons, reason) {
+		c.Set(reasonKey, reason)
+	}
+}
 
 // requestIDKey is where both processes' request-id middleware put the correlation id.
 const requestIDKey = "request_id"
@@ -74,6 +85,7 @@ func Middleware(recorder *Recorder, cfg MiddlewareConfig) gin.HandlerFunc {
 				LatencyMs:     clampLatency(now().Sub(started)),
 				NodeID:        cfg.NodeID,
 				RuleHit:       c.GetString(ruleHitKey),
+				Reason:        c.GetString(reasonKey),
 			})
 		}
 		defer func() {

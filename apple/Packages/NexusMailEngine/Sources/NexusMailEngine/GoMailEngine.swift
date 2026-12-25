@@ -17,11 +17,26 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         !MobilebridgeDetectOTPIn(subject, "", "").isEmpty
     }
 
+    /// Whether a subject and a preview, read together, give a verification code.
+    public static func carriesCode(subject: String, preview: String) -> Bool {
+        !MobilebridgeDetectOTPIn(subject, preview, "").isEmpty
+    }
+
     /// The plain text the OTP pipeline extracts from: the subject, then the HTML flattened at block boundaries (or
     /// the text part when there is none), capped at the extractor's scan limit. The extractor reads plain text only;
     /// raw markup or the parser's glued fallback text gives it no code, or the wrong one.
     public static func otpScanText(_ detail: MessageDetailDTO) -> String {
         MobilebridgeOTPScanText(detail.subject, detail.textBody, detail.htmlBody)
+    }
+
+    /// The message with the domain that signed it, for whoever hands its code to AutoFill. The text of a mail does not wait
+    /// for that check, which asks the DNS and may take its three seconds; this does.
+    public static func signatureChecked(_ detail: MessageDetailDTO) async -> MessageDetailDTO {
+        let check = detail.signatureCheck
+        guard check != 0 else { return detail }
+        return detail.signed(by: await withCheckedContinuation { answer in
+            DispatchQueue.global(qos: .userInitiated).async { answer.resume(returning: MobilebridgeSignedBy(check)) }
+        })
     }
 
     /// Header text with its RFC 2047 encoded words decoded; text without any comes back as it is.
@@ -84,9 +99,16 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         switch code {
         case "auth_failed": return PlatformError(code: .authenticationRequired, message: text)
         case "invalid_argument": return PlatformError(code: .invalidRequest, message: text)
-        case "canceled", "timeout", "network", "protocol": return PlatformError(code: .capacityUnavailable, message: text)
+        // "temporary" is POP3's mailbox lock, login spacing or passing server fault: retry later, never sign in again.
+        case "canceled", "timeout", "network", "protocol", "temporary": return PlatformError(code: .capacityUnavailable, message: text)
+        // A POP3 server without UIDL, TOP or STLS, or an IMAP server that refuses a search.
+        case "unsupported": return PlatformError(code: .capabilityNotAllowed, message: text)
+        // A POP3 message number that no longer names the message meant: nothing was read or deleted.
+        case "mismatch": return PlatformError(code: .revisionConflict, message: text)
         // A message over the size the device parses (2026-12-01 R49): its own code, so a prefetch passes it by.
         case "too_large": return PlatformError(code: .messageTooLarge, message: text)
+        // A message that arrived but cannot be parsed: not a connection fault, so nothing retries and a prefetch goes on.
+        case "malformed": return PlatformError(code: .unknown, message: text)
         default: return PlatformError(code: .unknown, message: text)
         }
     }
@@ -275,6 +297,14 @@ actor MailCoreSession: MailEngineSession {
         return try decode([BridgeMessage].self, from: json).map(\.dto)
     }
 
+    func find(folder: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO] {
+        try ensureOpen()
+        let json = try await bridge { session, error in
+            session.findMessageJSON(folder, uidValidity: Int64(uidvalidity), messageID: messageID, error: &error)
+        }
+        return try decode([BridgeMessage].self, from: json).map(\.dto)
+    }
+
     func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
         try ensureOpen()
         guard limit > 0, uidvalidity > 0 else { return [] }
@@ -282,6 +312,21 @@ actor MailCoreSession: MailEngineSession {
             session.listFlaggedJSON(folder, uidValidity: Int64(uidvalidity), limit: limit, error: &error)
         }
         return try decode([BridgeMessage].self, from: json).map(\.dto)
+    }
+
+    func compareCache(folder: String, uidvalidity: UInt32, with cached: CachedMessagesDTO) async throws -> CacheDifferencesDTO? {
+        try ensureOpen()
+        guard !cached.uids.isEmpty else { return CacheDifferencesDTO() }
+        let request = String(decoding: try JSONEncoder().encode(cached), as: UTF8.self)
+        do {
+            let json = try await bridge { session, error in
+                session.compareCacheJSON(folder, uidValidity: Int64(uidvalidity), cachedJSON: request, error: &error)
+            }
+            return try decode(CacheDifferencesDTO.self, from: json)
+        } catch let error as PlatformError where error.code == .capabilityNotAllowed {
+            // The server refused to search by UID and flag.
+            return nil
+        }
     }
 
     func fetchMessage(folder: String, uid: UInt32) async throws -> MessageDetailDTO {
@@ -302,6 +347,19 @@ actor MailCoreSession: MailEngineSession {
         return try parsedDetail(json)
     }
 
+    func fetchSmallMessage(folder: String, uid: UInt32, uidvalidity: UInt32, atMost: Int) async throws -> MessageDetailDTO? {
+        try ensureOpen()
+        guard uid > 0, uidvalidity > 0, atMost > 0 else { throw PlatformError(code: .invalidRequest, message: "Invalid message identity") }
+        do {
+            let json = try await bridge { session, error in
+                session.fetchSmallReaderJSON(folder, uid: Int64(uid), uidvalidity: Int64(uidvalidity), atMost: Int64(atMost), error: &error)
+            }
+            return try parsedDetail(json)
+        } catch let error as PlatformError where error.code == .messageTooLarge {
+            return nil
+        }
+    }
+
     func saveAttachment(folder: String, uid: UInt32, uidvalidity: UInt32, index: Int, to destination: URL) async throws -> AttachmentInfoDTO {
         try ensureOpen()
         guard uid > 0, uidvalidity > 0, index >= 0, destination.isFileURL else {
@@ -312,6 +370,19 @@ actor MailCoreSession: MailEngineSession {
             session.saveAttachment(folder, uid: Int64(uid), uidvalidity: Int64(uidvalidity), index: Int64(index), destPath: path, error: &error)
         }
         return try decode(AttachmentInfoDTO.self, from: json)
+    }
+
+    func saveRawMessage(folder: String, uid: UInt32, uidvalidity: UInt32, to destination: URL) async throws -> Int64 {
+        try ensureOpen()
+        guard uid > 0, uidvalidity > 0, destination.isFileURL else {
+            throw PlatformError(code: .invalidRequest, message: "Invalid message request")
+        }
+        let path = destination.standardizedFileURL.path
+        return try await bridge { session, _ in
+            var size: Int64 = 0
+            try session.saveRawMessage(folder, uid: Int64(uid), uidvalidity: Int64(uidvalidity), destPath: path, ret0_: &size)
+            return size
+        }
     }
 
     private func parsedDetail(_ json: String) throws -> MessageDetailDTO { try Self.parsedDetail(json) }
@@ -341,16 +412,20 @@ actor MailCoreSession: MailEngineSession {
             htmlBody: parsed.html,
             snippet: parsed.snippet,
             otpCode: parsed.hasOTP ? parsed.otpCode : nil,
-            signedBy: parsed.hasOTP ? parsed.signedBy.flatMap { $0.isEmpty ? nil : $0 } : nil,
+            signatureCheck: parsed.signatureCheck ?? 0,
             attachmentCount: parsed.attachmentNo,
             attachments: attachments,
             remoteImagesHTML: parsed.remoteImagesHTML,
             inlineImages: inlineImages,
             unsubscribe: MailUnsubscribeDTO(
                 https: parsed.unsubscribeHTTPS ?? "", mailto: parsed.unsubscribeMailto ?? "",
-                oneClick: parsed.unsubscribeOneClick ?? false
+                oneClick: parsed.unsubscribeOneClick ?? false, listID: parsed.unsubscribeListID ?? ""
             ),
-            signInLink: parsed.signInLink.flatMap { $0.isEmpty ? nil : URL(string: $0) }
+            signInLink: parsed.signInLink.flatMap { $0.isEmpty ? nil : URL(string: $0) },
+            phishing: parsed.phishingJSON.flatMap { $0.isEmpty ? nil : try? JSONDecoder().decode([PhishingSignalDTO].self, from: Data($0.utf8)) } ?? [],
+            verifiedDomain: parsed.verifiedDomain,
+            calendarICS: parsed.calendarICS,
+            security: parsed.securityJSON.flatMap { try? JSONDecoder().decode(MailSecurityDTO.self, from: Data($0.utf8)) }
         )
     }
 
@@ -536,7 +611,8 @@ private struct BridgeSelect: Decodable {
     let messages: UInt32?
 }
 
-private struct BridgeMessage: Decodable {
+/// A header as the bridge writes it (`mobilebridge.MessageInfo`), for IMAP and POP3 alike.
+struct BridgeMessage: Decodable {
     let uid: Int64
     let messageId: String
     let subject: String
@@ -548,6 +624,10 @@ private struct BridgeMessage: Decodable {
     let hasAttachments: Bool?
     let isAnswered: Bool?
     let isBulk: Bool?
+    /// Absent (nil) from a MailCore built before categories; "" is primary.
+    let category: String?
+    /// Absent (nil) from a MailCore built before it.
+    let isAutoReply: Bool?
     let inReplyTo: String?
     let to: [String]?
     let cc: [String]?
@@ -564,7 +644,9 @@ private struct BridgeMessage: Decodable {
             sizeBytes: sizeBytes,
             hasAttachments: hasAttachments == true,
             inReplyTo: inReplyTo.flatMap { $0.isEmpty ? nil : $0 },
-            to: to ?? [], cc: cc ?? [], isBulk: isBulk == true
+            to: to ?? [], cc: cc ?? [], isBulk: isBulk == true,
+            category: category,
+            isAutoReply: isAutoReply
         )
     }
 }
@@ -584,7 +666,7 @@ private struct BridgeParsed: Decodable {
     let snippet: String
     let otpCode: String
     let hasOTP: Bool
-    let signedBy: String?
+    let signatureCheck: Int64?
     let attachmentNo: Int
     let attachmentsJSON: String?
     let remoteImagesHTML: String?
@@ -592,7 +674,12 @@ private struct BridgeParsed: Decodable {
     let unsubscribeHTTPS: String?
     let unsubscribeMailto: String?
     let unsubscribeOneClick: Bool?
+    let unsubscribeListID: String?
     let signInLink: String?
+    let phishingJSON: String?
+    let verifiedDomain: String?
+    let calendarICS: String?
+    let securityJSON: String?
 
     /// ParsedMessage carries no JSON tags, so the wire keys are Go's exported
     /// field names. Mapping them here keeps the rest of the engine in Swift
@@ -613,7 +700,7 @@ private struct BridgeParsed: Decodable {
         case snippet = "Snippet"
         case otpCode = "OTPCode"
         case hasOTP = "HasOTP"
-        case signedBy = "SignedBy"
+        case signatureCheck = "SignatureCheck"
         case attachmentNo = "AttachmentNo"
         case attachmentsJSON = "AttachmentsJSON"
         case remoteImagesHTML = "RemoteImagesHTML"
@@ -621,6 +708,11 @@ private struct BridgeParsed: Decodable {
         case unsubscribeHTTPS = "UnsubscribeHTTPS"
         case unsubscribeMailto = "UnsubscribeMailto"
         case unsubscribeOneClick = "UnsubscribeOneClick"
+        case unsubscribeListID = "UnsubscribeListID"
         case signInLink = "SignInLink"
+        case phishingJSON = "PhishingJSON"
+        case verifiedDomain = "VerifiedDomain"
+        case calendarICS = "CalendarICS"
+        case securityJSON = "SecurityJSON"
     }
 }

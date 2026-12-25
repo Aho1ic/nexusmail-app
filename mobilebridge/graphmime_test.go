@@ -124,3 +124,12 @@ func TestAnUnparsableMessageIsReportedWithoutItsText(t *testing.T) {
 		t.Fatalf("the error quotes the message: %v", err)
 	}
 }
+
+// A message that cannot be parsed has its own code: the connection is fine and the next message can be read. The text
+// names no part of the message.
+func TestAnUnreadableMessageIsNotAConnectionFault(t *testing.T) {
+	_, err := ParseReaderMIMEJSON([]byte("\x00\x00 secret 123456"), 7)
+	if bridgeCode(err) != "malformed" || strings.Contains(err.Error(), "123456") {
+		t.Fatalf("err = %v", err)
+	}
+}

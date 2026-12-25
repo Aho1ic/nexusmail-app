@@ -103,3 +103,28 @@ func TestParseHeaderMarksListAndMachineMail(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHeaderMarksAutomaticReplies(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"Subject: Re: plan\r\nIn-Reply-To: <a@example.test>\r\n\r\n", false},
+		{"Auto-Submitted: auto-replied\r\n\r\n", true},
+		{"Auto-Submitted: Auto-Replied (vacation)\r\n\r\n", true},
+		{"Auto-Submitted: auto-replied; owner-email=\"a@example.test\"\r\n\r\n", true},
+		{"Auto-Submitted: auto-generated\r\nIn-Reply-To: <a@example.test>\r\n\r\n", false},
+		{"Auto-Submitted: no\r\nIn-Reply-To: <a@example.test>\r\n\r\n", false},
+		{"X-Autoreply: yes\r\n\r\n", true},
+		{"X-Autorespond: Away\r\n\r\n", true},
+		{"X-Autoreply-From: a@example.test\r\n\r\n", true},
+		{"Precedence: auto_reply\r\n\r\n", true},
+		{"List-Id: <dev.example.test>\r\nPrecedence: list\r\nIn-Reply-To: <a@example.test>\r\n\r\n", false},
+		{"List-Unsubscribe: <mailto:u@example.test>\r\nIn-Reply-To: <a@example.test>\r\n\r\n", false},
+	}
+	for _, c := range cases {
+		if got := ParseHeader([]byte(c.raw)).AutoReply; got != c.want {
+			t.Errorf("AutoReply(%q) = %v, want %v", c.raw, got, c.want)
+		}
+	}
+}

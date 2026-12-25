@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"nexusmail/internal/control/config"
 	"nexusmail/internal/domain"
 	"nexusmail/internal/ports"
 	"nexusmail/internal/service/tempmail"
@@ -53,7 +54,7 @@ func (rt *Router) getCapabilities(c *gin.Context) {
 	// shared contract fixture decode. It used to be a flat object without instance_id, api_version,
 	// auth_methods or the nested capabilities, so every conforming client failed to decode it and
 	// treated the gateway as incompatible.
-	c.JSON(http.StatusOK, gin.H{
+	document := gin.H{
 		"instance_id":  rt.deps.InstanceID,
 		"api_version":  APIVersion,
 		"deployment":   wireDeployment(principal.Deployment),
@@ -70,7 +71,47 @@ func (rt *Router) getCapabilities(c *gin.Context) {
 		"limits_version":   1,
 		"server_time_ms":   serverTimeMs(),
 		"purchase_enabled": rt.deps.PurchaseEnabled,
-	})
+	}
+	// `receive` stays true while creation is closed: the mailboxes that exist go on receiving, and an app that read
+	// false would hide them.
+	if section, published := rt.temporaryMail(principal); published {
+		document["maintenance"] = gin.H{"accept_new": section.AcceptNew, "notice": section.Notice}
+	}
+	c.JSON(http.StatusOK, document)
+}
+
+// temporaryMail is the published temporary_mail section, for an account of the official service. It is false where
+// the section says nothing: on a node of someone's own, and while the applied document has none.
+func (rt *Router) temporaryMail(principal domain.GatewayPrincipal) (config.TemporaryMail, bool) {
+	if rt.deps.TemporaryMail == nil || principal.Deployment != domain.DeploymentOfficial {
+		return config.TemporaryMail{}, false
+	}
+	return rt.deps.TemporaryMail()
+}
+
+// refuseWhileClosed answers a create with the published notice while the service makes no new mailboxes, and reports
+// whether it answered. It runs before anything else is asked of the request, so nothing is spent, and the person
+// reads why even when their plan cannot be read either.
+//
+// A key that already made a mailbox is let through: the store answers it from its record and makes nothing.
+func (rt *Router) refuseWhileClosed(c *gin.Context, principal domain.GatewayPrincipal) bool {
+	section, published := rt.temporaryMail(principal)
+	if !published || section.AcceptNew {
+		return false
+	}
+	key, err := tempmail.NormalizeIdempotencyKey(c.GetHeader("Idempotency-Key"))
+	if err == nil && key != "" && rt.deps.Tenants != nil {
+		_, err := rt.deps.Tenants.LookupIdempotentMailbox(c.Request.Context(), principal.OwnerID, key)
+		if err == nil || errorsIs(err, ports.ErrGone) {
+			return false
+		}
+		if !errorsIs(err, ports.ErrNotFound) {
+			writeServiceError(c, err)
+			return true
+		}
+	}
+	fail(c, http.StatusServiceUnavailable, "temporary_mail_closed", section.Notice)
+	return true
 }
 
 // APIVersion is the v2 surface's version as /capabilities reports it.
@@ -143,6 +184,21 @@ func (rt *Router) getEntitlements(c *gin.Context) {
 			freeUsed = row.Used
 		}
 	}
+	// The gifts are read at the same instant the create path would judge them by, so a client that sees one
+	// here can spend it. An empty list is written as [], not left out: "no gifts" is an answer.
+	grants, err := rt.deps.Service.SpendableGrants(c.Request.Context(), principal.OwnerID, now)
+	if err != nil {
+		writeServiceError(c, err)
+		return
+	}
+	manualGrants := make([]gin.H, 0, len(grants))
+	for _, grant := range grants {
+		manualGrants = append(manualGrants, gin.H{
+			"grant_id":   grant.GrantID,
+			"remaining":  grant.Remaining,
+			"expires_at": grant.ExpiresAtMs,
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"free_quota": gin.H{
 			"day":        tempmail.UTCDay(now),
@@ -150,6 +206,7 @@ func (rt *Router) getEntitlements(c *gin.Context) {
 			"free_limit": rt.reportedFreeLimit(principal),
 			"reset_at":   nextUTCMidnightMs(now),
 		},
+		"manual_grants":  manualGrants,
 		"server_time_ms": now,
 	})
 }
@@ -274,6 +331,9 @@ func (rt *Router) createMailbox(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "internal_error", "principal missing")
 		return
 	}
+	if rt.refuseWhileClosed(c, principal) {
+		return
+	}
 	if principal.Entitlement.Unavailable {
 		failEntitlementUnavailable(c)
 		return
@@ -333,6 +393,11 @@ func (rt *Router) createMailbox(c *gin.Context) {
 			return
 		}
 		address = localPart + "@" + strings.ToLower(strings.TrimSpace(record.Domain))
+	}
+	// The self-test's mail is taken before any mailbox is looked up, so a mailbox of that name would get none.
+	if name, _, _ := strings.Cut(address, "@"); rt.deps.ReservedLocalPart != "" && strings.EqualFold(name, rt.deps.ReservedLocalPart) {
+		writeServiceError(c, ports.Conflictf("address_reserved: this address cannot be issued"))
+		return
 	}
 	source, ok := entitlementSource(req.EntitlementSource)
 	if !ok {

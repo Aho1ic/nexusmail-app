@@ -1022,9 +1022,40 @@ func TestClassifyMapsStableCodes(t *testing.T) {
 			t.Errorf("%s mapped to %v, want %s", code, got, want)
 		}
 	}
-	// Without a code the text still decides, as before.
-	if got := classify(&goimap.Error{Type: goimap.StatusResponseTypeNo, Text: "Login failed"}, nil); got.(*BridgeError).Code != CodeAuthFailed {
-		t.Errorf("uncoded login refusal mapped to %v", got)
+	// Without a code the text decides: these are the words servers refuse a name or password in.
+	for _, text := range []string{
+		"LOGIN Login error or password error", // 163, 126, yeah.net
+		"Login fail. Account is abnormal, service is not open, password is incorrect, login frequency limited, or system is busy. " +
+			"More information at https://help.mail.qq.com/detail/108/1023", // QQ
+		"LOGIN failed.", "AUTHENTICATE failed.", // Exchange
+		"Invalid user name or password.", "Username or password is incorrect", "invalid password", "LOGIN denied",
+		"authentication failure", "Invalid login",
+	} {
+		refused := &loginFailure{err: &goimap.Error{Type: goimap.StatusResponseTypeNo, Text: text}}
+		if got := classify(refused, nil); got.(*BridgeError).Code != CodeAuthFailed {
+			t.Errorf("%q mapped to %v, want %s", text, got, CodeAuthFailed)
+		}
+	}
+	if got := classify(&goimap.Error{
+		Type: goimap.StatusResponseTypeNo, Code: goimap.ResponseCodeAlert,
+		Text: "Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)",
+	}, nil); got.(*BridgeError).Code != CodeAuthFailed {
+		t.Errorf("Gmail asking for an app password mapped to %v", got)
+	}
+	// And these say nothing about the password: a client that did not identify itself, a busy server, a proxy that
+	// refused its own password.
+	for text, want := range map[string]string{
+		"SELECT Unsafe Login. Please contact kefu@188.com for help": CodeProtocol,
+		"System busy!":                      CodeProtocol,
+		"Too many simultaneous connections": CodeNetwork,
+	} {
+		if got := classify(&goimap.Error{Type: goimap.StatusResponseTypeNo, Text: text}, nil); got.(*BridgeError).Code != want {
+			t.Errorf("%q mapped to %v, want %s", text, got, want)
+		}
+	}
+	proxy := errors.New("mail proxy connection failed: socks connect tcp 127.0.0.1:7890->imap.example.com:993: username/password authentication failed")
+	if got := classify(proxy, nil); got.(*BridgeError).Code != CodeNetwork {
+		t.Errorf("a proxy's refusal mapped to %v", got)
 	}
 }
 

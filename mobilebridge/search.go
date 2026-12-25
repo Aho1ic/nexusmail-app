@@ -1,6 +1,8 @@
 package mobilebridge
 
 import (
+	"encoding/json"
+	"math"
 	"slices"
 	"strings"
 	"unicode"
@@ -53,6 +55,60 @@ func (s *Session) ListFlaggedJSON(mailbox string, uidValidity int64, limit int) 
 		return "[]", nil
 	}
 	return s.fetchHeadersJSON(mailbox, uids)
+}
+
+// maxMessageIDBytes is the longest line a header may have (RFC 5322).
+const maxMessageIDBytes = 998
+
+// findMessageLimit bounds the headers FindMessageJSON reads: the server's hits, then the newest messages.
+const findMessageLimit = 50
+
+// FindMessageJSON returns the headers of the messages in one mailbox whose Message-ID is exactly messageID, with or
+// without its angle brackets, as a JSON array like ListMessagesJSON's; an empty one when there is none. It finds a
+// message that was just moved there however old it is. Every hit is confirmed against the message's own header, because
+// SEARCH HEADER matches substrings. A server whose header search fails or finds nothing gets its newest messages read
+// instead: some providers answer such searches poorly, and a moved message takes the highest UID.
+func (s *Session) FindMessageJSON(mailbox string, uidValidity int64, messageID string) (string, error) {
+	messageID = strings.Trim(strings.TrimSpace(messageID), "<>")
+	if messageID == "" || len(messageID) > maxMessageIDBytes || !utf8.ValidString(messageID) ||
+		strings.ContainsFunc(messageID, unicode.IsControl) {
+		return "", newError(CodeInvalidArgument, "message id must be 1 to 998 bytes of text")
+	}
+	found := []MessageInfo{}
+	uids, err := s.searchUIDs(mailbox, uidValidity, &goimap.SearchCriteria{
+		Header: []goimap.SearchCriteriaHeaderField{{Key: "Message-ID", Value: messageID}},
+	}, findMessageLimit)
+	if err == nil {
+		if found, err = s.headersWithMessageID(mailbox, uids, messageID); err != nil {
+			return "", err
+		}
+	}
+	if len(found) == 0 {
+		// A dead connection or another epoch fails here again, and is reported.
+		if uids, err = s.uidsBefore(mailbox, uidValidity, math.MaxUint32, findMessageLimit); err != nil {
+			return "", err
+		}
+		if found, err = s.headersWithMessageID(mailbox, uids, messageID); err != nil {
+			return "", err
+		}
+	}
+	encoded, err := json.Marshal(found)
+	if err != nil {
+		return "", newError(CodeInternal, err.Error())
+	}
+	return string(encoded), nil
+}
+
+func (s *Session) headersWithMessageID(mailbox string, uids []goimap.UID, messageID string) ([]MessageInfo, error) {
+	encoded, err := s.fetchHeadersJSON(mailbox, uids)
+	if err != nil {
+		return nil, err
+	}
+	var rows []MessageInfo
+	if err := json.Unmarshal([]byte(encoded), &rows); err != nil {
+		return nil, newError(CodeInternal, err.Error())
+	}
+	return slices.DeleteFunc(rows, func(row MessageInfo) bool { return !sameMessageID(row.MessageID, messageID) }), nil
 }
 
 func (s *Session) searchUIDs(mailbox string, uidValidity int64, criteria *goimap.SearchCriteria, limit int) ([]goimap.UID, error) {

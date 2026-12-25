@@ -11,7 +11,7 @@ import (
 // Official free-tier bounds (DEC-07, DEC-08, DEC-22). The values live here so the
 // hosted mailbox template is built in one place rather than copied per caller.
 const (
-	FreeDailyLimit     = 1              // successful builds per account per UTC day
+	FreeDailyLimit     = 1              // successful builds per official account per UTC day
 	freeMaxMessages    = 3              // accepted messages before reception closes
 	freeLifetimeMs     = 30 * 60 * 1000 // receiving window
 	closedReadOnlyMs   = 10 * 60 * 1000 // read-only window after close
@@ -37,7 +37,8 @@ type CreateOfficialMailboxInput struct {
 	Source         domain.EntitlementKind
 	IdempotencyKey string
 	// FreeDailyLimit replaces the free daily allowance for this create when positive. The gateway
-	// sets it for an operator-exempted account; zero keeps FreeDailyLimit.
+	// sets it for an operator-exempted account; zero keeps the deployment's own: FreeDailyLimit on
+	// the official one, none on a self-hosted node.
 	FreeDailyLimit int
 	// AddressTaken is consulted when Address is empty, so the caller (which knows
 	// which domains are live and which addresses already exist) can guarantee the
@@ -181,7 +182,7 @@ func NewOfficialAddress() (string, error) {
 
 // CreateOfficialMailbox builds the DEC-07/08/22 lifecycle template from the
 // principal and delegates the atomic allocation (idempotency + entitlement +
-// ledger + capacity + insert) to the tenant store. The free daily limit is
+// ledger + capacity + insert) to the tenant store. The official free daily limit is
 // enforced in the store, so 100 concurrent attempts with distinct keys still
 // consume at most one free unit.
 func (s *Service) CreateOfficialMailbox(
@@ -333,7 +334,13 @@ func (s *Service) CreateOfficialMailbox(
 			maxReceiving = in.PaidTerms.ConcurrentMailboxes
 		}
 	}
+	// DEC-07's one a day is the official service's. A self-hosted node reports free_limit 0, "not metered", and
+	// its creates are held to that. The deployment decides, not the snapshot's FreeLimit: a zero there on an
+	// official account must stay a refusal.
 	freeLimit := FreeDailyLimit
+	if principal.Deployment != domain.DeploymentOfficial {
+		freeLimit = domain.UnmeteredFreeLimit
+	}
 	if in.FreeDailyLimit > 0 {
 		freeLimit = in.FreeDailyLimit
 	}
@@ -408,6 +415,14 @@ func (s *Service) QuotaLedger(ctx context.Context, ownerID, day string) ([]domai
 		return nil, ports.Unavailablef("tenant store is not configured")
 	}
 	return s.tenantStore.QuotaLedger(ctx, ownerID, day)
+}
+
+// SpendableGrants returns the owner's gifts that can pay for a mailbox at nowMs, earliest expiry first.
+func (s *Service) SpendableGrants(ctx context.Context, ownerID string, nowMs int64) ([]domain.SpendableGrant, error) {
+	if s.tenantStore == nil {
+		return nil, ports.Unavailablef("tenant store is not configured")
+	}
+	return s.tenantStore.SpendableGrants(ctx, ownerID, nowMs)
 }
 
 // Capacity reads a scope's aggregate counters so the entitlements endpoint can

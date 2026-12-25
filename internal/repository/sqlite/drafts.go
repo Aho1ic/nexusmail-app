@@ -17,6 +17,17 @@ import (
 func (s *Store) CreateDraft(ctx context.Context, draft *domain.Draft) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if draft.SourceMessageID != nil {
+		// Moved or deleted while its answer was being written: the answer is kept without
+		// the link, as one written before is (ON DELETE SET NULL).
+		var known int64
+		if err := s.db.WithContext(ctx).Model(&domain.Message{}).Where("id = ?", *draft.SourceMessageID).Count(&known).Error; err != nil {
+			return err
+		}
+		if known == 0 {
+			draft.SourceMessageID = nil
+		}
+	}
 	return s.db.WithContext(ctx).Create(draft).Error
 }
 
@@ -112,14 +123,28 @@ func (s *Store) ReconcileRemoteDraft(ctx context.Context, remote *domain.Draft) 
 		// local attachments to whoever that copy names (2026-12-18 R03). The copy
 		// is kept beside it as a conflict copy, as a same-moment edit is.
 		inOutbox := !editableDraftStatus(local.Status)
-		if inOutbox && sameDraftContent(local, *remote) {
+		ownCopy := inOutbox && sameDraftContent(local, *remote)
+		if !ownCopy && local.RemoteSyncState == "synced" && local.RemoteUID == nil && !local.RemoteIncomplete && sameDraftText(local, *remote) {
+			// So is that of a draft that lost its place: its folder was renamed, or the push
+			// was not told the UID. A copy that is incomplete because it has files is ours if
+			// the draft has files too.
+			ownCopy = !remote.RemoteIncomplete
+			if !ownCopy {
+				var files int64
+				if err := tx.Model(&domain.DraftAttachment{}).Where("draft_id = ?", local.ID).Count(&files).Error; err != nil {
+					return err
+				}
+				ownCopy = files > 0
+			}
+		}
+		if ownCopy {
 			// Our own copy coming back under a UID the push could not learn: only
 			// where it lives is news.
 			location := map[string]any{
 				"remote_mailbox_id": remote.RemoteMailboxID, "remote_uid_validity": remote.RemoteUIDValidity,
 				"remote_uid": remote.RemoteUID, "remote_updated_at": remote.RemoteUpdatedAt,
 			}
-			if err := tx.Model(&local).Updates(location).Error; err != nil {
+			if err := tx.Model(&local).UpdateColumns(location).Error; err != nil {
 				return err
 			}
 			return tx.First(&result, local.ID).Error
@@ -167,8 +192,13 @@ func (s *Store) ReconcileRemoteDraft(ctx context.Context, remote *domain.Draft) 
 
 // sameDraftContent reports whether a remote copy says what the row says.
 func sameDraftContent(local, remote domain.Draft) bool {
-	return !remote.RemoteIncomplete && local.ToJSON == remote.ToJSON && local.CCJSON == remote.CCJSON &&
-		local.BCCJSON == remote.BCCJSON && local.Subject == remote.Subject && local.BodyText == remote.BodyText
+	return !remote.RemoteIncomplete && sameDraftText(local, remote)
+}
+
+// sameDraftText leaves out whether the remote copy could be read whole.
+func sameDraftText(local, remote domain.Draft) bool {
+	return local.ToJSON == remote.ToJSON && local.CCJSON == remote.CCJSON && local.BCCJSON == remote.BCCJSON &&
+		local.Subject == remote.Subject && local.BodyText == remote.BodyText
 }
 
 // editableDraftStatus is the states UpdateDraft accepts: the user may still
@@ -189,7 +219,9 @@ func (s *Store) RecordDraftPush(ctx context.Context, id, readUpdatedAt, mailboxI
 	if uid == 0 {
 		remoteUID, remoteValidity = nil, nil
 	}
-	return s.db.WithContext(ctx).Model(&domain.Draft{}).Where("id = ?", id).Updates(map[string]any{
+	// UpdateColumns, here and below: where the copy is changes nothing the user wrote, so
+	// updated_at stays. Updates would also set it by itself, in seconds.
+	return s.db.WithContext(ctx).Model(&domain.Draft{}).Where("id = ?", id).UpdateColumns(map[string]any{
 		"remote_mailbox_id": mailboxID, "remote_uid_validity": remoteValidity, "remote_uid": remoteUID,
 		"remote_updated_at": remoteUpdatedAt, "last_error": nil,
 		"remote_sync_state": gorm.Expr("CASE WHEN updated_at = ? THEN 'synced' ELSE 'dirty' END", readUpdatedAt),
@@ -209,7 +241,7 @@ func (s *Store) UpdateDraftRemote(ctx context.Context, id, mailboxID int64, uidV
 	if uid == 0 {
 		remoteUID, remoteValidity = nil, nil
 	}
-	return s.db.WithContext(ctx).Model(&domain.Draft{}).Where("id = ?", id).Updates(map[string]any{
+	return s.db.WithContext(ctx).Model(&domain.Draft{}).Where("id = ?", id).UpdateColumns(map[string]any{
 		"remote_mailbox_id": mailboxID, "remote_uid_validity": remoteValidity, "remote_uid": remoteUID,
 		"remote_updated_at": remoteUpdatedAt, "remote_sync_state": state, "last_error": lastError,
 	}).Error
@@ -228,6 +260,18 @@ func (s *Store) DeleteDraft(ctx context.Context, id int64) error {
 		}
 		return tx.Delete(&draft).Error
 	})
+}
+
+// DeleteSyncedDraft tests everything in the deleting statement: the caller decided from
+// a listing, and an edit or a send may have come in since.
+func (s *Store) DeleteSyncedDraft(ctx context.Context, id, mailboxID int64, uidValidity, uid uint32) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	result := s.db.WithContext(ctx).
+		Where(`id = ? AND status = 'draft' AND remote_sync_state = 'synced'
+			AND remote_mailbox_id = ? AND remote_uid_validity = ? AND remote_uid = ?`, id, mailboxID, uidValidity, uid).
+		Delete(&domain.Draft{})
+	return result.RowsAffected > 0, result.Error
 }
 
 func (s *Store) CreateBlob(ctx context.Context, blob *domain.BlobObject) error {
@@ -659,7 +703,7 @@ func (s *Store) CreateSentMessage(ctx context.Context, message *domain.Message, 
 			}
 			message.ID = existing.ID
 		}
-		return tx.Model(&domain.Draft{}).Where("id = ?", draftID).Update("sent_message_id", message.ID).Error
+		return tx.Model(&domain.Draft{}).Where("id = ?", draftID).UpdateColumn("sent_message_id", message.ID).Error
 	})
 	if err == nil {
 		// A new message row lands in the sent folder's view, so any memoised

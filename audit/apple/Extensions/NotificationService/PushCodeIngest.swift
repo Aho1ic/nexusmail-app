@@ -13,7 +13,9 @@ enum PushCodeIngest {
         PersonalMailDiagnostics.note("push.arrival.\(arrival.entry.provider)", "size=\(arrival.header.sizeBytes) body=\(arrival.detail != nil) code=\(arrival.detail?.otpCode != nil) profile=\(arrival.entry.profileID != nil) age=\(age)s")
         guard let detail = arrival.detail, detail.otpCode != nil,
               let profileID = arrival.entry.profileID else { return nil }
-        guard let message = try? MessageOTPReference(detail: detail) else {
+        // Whom the person has written to is not known here; the warning errs towards AutoFill offering less.
+        let warning = detail.codeWarning()
+        guard let message = try? MessageOTPReference(detail: detail, impersonationSuspected: warning != nil) else {
             PersonalMailDiagnostics.note("push.ingest", "no message reference"); return nil
         }
         // The same lifetime rule as the app's catch-up: a late push does not give an old code a fresh five minutes.
@@ -24,19 +26,24 @@ enum PushCodeIngest {
         }
         let accountID = arrival.entry.accountID
         let ingest = PersonalOTPIngest()
+        // Identical to the app's locator, so whichever process stores second finds the first one's record.
+        let locator = PersonalOTPIngest.messageLocator(
+            profileID: profileID, accountID: accountID, folder: "INBOX", uidValidity: arrival.uidValidity, uid: arrival.header.uid
+        )
         let ingested = await ingest.ingestCode(
             message, body: GoMailEngine.otpScanText(detail), isHistorical: false, providerTTLMs: remaining,
-            profileID: profileID,
-            // Identical to the app's locator, so whichever process stores second finds the first one's record.
-            messageLocator: PersonalOTPIngest.messageLocator(
-                profileID: profileID, accountID: accountID, folder: "INBOX",
-                uidValidity: arrival.uidValidity, uid: arrival.header.uid
-            )
+            profileID: profileID, messageLocator: locator
         )
+        // Waited for here, up to its three seconds: once the notification is out the system may end this process, and the
+        // keyboard would never offer the code.
+        if ingested.recordID != nil, !ingested.recordTrusted, warning == nil, detail.signatureCheck != 0 {
+            _ = await ingest.vouch(forSignerOf: detail, messageLocator: locator, profileID: profileID)
+        }
         PersonalMailDiagnostics.note("push.ingest", "\(Self.describe(ingested.outcome)) record=\(ingested.recordID != nil)")
         guard let recordID = ingested.recordID else { return nil }
-        // The code widget offers it too, for as long as the code lives (a locked phone cannot read the file).
-        if let code = detail.otpCode {
+        // The code widget offers it too, for as long as the code lives (a locked phone cannot read the file),
+        // unless it carries a warning the widget has no room for.
+        if let code = detail.otpCode, warning == nil {
             PersonalWidgetCode.record(
                 code: code, from: detail.from,
                 reference: PersonalNotificationReference(profileID: profileID, accountID: accountID, recordID: recordID),

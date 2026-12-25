@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -267,6 +268,49 @@ func RunGrantWindows(t *testing.T, store grantStore) {
 		}
 		if err := spend(t, owner); !errors.Is(err, ports.ErrExhausted) {
 			t.Fatalf("after the long grant's revocation: err = %v, want ErrExhausted (the long grant paid first)", err)
+		}
+	})
+
+	t.Run("the listed grants are the ones a create can spend, in spending order", func(t *testing.T) {
+		owner := fmt.Sprintf("gw-list-%d", now)
+		list := func() []domain.SpendableGrant {
+			t.Helper()
+			grants, err := store.SpendableGrants(ctx, owner, now)
+			if err != nil {
+				t.Fatalf("list: %v", err)
+			}
+			return grants
+		}
+		if got := list(); len(got) != 0 {
+			t.Fatalf("an owner with no grant lists %+v", got)
+		}
+		deliver(t, owner, "g-open", 5, now-1, 0)
+		deliver(t, owner, "g-late", 2, now-1, now+30*86_400_000)
+		deliver(t, owner, "g-soon", 1, now-1, now+86_400_000)
+		deliver(t, owner, "g-expired", 3, now-2_000, now)
+		deliver(t, owner, "g-future", 3, now+86_400_000, now+2*86_400_000)
+		deliver(t, owner, "g-revoked", 3, now-1, now+86_400_000)
+		if err := store.RevokeGrantCommand(ctx, owner, "g-revoked", now); err != nil {
+			t.Fatalf("revoke: %v", err)
+		}
+		deliver(t, owner+"-other", "g-theirs", 9, now-1, now+86_400_000)
+
+		late := domain.SpendableGrant{GrantID: "g-late", Remaining: 2, ExpiresAtMs: now + 30*86_400_000}
+		open := domain.SpendableGrant{GrantID: "g-open", Remaining: 5, ExpiresAtMs: domain.GrantNoExpiryMs}
+		want := []domain.SpendableGrant{{GrantID: "g-soon", Remaining: 1, ExpiresAtMs: now + 86_400_000}, late, open}
+		if got := list(); !slices.Equal(got, want) {
+			t.Fatalf("listed %+v, want %+v", got, want)
+		}
+
+		// Spending takes the head of the list: a used-up grant leaves it, and the next one goes down by one.
+		for i := range 2 {
+			if err := spend(t, owner); err != nil {
+				t.Fatalf("spend %d: %v", i, err)
+			}
+		}
+		late.Remaining = 1
+		if got := list(); !slices.Equal(got, []domain.SpendableGrant{late, open}) {
+			t.Fatalf("after two spends: listed %+v, want %+v", got, []domain.SpendableGrant{late, open})
 		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"nexusmail/internal/provider/auth"
 
@@ -30,20 +31,29 @@ type outlookWaiter struct {
 	ready       chan struct{}
 }
 
-func waitForOutlookLogin(ctx context.Context, interactive bool) error {
+// outlookTurnLimit is how long one login keeps the others waiting. A login that
+// takes longer goes on beside the next one: a mailbox Microsoft leaves without
+// an answer then holds up the others no longer than this, and one behind a slow
+// proxy still has the whole of dialTimeout. A variable only so tests can shorten it.
+var outlookTurnLimit = 15 * time.Second
+
+// waitForOutlookLogin waits for this login's turn and returns what ends it. ctx
+// is the caller's own, without the login's limit, which starts with the turn:
+// time spent waiting for other mailboxes says nothing about this one.
+func waitForOutlookLogin(ctx context.Context, interactive bool) (end func(), err error) {
 	q := &outlookLogins
 	q.Lock()
 	if !q.busy {
 		q.busy = true
 		q.Unlock()
-		return nil
+		return outlookTurn(), nil
 	}
 	w := &outlookWaiter{interactive, make(chan struct{})}
 	q.waiting = append(q.waiting, w)
 	q.Unlock()
 	select {
 	case <-w.ready:
-		return nil
+		return outlookTurn(), nil
 	case <-ctx.Done():
 		q.Lock()
 		if i := slices.Index(q.waiting, w); i >= 0 {
@@ -53,7 +63,18 @@ func waitForOutlookLogin(ctx context.Context, interactive bool) error {
 			nextOutlookLoginLocked()
 		}
 		q.Unlock()
-		return ctx.Err()
+		return nil, ctx.Err()
+	}
+}
+
+// outlookTurn starts a turn that ends once: when the login is over, or at outlookTurnLimit.
+func outlookTurn() (end func()) {
+	var once sync.Once
+	pass := func() { once.Do(finishOutlookLogin) }
+	overdue := time.AfterFunc(outlookTurnLimit, pass)
+	return func() {
+		overdue.Stop()
+		pass()
 	}
 }
 
@@ -89,6 +110,8 @@ type outlookLogin struct {
 	fallback     string
 	continuation bool
 	fallbackUsed bool
+	// interactive is a login the person waits for: adding a mailbox or signing in again.
+	interactive bool
 }
 
 // LoginSummary reports the IMAP login mode and result for this command connection.
@@ -131,13 +154,15 @@ func (l *outlookLogin) run(client *imapclient.Client, username, token string) er
 		return nil
 	}
 	// The next attempt gets a fresh session. One continuation retry is allowed
-	// for a bad argument or mailbox refusal without a retry hint. A continued
-	// attempt that is answered is final; classified token expiry and throttling
-	// retain their existing handling.
+	// for a bad argument, and for a mailbox refusal without a retry hint while
+	// the person waits. In a sync a second refusal is all it ever brought,
+	// at twice the logins while Microsoft was
+	// turning them away. A continued attempt that is answered is final;
+	// classified token expiry and throttling retain their existing handling.
 	// Only an inline first attempt has a continuation to fall back to: a
 	// server without SASL-IR was already answered in that form.
-	if (kind == "bad_argument" || kind == "bad11" || (kind == "mailbox_not_connected" && !hasOutlookRetryHint(reply))) &&
-		mode == "inline" {
+	mailboxRetry := kind == "mailbox_not_connected" && l.interactive && !hasOutlookRetryHint(reply)
+	if (kind == "bad_argument" || kind == "bad11" || mailboxRetry) && mode == "inline" {
 		l.fallback, l.continuation = kind, true
 		clearOutlookIR(client)
 	}

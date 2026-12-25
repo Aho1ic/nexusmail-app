@@ -258,6 +258,28 @@ func RunQuota(t *testing.T, store ports.GatewayTenantStore) {
 		}
 	})
 
+	// A self-hosted node does not meter free creates: the same day admits as many as are asked for, and each is
+	// still counted. The limit is the largest the counter's column holds, so a store that cannot bind it fails here.
+	t.Run("unmetered free limit", func(t *testing.T) {
+		nodeOwner := fmt.Sprintf("node-%d", now)
+		for i := 1; i <= 3; i++ {
+			created, err := store.CreateMailboxWithEntitlement(ctx, domain.CreateMailboxRequest{
+				Mailbox:    mailboxFor(nodeOwner, fmt.Sprintf("node%d-%d@temp.example", i, now), now),
+				Source:     domain.EntitlementFreeDaily,
+				Day:        day,
+				FreeLimit:  domain.UnmeteredFreeLimit,
+				NowMs:      now,
+				Deployment: string(domain.DeploymentSelfHosted),
+			})
+			if err != nil {
+				t.Fatalf("unmetered create %d: %v", i, err)
+			}
+			if created.FreeUsed != i {
+				t.Errorf("unmetered create %d reports free used %d, want %d", i, created.FreeUsed, i)
+			}
+		}
+	})
+
 	t.Run("capacity gate and release", func(t *testing.T) {
 		capOwner := fmt.Sprintf("cap-%d", now)
 		scope := "scope-" + capOwner

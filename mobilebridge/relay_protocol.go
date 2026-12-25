@@ -38,17 +38,27 @@ import (
 )
 
 const (
-	relayMagic            = "NMR1"
-	relayNonceSize        = 32
-	relayProofSize        = sha256.Size
-	relayKeySize          = 32
-	relayHandshakeTimeout = 10 * time.Second
-	relayMaxDeviceName    = 64
-	relayMaxRequest       = 1 + 255 + 2 + 1 + relayMaxDeviceName
-	relayServerLabel      = "nexusmail relay v1 server"
-	relayClientLabel      = "nexusmail relay v1 client"
+	relayMagic         = "NMR1"
+	relayNonceSize     = 32
+	relayProofSize     = sha256.Size
+	relayKeySize       = 32
+	relayMaxDeviceName = 64
+	relayMaxRequest    = 1 + 255 + 2 + 1 + relayMaxDeviceName
+	relayServerLabel   = "nexusmail relay v1 server"
+	relayClientLabel   = "nexusmail relay v1 client"
 	// relayPingHost (with port 0) asks for a check-in rather than a tunnel; .invalid can never be a real server.
 	relayPingHost = "ping.nexusmail.invalid"
+)
+
+// The two halves of opening a tunnel have a time of their own, on both sides. Variables only so tests can shorten them.
+var (
+	// relayHandshakeTimeout bounds the exchange between phone and Mac, from the first byte to the sent request. Both are
+	// on one network: a Mac that has not answered by then is asleep or gone.
+	relayHandshakeTimeout = 10 * time.Second
+	// relayConnectTimeout is how long the Mac then has to reach the mail server, through its own proxy perhaps, and how
+	// long the phone waits for that. An older app at the other end has one limit of 10 seconds for all of it. What goes
+	// over the wire is the same, so with one of those a server that takes longer fails as it always did.
+	relayConnectTimeout = 15 * time.Second
 )
 
 // Status bytes the Mac answers a request with.
@@ -67,10 +77,13 @@ var (
 	errRelayUnreachable     = errors.New("mail relay could not reach the server")
 	errRelayBusy            = errors.New("mail relay is busy")
 	errRelayBadRequest      = errors.New("mail relay request was malformed")
+	// errRelayServerSlow is the Mac at work when the phone's wait for the mail server ran out.
+	errRelayServerSlow = errors.New("the Mac could not reach the mail server in time")
 )
 
-// relayMailPorts are the ports the relay forwards to any public server: IMAPS, SMTPS, submission and IMAP.
-var relayMailPorts = map[int]bool{993: true, 465: true, 587: true, 143: true}
+// relayMailPorts are the ports the relay forwards to any public server: IMAPS, SMTPS, submission, IMAP, and POP3 over
+// TLS (995) or with STLS (110).
+var relayMailPorts = map[int]bool{993: true, 465: true, 587: true, 143: true, 995: true, 110: true}
 
 // relayTokenHosts are the only HTTPS hosts the relay forwards to: the OAuth token endpoints a Google or Microsoft
 // mailbox refreshes its access token at (without them such a mailbox would stop at the refresh, before IMAP), and
@@ -264,17 +277,14 @@ func relayStatusError(status byte) error {
 	}
 }
 
-// relayClientHandshake runs the phone's half of NMR1 on conn, bounded by ctx and the handshake timeout.
+// relayClientHandshake runs the phone's half of NMR1 on conn, bounded by ctx, relayHandshakeTimeout and, for the Mac's own
+// connection to the server, relayConnectTimeout.
 func relayClientHandshake(ctx context.Context, conn net.Conn, key []byte, request relayRequest) error {
 	payload, err := request.encode()
 	if err != nil {
 		return err
 	}
-	deadline := time.Now().Add(relayHandshakeTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
-	_ = conn.SetDeadline(deadline)
+	_ = conn.SetDeadline(time.Now().Add(relayHandshakeTimeout))
 	// Closing the socket is what interrupts a blocked read when the caller cancels.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
@@ -305,9 +315,18 @@ func relayClientHandshake(ctx context.Context, conn net.Conn, key []byte, reques
 	if _, err := conn.Write(message); err != nil {
 		return fail(err)
 	}
+	if !request.isPing() {
+		// The Mac has proved itself and has the request; what takes time from here is the mail server.
+		_ = conn.SetDeadline(time.Now().Add(relayConnectTimeout))
+	}
 	status := make([]byte, 1)
 	if _, err := io.ReadFull(conn, status); err != nil {
-		return fail(err)
+		err = fail(err)
+		var timeout net.Error
+		if !request.isPing() && errors.As(err, &timeout) && timeout.Timeout() {
+			return errRelayServerSlow
+		}
+		return err
 	}
 	if err := relayStatusError(status[0]); err != nil {
 		return err

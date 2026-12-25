@@ -3,6 +3,7 @@ package domain
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"math"
 	"strings"
 )
 
@@ -99,6 +100,11 @@ const (
 	// zero does not mean "no charge" — the daily counter's first write always lands.
 	EntitlementMigrated EntitlementKind = "migrated"
 )
+
+// UnmeteredFreeLimit is the FreeLimit of a create on a deployment that does not meter free mailboxes. The create is
+// still counted, so free_used stays true, but no count a day can reach refuses it. It is a number because a zero
+// FreeLimit means no allowance, and this one because PostgreSQL holds the counter in a 32-bit INTEGER.
+const UnmeteredFreeLimit = math.MaxInt32
 
 // CreateMailboxRequest drives one atomic creation: consume the entitlement, create
 // the mailbox and record the idempotency key in a single transaction. Mailbox is
@@ -262,6 +268,14 @@ type InboundResult struct {
 	// between costs one duplicate (which a client recovers from), while marking first
 	// would cost a lost event.
 	OutboxEventID int64
+}
+
+// SpendableGrant is one manual grant that can pay for a mailbox at the instant it was read: started, not expired,
+// not revoked, with units left.
+type SpendableGrant struct {
+	GrantID     string
+	Remaining   int
+	ExpiresAtMs int64 // GrantNoExpiryMs for a grant delivered without an expiry
 }
 
 // QuotaLedgerRow is one (owner, day, source) row of the daily quota ledger.

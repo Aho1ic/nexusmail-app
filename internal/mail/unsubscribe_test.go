@@ -93,3 +93,34 @@ func TestUnsubscribeFromMessage(t *testing.T) {
 		t.Fatalf("an empty message gave %+v", got)
 	}
 }
+
+func TestParseListID(t *testing.T) {
+	cases := map[string]string{
+		"Weekly News <news.list.example.com>":        "news.list.example.com",
+		"<News.List.Example.COM>":                    "news.list.example.com",
+		"\"A <b>\" <weekly_2026-x.example.com>":      "weekly_2026-x.example.com",
+		" <news.example.com> (comment)":              "news.example.com",
+		"news.example.com":                           "",
+		"<nodot>":                                    "",
+		"<.example.com>":                             "",
+		"<a..example.com>":                           "",
+		"<news example.com>":                         "newsexample.com",
+		"<news@example.com>":                         "",
+		"<" + strings.Repeat("a", maxListID) + ".x>": "",
+		"": "",
+	}
+	for value, want := range cases {
+		if got := ParseListID(value); got != want {
+			t.Errorf("ParseListID(%q) = %q, want %q", value, got, want)
+		}
+	}
+	raw := []byte("From: News <news@list.example.com>\r\nList-Id: Weekly <weekly.list.example.com>\r\n" +
+		"List-Unsubscribe: <https://list.example.com/u/abc>\r\n\r\nbody\r\n")
+	if got := UnsubscribeFromMessage(raw); got.ListID != "weekly.list.example.com" || got.HTTPS == "" {
+		t.Fatalf("UnsubscribeFromMessage = %+v", got)
+	}
+	// A list identifier alone offers no way to unsubscribe.
+	if got := UnsubscribeFromMessage([]byte("List-Id: <weekly.list.example.com>\r\n\r\nbody")); !got.Empty() || got.ListID == "" {
+		t.Fatalf("List-Id only = %+v", got)
+	}
+}

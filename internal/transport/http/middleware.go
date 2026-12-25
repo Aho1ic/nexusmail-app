@@ -17,6 +17,12 @@ import (
 
 func (s *Server) authenticate() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// A personal API token is decided on its own: a request carrying one is a token request and nothing else,
+		// so a cookie or API key sent alongside it cannot widen what the token allows.
+		if credential := bearerToken(c.GetHeader("Authorization")); credential != "" {
+			s.authenticateAPIToken(c, credential)
+			return
+		}
 		if apiKey := c.GetHeader("X-API-Key"); apiKey != "" {
 			if !s.sessions.CheckAPIKey(apiKey) {
 				// Only wrong keys are counted, so a working integration is never

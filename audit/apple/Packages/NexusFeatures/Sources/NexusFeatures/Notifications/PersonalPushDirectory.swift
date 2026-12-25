@@ -78,27 +78,69 @@ public final class PersonalKeychainPushDirectory: PersonalPushDirectoryStore, Se
     }
 }
 
-/// The messages the Notification Service Extension already announced, per account, so the app does not announce the
-/// same mail again when it catches up on returning to the front, and the extension does not announce one mail twice.
-/// Kept in the app's keychain group like the directory: an account id and UIDs, never mail content, and no App Group
-/// involved.
+/// The inbox mail this phone already announced, per account, in the Notification Service Extension or in the app: the
+/// app does not announce it again when it catches up on returning to the front, nor the extension on a later wake. Kept
+/// in the app's keychain group like the directory: an account id, UIDs and digests of Message-IDs, never mail content,
+/// and no App Group involved. Both processes read, change and write the one item. When they do at the same moment a
+/// record is lost, which costs one alert too many, never one too few.
 ///
-/// A message is identified exactly (mailbox epoch and UID), not by a high-water mark: when several mails arrive close
-/// together, a mark at the newest one would have made every earlier, never-shown mail count as announced (D03).
+/// A message is identified exactly, by mailbox epoch and UID or by its Message-ID, not by a high-water mark: when
+/// several mails arrive close together, a mark at the newest one would have made every earlier, never-shown mail count
+/// as announced (D03). The Message-ID holds when the server gives a message another UID, as Exchange does with one it
+/// revises, or numbers the whole mailbox anew.
 public final class PersonalPushAnnouncements: Sendable {
     public struct Mark: Codable, Sendable, Equatable {
         public let uidValidity: UInt32
-        /// The newest announced UID, kept for marks written before `recent` existed.
+        /// The highest UID a wake or an alert stood for: the extension's for all the inbox held then ("另有 N 封新邮件"), the
+        /// app's for its own mail alone. Marks written before `recent` existed have nothing else.
         public let uid: UInt32
         /// The UIDs announced in this epoch, newest last, at most `recentLimit`. nil in a mark from an older build.
         public var recent: [UInt32]?
-        public init(uidValidity: UInt32, uid: UInt32, recent: [UInt32]? = nil) {
-            self.uidValidity = uidValidity; self.uid = uid; self.recent = recent
+        /// The announced messages' Message-IDs, as `idDigest`, newest last, at most `recentLimit`. A POP3 mailbox needs
+        /// them: the extension numbers its messages by position, and the app gives them UIDs of its own. The extension puts
+        /// the UIDL of a POP3 message without a Message-ID here (`PersonalPushContent.Window.id(of:)`).
+        public var ids: [String]?
+        /// The same digests of mail this phone knows without an alert of its own: what stood in the inbox at a wake, which
+        /// counted it or passed it by, and what the app has dealt with. They tell it under a new number for as long as days, so
+        /// there is room for more, newest last, at most `passedLimit`. Asked only for mail past its first minutes
+        /// (`PersonalPushContent.pick`): a second wake within minutes is about the next of several.
+        public var passed: [String]?
+        /// The highest UID the app itself has dealt with in this epoch, in front or in a background refresh: everything
+        /// up to it was announced, silenced or on the screen. nil when it has not, and for a POP3 mailbox.
+        public var handled: UInt32?
+        public init(
+            uidValidity: UInt32, uid: UInt32, recent: [UInt32]? = nil, ids: [String]? = nil, passed: [String]? = nil, handled: UInt32? = nil
+        ) {
+            self.uidValidity = uidValidity; self.uid = uid; self.recent = recent; self.ids = ids
+            self.passed = passed; self.handled = handled
         }
+
+        /// One message's alert.
+        public init(of header: MessageHeaderDTO, uidValidity: UInt32) {
+            self.init(uidValidity: uidValidity, uid: header.uid, recent: [header.uid],
+                      ids: PersonalPushAnnouncements.idDigest(of: header).map { [$0] })
+        }
+    }
+
+    /// Why a message is no news to this phone.
+    public enum Known: String, Sendable {
+        /// Read, on the server.
+        case read
+        /// Announced before: under this UID, or under any by its Message-ID.
+        case uid, messageID = "message-id"
+        /// At or below the UID the app has dealt with.
+        case handled
+        /// Known without an alert of its own, by its number or its digest (`Mark.passed`).
+        case counted
+        /// Come long before mail that stands below it (`PersonalMailNotificationPolicy.oldMail`).
+        case old
     }
 
     /// How many announced UIDs are remembered per account: far more than arrive within a code's lifetime.
     public static let recentLimit = 64
+    /// How many messages are remembered that had no alert: more than most people get in the day after which mail under a new
+    /// number is told by its date.
+    public static let passedLimit = 500
 
     private let service: String
 
@@ -125,10 +167,25 @@ public final class PersonalPushAnnouncements: Sendable {
         return (try? JSONDecoder().decode([String: Mark].self, from: data)) ?? [:]
     }
 
-    /// Adds one announced message to the account's mark. A new epoch starts the list over.
+    /// Adds one announced message, or what a wake without new mail saw, to the account's mark.
     public func record(accountID: String, _ mark: Mark) {
+        change(accountID) { Self.adding(mark, to: $0) }
+    }
+
+    /// Notes that the app has dealt with the account's inbox up to the newest of `headers`. Not for a POP3 mailbox: the
+    /// extension does not know its messages by the app's UIDs.
+    public func recordHandled(accountID: String, uidValidity: UInt32, headers: [MessageHeaderDTO]) {
+        let headers = headers.sorted { $0.uid < $1.uid }
+        guard let newest = headers.last?.uid else { return }
+        let passed = headers.compactMap(Self.idDigest(of:))
+        change(accountID) { Self.handling(newest, uidValidity: uidValidity, passed: passed, by: $0) }
+    }
+
+    private func change(_ accountID: String, _ change: (Mark?) -> Mark) {
         var all = marks()
-        all[accountID] = Self.adding(mark, to: all[accountID])
+        let mark = change(all[accountID])
+        guard mark != all[accountID] else { return }
+        all[accountID] = mark
         guard let data = try? JSONEncoder().encode(all) else { return }
         if SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
             var item = query
@@ -138,21 +195,66 @@ public final class PersonalPushAnnouncements: Sendable {
         }
     }
 
-    /// The mark after announcing `mark.uid`.
-    public static func adding(_ mark: Mark, to current: Mark?) -> Mark {
-        guard let current, current.uidValidity == mark.uidValidity else {
-            return Mark(uidValidity: mark.uidValidity, uid: mark.uid, recent: [mark.uid])
-        }
-        var recent = (current.recent ?? []).filter { $0 != mark.uid } + [mark.uid]
-        if recent.count > recentLimit { recent.removeFirst(recent.count - recentLimit) }
-        return Mark(uidValidity: mark.uidValidity, uid: max(current.uid, mark.uid), recent: recent)
+    /// Drops the mark of a mailbox removed from this device.
+    public func forget(accountID: String) {
+        var all = marks()
+        guard all.removeValue(forKey: accountID) != nil, let data = try? JSONEncoder().encode(all) else { return }
+        _ = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
     }
 
-    /// Whether the extension already announced this message. A mark from an older build has only its high-water UID,
-    /// which is read the old way.
+    /// The mark after announcing `mark.recent` (its UID alone when that is nil) and the Message-IDs in `mark.ids`, with
+    /// `mark.passed` beside them. A new epoch starts the UIDs over; the Message-IDs hold in any.
+    public static func adding(_ mark: Mark, to current: Mark?) -> Mark {
+        let same = current.flatMap { $0.uidValidity == mark.uidValidity ? $0 : nil }
+        return Mark(
+            uidValidity: mark.uidValidity, uid: max(same?.uid ?? 0, mark.uid),
+            recent: appending(mark.recent ?? [mark.uid], to: same?.recent, limit: recentLimit) ?? [],
+            ids: appending(mark.ids, to: current?.ids, limit: recentLimit),
+            passed: appending(mark.passed, to: current?.passed, limit: passedLimit), handled: same?.handled
+        )
+    }
+
+    /// The mark once the app has dealt with the inbox up to `uid`, the messages with the digests `passed` in it.
+    static func handling(_ uid: UInt32, uidValidity: UInt32, passed: [String] = [], by current: Mark?) -> Mark {
+        var mark = current.flatMap { $0.uidValidity == uidValidity ? $0 : nil }
+            ?? Mark(uidValidity: uidValidity, uid: 0, recent: [], ids: current?.ids, passed: current?.passed)
+        mark.handled = max(uid, mark.handled ?? 0)
+        mark.passed = appending(passed, to: mark.passed, limit: passedLimit)
+        return mark
+    }
+
+    /// nil for none at all, as in a mark that never had any.
+    private static func appending<Value: Hashable>(_ added: [Value]?, to list: [Value]?, limit: Int) -> [Value]? {
+        let new = Set(added ?? [])
+        let all = (list ?? []).filter { !new.contains($0) } + (added ?? [])
+        return all.isEmpty ? nil : Array(all.suffix(limit))
+    }
+
+    /// What a mark keeps of a Message-ID: the same short digest the POP3 devices share (`POP3SharedState.digest`).
+    public static func idDigest(_ messageID: String) -> String { POP3SharedState.digest(messageID) }
+
+    /// The digest of the message's Message-ID; nil when it has none.
+    public static func idDigest(of header: MessageHeaderDTO) -> String? {
+        header.messageId.flatMap { $0.isEmpty ? nil : idDigest($0) }
+    }
+
+    /// Whether this phone already announced this message: by its Message-ID where the mark has them (so it counts
+    /// whichever number it is read under), else by UID. A mark from an older build has only its high-water UID, which is
+    /// read the old way.
     public static func announced(_ header: MessageHeaderDTO, uidValidity: UInt32, by mark: Mark?) -> Bool {
-        guard let mark, mark.uidValidity == uidValidity else { return false }
-        if let recent = mark.recent { return recent.contains(header.uid) }
-        return header.uid <= mark.uid
+        known(header, id: idDigest(of: header), uidValidity: uidValidity, by: mark).contains { $0 == .messageID || $0 == .uid }
+    }
+
+    /// Everything that makes this message no news, however fresh it is. Empty for mail nobody has read or was told of, and
+    /// for all this phone cannot place: without a mark, or without an `id` (its digest) under another number, mail counts as
+    /// new.
+    static func known(_ header: MessageHeaderDTO, id: String?, uidValidity: UInt32, by mark: Mark?) -> [Known] {
+        var reasons: [Known] = header.isSeen ? [.read] : []
+        guard let mark else { return reasons }
+        if let ids = mark.ids, let id, ids.contains(id) { reasons.append(.messageID) }
+        guard mark.uidValidity == uidValidity else { return reasons }
+        if mark.recent?.contains(header.uid) ?? (header.uid <= mark.uid) { reasons.append(.uid) }
+        if let handled = mark.handled, header.uid <= handled { reasons.append(.handled) }
+        return reasons
     }
 }

@@ -251,6 +251,9 @@ func (s *Server) patchMessage(c *gin.Context) {
 		fail(c, 400, "invalid_request", err.Error(), nil)
 		return
 	}
+	if viaAPIToken(c) && s.tokenMoveRefused(c, input.Junk, input.Trash, input.MailboxID) {
+		return
+	}
 	ctx, cancel := context.WithTimeout(s.appCtx, 30*time.Second)
 	defer cancel()
 	message, err := s.messages.Patch(ctx, id, ports.MessagePatch{IsRead: input.IsRead, IsStarred: input.IsStarred},

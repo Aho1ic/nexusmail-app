@@ -28,7 +28,10 @@ import (
 // Header is the list-level metadata of one message. Message IDs are bare, without angle brackets, the way IMAP ENVELOPE
 // reports them, so callers that switched from ENVELOPE keep the same strings.
 type Header struct {
-	Date      time.Time
+	Date time.Time
+	// Received is when the server the message was read from took it in: the date of the topmost Received line, zero
+	// when there is none. It stands in for a Date that is missing or does not parse.
+	Received  time.Time
 	Subject   string
 	From      []*mail.Address
 	Sender    []*mail.Address
@@ -41,6 +44,12 @@ type Header struct {
 	// Bulk marks mail sent to a list or by a machine rather than written to the reader: it carries List-Id or
 	// List-Unsubscribe, Precedence bulk/list/junk, or Auto-Submitted other than "no" (RFC 2369, 2919, 3834).
 	Bulk bool
+	// AutoReply marks a machine's answer to a message, such as an out-of-office note (isAutoReply). A person's answer
+	// through a mailing list is Bulk but not this.
+	AutoReply bool
+	// Category is the inbox category the header puts the message in: CategoryPrimary (""), CategorySubscription or
+	// CategoryNotification (headerCategory).
+	Category string
 }
 
 // ParseHeader reads a raw header block. It never fails: a field that does not
@@ -64,9 +73,19 @@ func ParseHeader(raw []byte) Header {
 		MessageID: firstMsgID(fields.Get("Message-Id")),
 		InReplyTo: msgIDList(fields.Get("In-Reply-To")),
 		Bulk:      isBulk(fields),
+		AutoReply: isAutoReply(fields),
 	}
+	from := ""
+	if len(result.From) > 0 {
+		from = result.From[0].Address
+	}
+	result.Category = headerCategory(fields, from)
 	if date, err := mail.ParseDate(strings.TrimSpace(fields.Get("Date"))); err == nil {
 		result.Date = date
+	}
+	received := fields.Get("Received")
+	if date, err := mail.ParseDate(strings.TrimSpace(received[strings.LastIndex(received, ";")+1:])); err == nil {
+		result.Received = date
 	}
 	return result
 }
@@ -81,6 +100,24 @@ func isBulk(fields textproto.Header) bool {
 	}
 	submitted := strings.ToLower(strings.TrimSpace(fields.Get("Auto-Submitted")))
 	return submitted != "" && submitted != "no"
+}
+
+// isAutoReply reports whether a machine answered another message: Auto-Submitted says auto-replied (RFC 3834), or it has
+// one of the older fields vacation programs write. "auto-generated" does not count: help desks send what a person wrote
+// that way.
+func isAutoReply(fields textproto.Header) bool {
+	if fields.Has("X-Autoreply") || fields.Has("X-Autorespond") || fields.Has("X-Autoreply-From") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(fields.Get("Precedence")), "auto_reply") {
+		return true
+	}
+	submitted := strings.ToLower(fields.Get("Auto-Submitted"))
+	// Parameters and comments may follow the keyword.
+	if end := strings.IndexAny(submitted, ";("); end >= 0 {
+		submitted = submitted[:end]
+	}
+	return strings.TrimSpace(submitted) == "auto-replied"
 }
 
 // lenientAddressList parses an address header, falling back to one address at

@@ -61,6 +61,28 @@ func spendableUnitsSQLite(ctx context.Context, q queryer, ownerID string, nowMs 
 	return units, err
 }
 
+// SpendableGrants lists the grants spendGrantUnitSQLite would draw from at nowMs, in the order it draws.
+func (s *Store) SpendableGrants(ctx context.Context, ownerID string, nowMs int64) ([]domain.SpendableGrant, error) {
+	rows, err := s.sqlDB.QueryContext(ctx,
+		`SELECT grant_id, remaining, expires_at_ms FROM gw_grants WHERE owner_id = ?1 AND `+spendableGrantSQLite+`
+		 ORDER BY expires_at_ms, grant_id`,
+		ownerID, nowMs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []domain.SpendableGrant
+	for rows.Next() {
+		var grant domain.SpendableGrant
+		if err := rows.Scan(&grant.GrantID, &grant.Remaining, &grant.ExpiresAtMs); err != nil {
+			return nil, err
+		}
+		out = append(out, grant)
+	}
+	return out, rows.Err()
+}
+
 // spendGrantUnitSQLite takes one unit from the owner's usable grant that expires first (R38). The store's write
 // lock serialises creations, so the read and the decrement cannot interleave with another.
 func spendGrantUnitSQLite(ctx context.Context, tx *sql.Tx, ownerID string, nowMs int64) (bool, error) {

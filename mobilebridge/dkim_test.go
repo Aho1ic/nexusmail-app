@@ -7,9 +7,11 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-msgauth/dkim"
 )
@@ -149,5 +151,98 @@ func TestSignedByDomainIsEmptyForAnUnsignedMessage(t *testing.T) {
 	raw := []byte("From: noreply@example.com\r\nSubject: Code\r\n\r\nYour code is 482913.\r\n")
 	if got := signedByDomain(raw); got != "" {
 		t.Fatalf("signedByDomain = %q for an unsigned message, want none", got)
+	}
+}
+
+// The text of a code mail does not wait for the DNS lookups its signature needs; who asks for the signature does.
+func TestTheSignatureOfACodeMailIsCheckedBesideItsText(t *testing.T) {
+	raw := signedFixture(t, "noreply@example.com", "example.com", nil)
+	answer := make(chan struct{})
+	lookup := dkimLookup
+	dkimLookup = func(ctx context.Context, name string) ([]string, error) {
+		<-answer
+		return lookup(ctx, name)
+	}
+
+	encoded, err := ParseReaderMIMEJSON(raw, 7) // returns although nobody has answered
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(raw) // the caller's bytes, which it may reuse at once
+	var parsed ParsedMessage
+	if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if parsed.OTPCode != "482913" || parsed.SignatureCheck == 0 {
+		t.Fatalf("code %q, check %d", parsed.OTPCode, parsed.SignatureCheck)
+	}
+	close(answer)
+	for range 2 {
+		if got := SignedBy(parsed.SignatureCheck); got != "example.com" {
+			t.Fatalf("SignedBy = %q, want example.com", got)
+		}
+	}
+}
+
+func TestSignedByIsEmptyWithoutACheck(t *testing.T) {
+	unsigned := []byte("From: noreply@example.com\r\nSubject: Code\r\n\r\nYour code is 482913.\r\n")
+	if check := beginSignatureCheck(unsigned); check != 0 {
+		t.Fatalf("check %d for an unsigned message, want none", check)
+	}
+	if got := SignedBy(0); got != "" {
+		t.Fatalf("SignedBy = %q without a check", got)
+	}
+
+	raw := signedFixture(t, "noreply@example.com", "example.com", nil)
+	first := beginSignatureCheck(raw)
+	var last int64
+	for range maxSignatureChecks {
+		last = beginSignatureCheck(raw)
+	}
+	if got := SignedBy(first); got != "" {
+		t.Fatalf("SignedBy = %q for a check pushed out by newer ones", got)
+	}
+	// All of them end before the lookup table goes.
+	for id := first + 1; id <= last; id++ {
+		if got := SignedBy(id); got != "example.com" {
+			t.Fatalf("SignedBy = %q, want example.com", got)
+		}
+	}
+}
+
+func TestAKeyIsAskedForOnceAnHour(t *testing.T) {
+	asked, clock := 0, time.Unix(0, 0)
+	fails := false
+	lookup := keptLookup(func(context.Context, string) ([]string, error) {
+		asked++
+		if fails {
+			return nil, errors.New("no answer")
+		}
+		return []string{"key"}, nil
+	}, func() time.Time { return clock })
+	ask := func(name string) ([]string, error) { return lookup(context.Background(), name) }
+
+	for range 3 {
+		if got, err := ask("a"); err != nil || len(got) != 1 {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	}
+	if asked != 1 {
+		t.Fatalf("asked %d times for one key", asked)
+	}
+	clock = clock.Add(dkimKeyLife)
+	_, _ = ask("a")
+	if asked != 2 {
+		t.Fatalf("asked %d times, want the old key asked for again", asked)
+	}
+
+	// A failure is not remembered.
+	fails = true
+	if _, err := ask("b"); err == nil {
+		t.Fatal("a failed lookup gave a key")
+	}
+	fails = false
+	if _, err := ask("b"); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -110,6 +110,43 @@ func isRateLimited(err error) bool {
 	return false
 }
 
+// isCommandRefused reports whether the server answered one command with NO or BAD
+// for a reason of that command's own: not a throttle and not a rejected login, both
+// of which are about the account and would meet the next command as well.
+func isCommandRefused(err error) bool {
+	var status *goimap.Error
+	return errors.As(err, &status) &&
+		(status.Type == goimap.StatusResponseTypeNo || status.Type == goimap.StatusResponseTypeBad) &&
+		!isAuthFailure(err) && !isAmbiguousLoginRejection(err) && !isRateLimited(err)
+}
+
+// isMissingMailbox reports whether the server refused a command because the mailbox
+// it names does not exist. Many servers send no response code with that NO, so a
+// bare one counts; one that carries another code (INUSE, NOPERM, SERVERBUG) says
+// something else about a mailbox that is still there.
+func isMissingMailbox(err error) bool {
+	var status *goimap.Error
+	return isCommandRefused(err) && errors.As(err, &status) && status.Type == goimap.StatusResponseTypeNo &&
+		(status.Code == "" || status.Code == goimap.ResponseCodeNonExistent || status.Code == goimap.ResponseCodeTryCreate)
+}
+
+// isUnreadableResponse reports whether the client gave up on what the server sent,
+// as opposed to losing the connection. go-imap closes the connection either way and
+// keeps no error type, so its text is all there is to go by. A connection that drops
+// in the middle of a response reports the read error instead and does not match.
+func isUnreadableResponse(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	for _, marker := range []string{"imapwire: ", "parsing time ", "imapclient: panic reading response"} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // setError records a failure against the account. The verdict decides whether the
 // message reaches the user: a failure that heals on its own clears last_error
 // instead, while the full text still goes to slog and the realtime event for

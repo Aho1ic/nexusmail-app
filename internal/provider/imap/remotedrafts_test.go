@@ -1034,3 +1034,157 @@ func TestSyncDraftReplacesItsCopyInTheFolderItWasIn(t *testing.T) {
 		t.Fatalf("the row records mailbox %v (%v), want %d", stored.RemoteMailboxID, err, other.ID)
 	}
 }
+
+// syncedDraft is a draft whose copy is in the provider's Drafts folder, on a harness
+// whose loops are not running.
+func syncedDraft(t *testing.T, h *harness, subject string) domain.Draft {
+	t.Helper()
+	ctx := context.Background()
+	draft := storeDraft(t, h, domain.Draft{Subject: subject, BodyText: "text"})
+	if err := h.supervisor.SyncDraft(ctx, draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	stored, _, err := h.repo.GetDraft(ctx, draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.RemoteSyncState != "synced" || stored.RemoteUID == nil {
+		t.Fatalf("draft was not pushed: %+v", stored)
+	}
+	return stored
+}
+
+func quietDrafts(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t)
+	if err := h.user.Create("Drafts", nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	h.offlineRuntime(t, ctx)
+	return h
+}
+
+// retireCopy does to a draft's copy what another device does after sending it.
+func retireCopy(t *testing.T, h *harness, draft domain.Draft, expunge bool) {
+	t.Helper()
+	client := h.connect(t, context.Background())
+	defer func() { _ = client.Close() }()
+	if _, err := client.Select("Drafts", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	copies := goimap.UIDSetNum(goimap.UID(*draft.RemoteUID))
+	if _, err := client.Store(copies, &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Collect(); err != nil {
+		t.Fatal(err)
+	}
+	if expunge {
+		if _, err := client.UIDExpunge(copies).Collect(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func draftExists(t *testing.T, h *harness, id int64) bool {
+	t.Helper()
+	_, _, err := h.repo.GetDraft(context.Background(), id)
+	if err != nil && !errors.Is(err, ports.ErrNotFound) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// A draft sent or deleted on another device used to stay here as an open draft, ready
+// to be sent a second time.
+func TestDraftWhoseCopyIsGoneIsRemoved(t *testing.T) {
+	for _, expunged := range []bool{true, false} {
+		t.Run(fmt.Sprintf("expunged=%v", expunged), func(t *testing.T) {
+			h := quietDrafts(t)
+			gone, kept := syncedDraft(t, h, "sent elsewhere"), syncedDraft(t, h, "still open")
+			if err := syncOnce(t, h, "Drafts"); err != nil {
+				t.Fatal(err)
+			}
+			if !draftExists(t, h, gone.ID) {
+				t.Fatal("the draft was removed while its copy was there")
+			}
+			retireCopy(t, h, gone, expunged)
+			if err := syncOnce(t, h, "Drafts"); err != nil {
+				t.Fatal(err)
+			}
+			if draftExists(t, h, gone.ID) {
+				t.Error("the draft is still here after its copy went")
+			}
+			if !draftExists(t, h, kept.ID) {
+				t.Error("a draft whose copy is still there was removed")
+			}
+			if len(eventsOfType(h, "DRAFT_UPDATED")) != 1 {
+				t.Errorf("%d DRAFT_UPDATED events, want one", len(eventsOfType(h, "DRAFT_UPDATED")))
+			}
+		})
+	}
+}
+
+// What was typed here since the last push, and what the outbox knows about a delivery,
+// exists nowhere else.
+func TestDraftChangedOrSentHereOutlivesItsCopy(t *testing.T) {
+	h := quietDrafts(t)
+	ctx := context.Background()
+	drafts := map[string]domain.Draft{}
+	for _, state := range []string{"dirty", "queued", "retry_wait", "failed", "unknown", "sent"} {
+		draft := syncedDraft(t, h, state)
+		if state == "dirty" {
+			if err := h.repo.UpdateDraft(ctx, &draft, draft.Revision); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := h.repo.SetDraftDelivery(ctx, draft.ID, state, 0, nil, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		drafts[state] = draft
+		retireCopy(t, h, draft, true)
+	}
+	if err := syncOnce(t, h, "Drafts"); err != nil {
+		t.Fatal(err)
+	}
+	for state, draft := range drafts {
+		if !draftExists(t, h, draft.ID) {
+			t.Errorf("the %s draft was removed", state)
+		}
+	}
+}
+
+func TestDraftLeftOutOfOneAnswerIsKept(t *testing.T) {
+	h := quietDrafts(t)
+	draft := syncedDraft(t, h, "still open")
+	if err := syncOnce(t, h, "Drafts"); err != nil {
+		t.Fatal(err)
+	}
+	dropped := dropFirstFlags(h, fmt.Sprint(*draft.RemoteUID))
+	if err := syncOnce(t, h, "Drafts"); err != nil {
+		t.Fatal(err)
+	}
+	if !dropped.Load() {
+		t.Fatal("no answer was cut short")
+	}
+	if !draftExists(t, h, draft.ID) {
+		t.Error("the draft was removed on one incomplete answer")
+	}
+}
+
+// A connection that shows the folder as it was before the push knows nothing about the
+// copy.
+func TestDraftBeyondTheViewOfTheFolderIsKept(t *testing.T) {
+	h := quietDrafts(t)
+	ctx := context.Background()
+	draft := syncedDraft(t, h, "just pushed")
+	mailbox := storedMailbox(t, h, "Drafts")
+	beyond := *draft.RemoteUID + 5
+	if err := h.repo.RecordDraftPush(ctx, draft.ID, draft.UpdatedAt, mailbox.ID, *draft.RemoteUIDValidity, beyond, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncOnce(t, h, "Drafts"); err != nil {
+		t.Fatal(err)
+	}
+	if !draftExists(t, h, draft.ID) {
+		t.Error("a draft was removed though the folder's view does not reach its copy")
+	}
+}

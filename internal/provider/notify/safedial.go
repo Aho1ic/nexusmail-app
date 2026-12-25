@@ -122,3 +122,7 @@ func ValidateTargetHost(ctx context.Context, host string, allowPrivate bool) err
 	}
 	return nil
 }
+
+// IsLocalIP reports an address SafeDialer refuses without allowPrivate: loopback, private, link-local, ULA and the
+// reserved ranges. New-mail notifications use it to send plain HTTP only to such an address.
+func IsLocalIP(ip net.IP) bool { return isBlockedIP(ip) }

@@ -28,8 +28,8 @@ type WakeRequest struct {
 const (
 	// WakeArrival: new mail. The devices are shown a notification, which they fill in themselves.
 	WakeArrival = "arrival"
-	// WakeChanged: mail already there was read, starred or deleted in another client. The devices are woken
-	// quietly to sync, and take back the notifications of mail read since.
+	// WakeChanged: the mailbox changed, but not by unread new mail: a message was read, starred, moved or deleted in
+	// another client. The devices are woken quietly to sync, and take back the notifications of mail read since.
 	WakeChanged = "changed"
 )
 

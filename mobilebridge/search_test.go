@@ -2,6 +2,7 @@ package mobilebridge
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -87,6 +88,70 @@ func TestListFlaggedJSONReturnsOnlyStarredMail(t *testing.T) {
 	for _, limit := range []int{0, 501} {
 		if _, err := session.ListFlaggedJSON("INBOX", validity, limit); err == nil {
 			t.Fatalf("accepted limit=%d", limit)
+		}
+	}
+}
+
+// A message is found by its exact Message-ID however far it is from the newest page, and on a server whose header
+// search finds nothing, among the newest.
+func TestFindMessageJSONFindsOneMessageByItsID(t *testing.T) {
+	ids := []string{"<old@example.test>", "<xold@example.test>"}
+	for i := 0; i < findMessageLimit; i++ {
+		ids = append(ids, fmt.Sprintf("<n%d@example.test>", i))
+	}
+	for _, headerSearch := range []bool{true, false} {
+		cfg, _ := sentCopyServerSearching(t, true, headerSearch, ids, sentCopySent)
+		session, err := Dial(cfg, "secret", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		data, err := session.SelectFolderJSON("Sent")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state struct {
+			UIDValidity int64 `json:"uidvalidity"`
+		}
+		if err := json.Unmarshal([]byte(data), &state); err != nil {
+			t.Fatal(err)
+		}
+		find := func(id string) []int64 {
+			t.Helper()
+			data, err := session.FindMessageJSON("Sent", state.UIDValidity, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rows []MessageInfo
+			if err := json.Unmarshal([]byte(data), &rows); err != nil || rows == nil {
+				t.Fatalf("%s (%v)", data, err)
+			}
+			uids := []int64{}
+			for _, row := range rows {
+				uids = append(uids, row.UID)
+			}
+			return uids
+		}
+		old := 0
+		if headerSearch {
+			old = 1
+		}
+		if got := find("<old@example.test>"); len(got) != old || (old == 1 && got[0] != 1) {
+			t.Fatalf("headerSearch=%v: the old message = %v", headerSearch, got)
+		}
+		if got := find("n49@example.test"); len(got) != 1 || got[0] != int64(len(ids)) {
+			t.Fatalf("headerSearch=%v: the newest message = %v", headerSearch, got)
+		}
+		if got := find("<none@example.test>"); len(got) != 0 {
+			t.Fatalf("headerSearch=%v: found %v", headerSearch, got)
+		}
+		if _, err := session.FindMessageJSON("Sent", state.UIDValidity+1, "<old@example.test>"); err == nil {
+			t.Fatal("another epoch was answered")
+		}
+		for _, bad := range []string{"", "<>", "a\r\nb", "\xff", strings.Repeat("x", maxMessageIDBytes+1)} {
+			if _, err := session.FindMessageJSON("Sent", state.UIDValidity, bad); err == nil {
+				t.Fatalf("accepted %q", bad)
+			}
 		}
 	}
 }

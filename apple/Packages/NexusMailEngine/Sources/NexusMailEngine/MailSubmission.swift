@@ -21,13 +21,17 @@ public struct OutgoingMailDTO: Codable, Sendable, Hashable {
     public let fromAddress: String
     /// The SMTP MAIL FROM when it is not `fromAddress`: the mailbox's own address while From is one of its aliases.
     public let envelopeFrom: String
+    /// A reply to a meeting invitation: the iCalendar REPLY sent as text/calendar beside the text. Nil (left out of
+    /// the JSON) for any other mail.
+    public let calendarReply: String?
 
     public init(
         messageId: String, to: String, cc: String = "", bcc: String = "",
         subject: String = "", text: String = "", html: String = "", inReplyTo: String = "", references: [String] = [],
         attachments: [OutgoingAttachmentDTO] = [], fromName: String = "", fromAddress: String = "",
-        envelopeFrom: String = ""
+        envelopeFrom: String = "", calendarReply: String? = nil
     ) {
+        self.calendarReply = calendarReply
         self.fromName = fromName
         self.fromAddress = fromAddress
         self.envelopeFrom = envelopeFrom
@@ -64,11 +68,18 @@ public struct MailSubmissionConfig: Sendable, Hashable {
     public let smtp: MailAccountConfig
     public let imap: MailAccountConfig
     public let serverSavesSent: Bool
+    /// For a mailbox whose server has no Sent mailbox (one read over POP3): where the accepted document is written,
+    /// for this device's own Sent folder, in place of an IMAP APPEND. `imap` is then not used.
+    public let sentCopy: URL?
+    /// With `sentCopy`: the account's own address, sent a copy no header names ("Bcc yourself"), or empty.
+    public let bccSelf: String
 
-    public init(smtp: MailAccountConfig, imap: MailAccountConfig, serverSavesSent: Bool) {
+    public init(smtp: MailAccountConfig, imap: MailAccountConfig, serverSavesSent: Bool, sentCopy: URL? = nil, bccSelf: String = "") {
         self.smtp = smtp
         self.imap = imap
         self.serverSavesSent = serverSavesSent
+        self.sentCopy = sentCopy
+        self.bccSelf = bccSelf
     }
 }
 
@@ -116,15 +127,24 @@ public struct GoMailSubmissionTransport: MailSubmissionTransport {
             throw PlatformError(code: .unknown, message: "Could not prepare mail submission")
         }
         let arguments = SubmissionArguments(
-            smtp: try Self.bridgeConfig(config.smtp), imap: try Self.bridgeConfig(config.imap), handle: handle
+            smtp: try Self.bridgeConfig(config.smtp),
+            imap: config.sentCopy == nil ? try Self.bridgeConfig(config.imap) : MobilebridgeConnectConfig(),
+            handle: handle
         )
         let reply = await withTaskCancellationHandler {
             await Task.detached(priority: .userInitiated) {
                 var error: NSError?
-                let value = MobilebridgeSubmit(
-                    arguments.smtp, config.smtp.secret, arguments.imap, config.imap.secret,
-                    config.serverSavesSent, json, arguments.handle, &error
-                )
+                let value: String
+                if let copy = config.sentCopy {
+                    value = MobilebridgeSubmitSavingCopy(
+                        arguments.smtp, config.smtp.secret, json, config.bccSelf, copy.standardizedFileURL.path, arguments.handle, &error
+                    )
+                } else {
+                    value = MobilebridgeSubmit(
+                        arguments.smtp, config.smtp.secret, arguments.imap, config.imap.secret,
+                        config.serverSavesSent, json, arguments.handle, &error
+                    )
+                }
                 return SubmissionBridgeReply(value: value, error: error)
             }.value
         } onCancel: {

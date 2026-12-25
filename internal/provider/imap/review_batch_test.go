@@ -16,10 +16,7 @@ func TestBuildFetchedMessageKeepsReplyTo(t *testing.T) {
 	raw := []byte("From: Ada <ada@example.com>\r\nReply-To: Help Desk <help@desk.example>, b@list.example\r\n" +
 		"Subject: Ticket\r\nMessage-ID: <1@example.com>\r\n\r\n")
 	fetched := &imapclient.FetchMessageBuffer{UID: 7, Envelope: headerEnvelope(raw)}
-	input, _, err := (&Supervisor{}).buildFetchedMessage(domain.Mailbox{ID: 1, AccountID: 1, UIDValidity: 1}, fetched)
-	if err != nil {
-		t.Fatal(err)
-	}
+	input, _ := (&Supervisor{}).buildFetchedMessage(domain.Mailbox{ID: 1, AccountID: 1, UIDValidity: 1}, fetched)
 	var replyTo []string
 	if err := json.Unmarshal([]byte(input.Message.ReplyToJSON), &replyTo); err != nil {
 		t.Fatalf("reply_to_json %q: %v", input.Message.ReplyToJSON, err)
@@ -29,10 +26,7 @@ func TestBuildFetchedMessageKeepsReplyTo(t *testing.T) {
 	}
 
 	noReplyTo := &imapclient.FetchMessageBuffer{UID: 8, Envelope: headerEnvelope([]byte("From: a@example.com\r\n\r\n"))}
-	input, _, err = (&Supervisor{}).buildFetchedMessage(domain.Mailbox{ID: 1, AccountID: 1, UIDValidity: 1}, noReplyTo)
-	if err != nil {
-		t.Fatal(err)
-	}
+	input, _ = (&Supervisor{}).buildFetchedMessage(domain.Mailbox{ID: 1, AccountID: 1, UIDValidity: 1}, noReplyTo)
 	if input.Message.ReplyToJSON != "[]" {
 		t.Fatalf("reply_to without the header = %q, want []", input.Message.ReplyToJSON)
 	}

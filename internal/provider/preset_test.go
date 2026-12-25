@@ -2,6 +2,7 @@ package provider
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 
 	"nexusmail/internal/ports"
@@ -83,5 +84,31 @@ func TestGetRejectsUnknownProvider(t *testing.T) {
 	}
 	if preset.Provider != "" || preset.IMAPHost != "" || preset.SMTPHost != "" {
 		t.Errorf("a preset was returned for an unknown provider: %+v", preset)
+	}
+}
+
+func TestReceiverAuthservIDsComeFromThePresets(t *testing.T) {
+	if ids := ReceiverAuthservIDs("IMAP.gmail.com"); len(ids) != 1 || ids[0] != "mx.google.com" {
+		t.Fatalf("gmail = %v", ids)
+	}
+	if ids := ReceiverAuthservIDs("imap.mail.me.com"); len(ids) != 1 || ids[0] != ".icloud.com" {
+		t.Fatalf("icloud = %v", ids)
+	}
+	// Providers whose results are not yet confirmed from real messages, and servers no preset knows.
+	for _, host := range []string{"imap.qq.com", "imap.163.com", "outlook.office365.com", "imap.example.test", ""} {
+		if ids := ReceiverAuthservIDs(host); len(ids) != 0 {
+			t.Fatalf("%q = %v", host, ids)
+		}
+	}
+}
+
+func TestPresetsRefuseAMalformedAuthservID(t *testing.T) {
+	for _, id := range []string{"MX.google.com", "google", "*.icloud.com", "mx.google.com; dmarc=pass"} {
+		data := `{"providers":[{"id":"x","domains":["x.test"],"imap":{"host":"imap.x.test","port":993,"tls":"tls"},` +
+			`"smtp":{"host":"smtp.x.test","port":465,"tls":"tls"},"auth":["app_password"],"serverSavesSent":false,` +
+			`"authservIDs":[` + strconv.Quote(id) + `]}]}`
+		if _, _, err := loadPresets([]byte(data)); err == nil {
+			t.Fatalf("%q was accepted", id)
+		}
 	}
 }

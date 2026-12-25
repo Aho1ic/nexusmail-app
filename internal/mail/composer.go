@@ -62,6 +62,10 @@ type Outgoing struct {
 	WriteBCC bool
 	// DraftRich, for a draft only, is the app's formatting record, written base64-encoded into X-NexusMail-Rich.
 	DraftRich string
+	// CalendarReply is an iCalendar REPLY to a meeting invitation (iMIP, RFC 6047): it travels as the
+	// "text/calendar; method=REPLY" alternative after the text, where Outlook, Google and Apple calendars look for
+	// it. The caller has checked it; a draft never carries one.
+	CalendarReply string
 }
 
 func Compose(input Outgoing) ([]byte, error) {
@@ -112,13 +116,20 @@ func Compose(input Outgoing) ([]byte, error) {
 			files = append(files, attachmentEntity(attachment, false))
 		}
 	}
-	body := textEntity("plain", input.BodyText)
+	alternatives := []entity{textEntity("plain", input.BodyText)}
 	if input.BodyHTML != "" {
 		html := textEntity("html", input.BodyHTML)
 		if len(inline) > 0 {
 			html = multipartEntity("related", map[string]string{"type": "text/html"}, append([]entity{html}, inline...))
 		}
-		body = multipartEntity("alternative", nil, []entity{body, html})
+		alternatives = append(alternatives, html)
+	}
+	if input.CalendarReply != "" && !input.Draft {
+		alternatives = append(alternatives, calendarReplyEntity(input.CalendarReply))
+	}
+	body := alternatives[0]
+	if len(alternatives) > 1 {
+		body = multipartEntity("alternative", nil, alternatives)
 	}
 	if len(files) > 0 {
 		body = multipartEntity("mixed", nil, append([]entity{body}, files...))
@@ -146,6 +157,21 @@ func textEntity(subtype, value string) entity {
 	return entity{header: header, write: func(writer io.Writer) error {
 		writeQuotedPrintable(writer, value)
 		return nil
+	}}
+}
+
+// calendarReplyEntity is base64, so the calendar's own CRLF line ends and folding reach the reader unchanged.
+func calendarReplyEntity(ics string) entity {
+	header := textproto.MIMEHeader{}
+	header.Set("Content-Type", mime.FormatMediaType("text/calendar", map[string]string{"charset": "UTF-8", "method": "REPLY"}))
+	header.Set("Content-Transfer-Encoding", "base64")
+	return entity{header: header, write: func(writer io.Writer) error {
+		encoder := base64.NewEncoder(base64.StdEncoding, &lineWriter{writer: writer})
+		if _, err := io.WriteString(encoder, ics); err != nil {
+			_ = encoder.Close()
+			return err
+		}
+		return encoder.Close()
 	}}
 }
 

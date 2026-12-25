@@ -101,6 +101,34 @@
         "duplicate_cid_count": 2,
         "remote_resources": false
       }
+    },
+    {
+      "file": "11-buttons.eml",
+      "expect": {
+        "has_html": true,
+        "remote_resources": true,
+        "must_remove": [
+          "body",
+          "form",
+          "input",
+          "button"
+        ],
+        "must_defer": [
+          "https://track.invalid/cell.png",
+          "https://track.invalid/button.png"
+        ],
+        "must_keep": [
+          "background-color: #312D2A",
+          "background-color: #C74634",
+          "https://signup.example.invalid/verify?token=3f9c&amp;lang=en",
+          "linear-gradient(180deg,#1c7bd0 0%,#0572ce 100%)",
+          "background-color: rgb(0 104 140 / .95 )",
+          "bgcolor=\"2E7D32\"",
+          "<font color=\"#ffffff\">",
+          "alt=\"Get the app: iPhone &amp; Mac\"",
+          "https://signup.example.invalid/survey?id=7"
+        ]
+      }
     }
   ]
 }

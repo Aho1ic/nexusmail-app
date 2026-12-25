@@ -61,6 +61,31 @@ struct GatewayContractTests {
      "limits_version":3,"server_time_ms":1791590400000,"purchase_enabled":false}
     """
 
+    /// `/me/entitlements` with gifts, as internal/transport/gatewayv2 writes it. A gift without an expiry carries the
+    /// largest int64, which must decode; one listed by a gateway whose clock has passed its expiry does not count.
+    @Test func theLedgerCountsTheGiftsThatCanBeSpent() async throws {
+        let transport = CannedGatewayTransport([("/me/entitlements", .init(status: 200, body: """
+        {"free_quota":{"day":"2026-12-22","free_used":1,"free_limit":1,"reset_at":1798000000000},
+         "manual_grants":[{"grant_id":"g-1","remaining":2,"expires_at":1797950000001},
+                          {"grant_id":"g-2","remaining":1,"expires_at":9223372036854775807},
+                          {"grant_id":"g-3","remaining":7,"expires_at":1797950000000}],
+         "server_time_ms":1797950000000}
+        """))])
+        let ledger = try await GatewayClient(baseURL: URL(string: "https://gw.example/api/gateway/v2")!, transport: transport).entitlements()
+        #expect(ledger.manualGrants?.map(\.grantId) == ["g-1", "g-2", "g-3"])
+        #expect(ledger.giftsRemaining == 3)
+    }
+
+    /// A gateway from before gifts were reported leaves the field out.
+    @Test func aLedgerWithoutGiftsStillDecodes() async throws {
+        let transport = CannedGatewayTransport([("/me/entitlements", .init(status: 200, body: """
+        {"free_quota":{"day":"2026-12-22","free_used":0,"free_limit":1,"reset_at":1798000000000},"server_time_ms":1797950000000}
+        """))])
+        let ledger = try await GatewayClient(baseURL: URL(string: "https://gw.example/api/gateway/v2")!, transport: transport).entitlements()
+        #expect(ledger.manualGrants == nil)
+        #expect(ledger.giftsRemaining == 0)
+    }
+
     @Test func v2CapabilitiesDecodeTheOpenAPIShape() async throws {
         let official = GatewayClient(
             baseURL: URL(string: "https://gw.example/api/gateway/v2")!,

@@ -13,7 +13,25 @@ import (
 type fakeMailDNS struct {
 	srv     map[string][]*net.SRV
 	mx      []*net.MX
+	txt     []string
+	cname   string
 	queried []string
+}
+
+func (f *fakeMailDNS) LookupTXT(_ context.Context, name string) ([]string, error) {
+	f.queried = append(f.queried, "TXT "+name)
+	if f.txt == nil {
+		return nil, errors.New("no TXT")
+	}
+	return f.txt, nil
+}
+
+func (f *fakeMailDNS) LookupCNAME(_ context.Context, host string) (string, error) {
+	f.queried = append(f.queried, "CNAME "+host)
+	if f.cname == "" {
+		return host + ".", nil
+	}
+	return f.cname, nil
 }
 
 func (f *fakeMailDNS) LookupSRV(_ context.Context, service, proto, name string) (string, []*net.SRV, error) {
@@ -46,6 +64,7 @@ func TestLookupMailDNSReportsSRVAndMX(t *testing.T) {
 			"imaps":      {{Target: "IMAP.Example.org.", Port: 993}},
 			"imap":       {{Target: ".", Port: 0}},
 			"submission": {{Target: "smtp.example.org.", Port: 587}},
+			"pop3s":      {{Target: "POP.example.org.", Port: 995}},
 		},
 		mx: []*net.MX{{Host: "mx1.Example-Host.net.", Pref: 10}},
 	}
@@ -63,13 +82,15 @@ func TestLookupMailDNSReportsSRVAndMX(t *testing.T) {
 		IMAPS:      []mailDNSRecord{{Target: "imap.example.org", Port: 993}},
 		Submission: []mailDNSRecord{{Target: "smtp.example.org", Port: 587}},
 		MX:         []string{"mx1.example-host.net"},
+		POP3S:      []mailDNSRecord{{Target: "pop.example.org", Port: 995}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("records = %+v, want %+v", got, want)
 	}
 	// Only the domain is looked up, never the address.
 	for _, query := range fake.queried {
-		if !strings.HasSuffix(query, " example.org") && !strings.HasSuffix(query, "._tcp.example.org") {
+		if !strings.HasSuffix(query, " example.org") && !strings.HasSuffix(query, "._tcp.example.org") &&
+			query != "CNAME autodiscover.example.org" {
 			t.Errorf("unexpected query %q", query)
 		}
 	}
@@ -90,7 +111,42 @@ func TestLookupMailDNSFailuresLeaveListsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw != `{"imaps":null,"imap":null,"submissions":null,"submission":null,"mx":null}` {
+	if raw != `{"imaps":null,"imap":null,"submissions":null,"submission":null,"mx":null,"pop3s":null,"pop3":null}` {
 		t.Fatalf("raw = %s", raw)
+	}
+}
+
+func TestLookupMailDNSReportsSPFIncludesAndTheAutodiscoverAlias(t *testing.T) {
+	fake := &fakeMailDNS{
+		mx: []*net.MX{{Host: "eu-smtp-inbound-1.mimecast.com.", Pref: 10}},
+		txt: []string{
+			"google-site-verification=abc",
+			"v=spf1 ip4:192.0.2.1 include:spf.protection.outlook.com ~include:_spf.Google.com. redirect=_spf.example.org -all",
+		},
+		cname: "AutoDiscover.Outlook.com.",
+	}
+	useFakeMailDNS(t, fake)
+	raw, err := LookupMailDNSJSON("example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got mailDNS
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"spf.protection.outlook.com", "_spf.google.com", "_spf.example.org"}; !reflect.DeepEqual(got.SPF, want) {
+		t.Fatalf("SPF = %v, want %v", got.SPF, want)
+	}
+	if got.Autodiscover != "autodiscover.outlook.com" {
+		t.Fatalf("Autodiscover = %q", got.Autodiscover)
+	}
+}
+
+func TestSPFIncludesReadOnlyTheSPFRecord(t *testing.T) {
+	if got := spfIncludes([]string{"include:spf.example.org", "v=spf1 -all"}); got != nil {
+		t.Fatalf("got %v", got)
+	}
+	if got := spfIncludes([]string{"v=spf1 include:bad_domain include:spf.mail.qq.com"}); !reflect.DeepEqual(got, []string{"spf.mail.qq.com"}) {
+		t.Fatalf("got %v", got)
 	}
 }

@@ -414,9 +414,575 @@ public struct MigrationRunner: Sendable {
                 SELECT account_id, folder, MAX(uid), MIN(uid), MAX(received_ms) FROM graph_messages GROUP BY account_id, folder;
                 """
             ]
+        ),
+        // A mailbox read over POP3 ('pop3'). The server has one maildrop and no flags, so what the device keeps is
+        // the mailbox itself, not a cache of it (`POP3MailSession`): `pop3_messages` maps each UIDL to a UID for good
+        // (a row stays after the message leaves the server or the device, so no UID or download repeats), and holds
+        // the header, the flags and the local folder. `pop3_pending_deletes` are DELEs not yet committed by a QUIT.
+        Migration(
+            version: 23,
+            name: "pop3_receiving",
+            upSQL: [
+                """
+                CREATE TABLE IF NOT EXISTS pop3_messages (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    uidl TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    folder TEXT NOT NULL DEFAULT 'INBOX',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    first_seen_ms INTEGER NOT NULL,
+                    moved_ms INTEGER NOT NULL DEFAULT 0,
+                    header_json TEXT NOT NULL DEFAULT '',
+                    is_read INTEGER NOT NULL DEFAULT 0,
+                    is_starred INTEGER NOT NULL DEFAULT 0,
+                    is_answered INTEGER NOT NULL DEFAULT 0,
+                    raw_stored INTEGER NOT NULL DEFAULT 0,
+                    server_gone_ms INTEGER NOT NULL DEFAULT 0,
+                    purged INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, uidl),
+                    UNIQUE (account_id, uid)
+                );
+                """,
+                "CREATE INDEX IF NOT EXISTS pop3_messages_folder ON pop3_messages(account_id, folder, purged, uid);",
+                """
+                CREATE TABLE IF NOT EXISTS pop3_state (
+                    account_id TEXT PRIMARY KEY REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    top_uid INTEGER NOT NULL,
+                    bottom_uid INTEGER NOT NULL,
+                    first_sync_done INTEGER NOT NULL DEFAULT 0
+                );
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS pop3_pending_deletes (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    uidl TEXT NOT NULL,
+                    requested_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, uidl)
+                );
+                """
+            ]
+        ),
+        // A POP3 message's Message-ID, angle brackets included, so the copy of a sent message that comes back to the
+        // inbox ("Bcc yourself") is known for the one already in Sent. The sending device files its own copy with the
+        // UIDL "sent <Message-ID>", which no server gives (a UIDL has no spaces).
+        Migration(
+            version: 24,
+            name: "pop3_message_ids",
+            upSQL: [
+                "ALTER TABLE pop3_messages ADD COLUMN message_id TEXT NOT NULL DEFAULT '';",
+                "CREATE INDEX IF NOT EXISTS pop3_messages_message_id ON pop3_messages(account_id, message_id);"
+            ]
+        ),
+        // When each of a POP3 message's read mark, star, folder and removal from the device last changed here (0:
+        // never), so the devices sharing the account through iCloud Keychain can each keep the latest
+        // (`POP3SharedState`).
+        Migration(
+            version: 25,
+            name: "pop3_change_times",
+            upSQL: [
+                "ALTER TABLE pop3_messages ADD COLUMN read_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pop3_messages ADD COLUMN starred_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pop3_messages ADD COLUMN folder_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pop3_messages ADD COLUMN purged_ms INTEGER NOT NULL DEFAULT 0;"
+            ]
+        ),
+        // When a POP3 message was first known to be answered here (0: not answered, or answered before this column),
+        // so a reply sent from one device takes the message out of "待回复" on the others. The mark only turns on.
+        // And "download all old mail": whether the person asked for it (until it is done or stopped), and what the
+        // last batch counted on the server, so the account page shows progress without logging in.
+        Migration(
+            version: 26,
+            name: "pop3_answers_and_full_download",
+            upSQL: [
+                "ALTER TABLE pop3_messages ADD COLUMN answered_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pop3_state ADD COLUMN download_wanted INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pop3_state ADD COLUMN download_total INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pop3_state ADD COLUMN download_done INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pop3_state ADD COLUMN download_large INTEGER NOT NULL DEFAULT 0;"
+            ]
+        ),
+        // The inbox category the engine read from the header ('' primary, 'subscription', 'notification'). NULL for
+        // rows cached before it, or from an engine that does not say: the list estimates those from is_bulk and the
+        // sender (`PersonalMailCategorySQL.expression`) until the next header refresh fills the column.
+        Migration(
+            version: 27,
+            name: "message_categories",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN category TEXT;"
+            ]
+        ),
+        // "AI 批注": what the assistant made of a message (`MailAnnotation` as JSON), on this device only. It goes with
+        // its message and its mailbox. `hidden` is the person's "隐藏这封的批注". And how many messages the person's own
+        // service annotated each local day, for the daily limit; Apple's on-device model is not counted.
+        Migration(
+            version: 28,
+            name: "mail_annotations",
+            upSQL: [
+                """
+                CREATE TABLE mail_annotations (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    priority TEXT NOT NULL,
+                    body_json TEXT NOT NULL,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """,
+                "CREATE INDEX idx_mail_annotations_priority ON mail_annotations(priority);",
+                "CREATE TABLE mail_annotation_usage (day TEXT PRIMARY KEY, count INTEGER NOT NULL);"
+            ]
+        ),
+        // "发票台账": invoices read from attachments on this device, one per invoice number. The message may leave the
+        // cache and the invoice stays (the file is then gone); removing the mailbox removes its invoices. `edited` keeps
+        // the person's corrections from a later reading, `hidden` is "不是发票". Which messages were looked at, so none
+        // is downloaded twice; `version` lets a better reader look again.
+        Migration(
+            version: 29,
+            name: "mail_invoices",
+            upSQL: [
+                """
+                CREATE TABLE mail_invoices (
+                    number TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                    message_date_ms INTEGER NOT NULL DEFAULT 0,
+                    attachment_index INTEGER NOT NULL,
+                    attachment_name TEXT NOT NULL,
+                    entry TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL,
+                    issued TEXT NOT NULL DEFAULT '',
+                    amount_cents INTEGER,
+                    tax_cents INTEGER,
+                    seller TEXT NOT NULL DEFAULT '',
+                    seller_tax TEXT NOT NULL DEFAULT '',
+                    buyer TEXT NOT NULL DEFAULT '',
+                    buyer_tax TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    edited INTEGER NOT NULL DEFAULT 0,
+                    hidden INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """,
+                "CREATE INDEX idx_mail_invoices_issued ON mail_invoices(issued);",
+                """
+                CREATE TABLE mail_invoice_scans (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    version INTEGER NOT NULL,
+                    found INTEGER NOT NULL,
+                    scanned_at_ms INTEGER NOT NULL
+                );
+                """
+            ]
+        ),
+        // How an account sends, apart from how it reads: '' over its SMTP server, 'graph' over Microsoft Graph. An
+        // Outlook or Microsoft 365 mailbox read over IMAP sends over Graph when Microsoft turned SMTP off for it.
+        // A mailbox read over Graph sends over Graph whatever this says.
+        Migration(
+            version: 30,
+            name: "mail_accounts_sending",
+            upSQL: ["ALTER TABLE mail_accounts ADD COLUMN sending TEXT NOT NULL DEFAULT '';"]
+        ),
+        // The history range ("历史邮件"): how far back this device fetches each mailbox's headers in the background
+        // ('' is the default, 30 days; then 180d, 365d, all) and whether that was paused; for each folder, the date
+        // paging has reached and whether it reached the start of the folder; and which rows that fetch brought in,
+        // so they are never taken for mail that just arrived. Per device: this database is not synced.
+        Migration(
+            version: 31,
+            name: "history_range",
+            upSQL: [
+                "ALTER TABLE mail_accounts ADD COLUMN history_range TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_accounts ADD COLUMN history_paused INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE folders ADD COLUMN history_reached_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE folders ADD COLUMN history_start INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE messages ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0;",
+            ]
+        ),
+        // The local archive ("本地归档"): mail imported from .eml files into an account with no server
+        // (`mail_accounts.receiving = 'archive'`). Each message is its original, a file named for its SHA-256, listed
+        // here by the folder and UID its cached row has. The digest is unique in the account: the same file imported
+        // twice is one message.
+        Migration(
+            version: 32,
+            name: "archive_messages",
+            upSQL: [
+                """
+                CREATE TABLE archive_messages (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    imported_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, folder, uid),
+                    UNIQUE (account_id, sha256)
+                );
+                """
+            ]
+        ),
+        // A mailbox on an on-premises Exchange server read over EWS ('ews', experimental). As for Graph (21, 22), an
+        // EWS item id is opaque: `ews_messages` gives each item seen in a folder a UID of its own, and `ews_folders`
+        // keeps the folder's highest and lowest UID ever given, so no UID names a second message (`EWSMailSession`).
+        Migration(
+            version: 33,
+            name: "ews_receiving",
+            upSQL: [
+                """
+                CREATE TABLE ews_messages (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder TEXT NOT NULL,
+                    uid INTEGER NOT NULL,
+                    ews_id TEXT NOT NULL,
+                    received_ms INTEGER NOT NULL DEFAULT 0,
+                    gone INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, folder, uid),
+                    UNIQUE (account_id, folder, ews_id)
+                );
+                """,
+                """
+                CREATE TABLE ews_folders (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder TEXT NOT NULL,
+                    top_uid INTEGER NOT NULL,
+                    bottom_uid INTEGER NOT NULL,
+                    newest_ms INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (account_id, folder)
+                );
+                """
+            ]
+        ),
+        // What this device put in Spotlight ("在系统搜索中显示邮件"), so each update sends only what changed and
+        // takes back what left. Not tied to `messages`: a message deleted here must still be found to be taken out.
+        Migration(
+            version: 34,
+            name: "spotlight_entries",
+            upSQL: [
+                """
+                CREATE TABLE spotlight_entries (
+                    message_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL
+                );
+                """
+            ]
+        ),
+        // A reply to a meeting invitation ("接受", "暂定", "拒绝") carries its iCalendar REPLY to the outbox, so the
+        // calendar part goes with the message however long it waits there; '' for every other draft.
+        Migration(
+            version: 35,
+            name: "draft_calendar_reply",
+            upSQL: [
+                "ALTER TABLE drafts ADD COLUMN calendar_reply TEXT NOT NULL DEFAULT '';"
+            ]
+        ),
+        // The meeting invitations in mail whose body is on this device, for "日程": what of the calendar object says which
+        // meeting it is, when, and who is asked (no description, place or link), and the engine's reasons to doubt the
+        // sender (JSON, '' when none). They go with their message. `mail_meetings` is what each organizer last said about
+        // a meeting, or about one changed occurrence of a series, and stays when its message goes: deleting the mail that
+        // called a meeting off must not bring back the invitation before it. `answered` is the word on it the person is
+        // known to have answered, '' for none. Only on this device, never synced.
+        Migration(
+            version: 36,
+            name: "mail_invitations",
+            upSQL: [
+                """
+                CREATE TABLE mail_invitations (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    ics TEXT NOT NULL,
+                    phishing TEXT NOT NULL DEFAULT ''
+                );
+                """,
+                """
+                CREATE TABLE mail_meetings (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    uid TEXT NOT NULL,
+                    organizer TEXT NOT NULL,
+                    occurrence TEXT NOT NULL,
+                    authority INTEGER NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    stamp_ms INTEGER NOT NULL,
+                    cancelled INTEGER NOT NULL,
+                    ics TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    answered TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (account_id, uid, organizer, occurrence)
+                );
+                """
+            ]
+        ),
+        // A snooze outlives the cached row of its message: when the app moves the message, or its folder is read again
+        // from the start, it waits here until the copy in `folder_id` is cached (`MailReminderLinks`). A table of its
+        // own, so that `mail_snoozes` stays what earlier versions read: a snooze without a message in there would empty
+        // their inboxes (NOT IN over a NULL). `sender` and `subject` are what the notification says; `tries` counts how
+        // often the server was asked. `returned_at_ms` is set when the time came for mail outside the inbox, which stays
+        // listed until it is read.
+        Migration(
+            version: 37,
+            name: "snoozes_outlive_a_move",
+            upSQL: [
+                "ALTER TABLE mail_snoozes ADD COLUMN returned_at_ms INTEGER;",
+                """
+                CREATE TABLE mail_snoozes_waiting (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+                    header_message_id TEXT NOT NULL,
+                    accepts_inbox INTEGER NOT NULL DEFAULT 1,
+                    sender TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    until_ms INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    returned_at_ms INTEGER,
+                    tries INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            ]
+        ),
+        // The Message-ID of the message a to-do came from, so it can open the copy a move left elsewhere. While it
+        // waits for that copy, `waiting_folder_id` is where the message went and `waiting_tries` is not NULL.
+        Migration(
+            version: 38,
+            name: "todo_message_ids",
+            upSQL: [
+                "ALTER TABLE mail_todos ADD COLUMN header_message_id TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_todos ADD COLUMN waiting_folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL;",
+                "ALTER TABLE mail_todos ADD COLUMN waiting_tries INTEGER;",
+                """
+                UPDATE mail_todos SET header_message_id =
+                    COALESCE((SELECT m.header_message_id FROM messages m WHERE m.id = mail_todos.message_id), '');
+                """
+            ]
+        ),
+        // Whether the header says a message is an automatic reply (out of office), which does not answer a follow-up.
+        // NULL for rows cached before it, or from an engine that does not say: then the subject is what tells
+        // (`AutomaticReplySQL`).
+        Migration(
+            version: 39,
+            name: "message_automatic_replies",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN auto_reply INTEGER;"
+            ]
+        ),
+        // Read and star changes shown here that the provider has not confirmed, so that closing the app does not lose
+        // them. `previous` is what the provider has, for a change it refuses. Rows go with their message.
+        Migration(
+            version: 40,
+            name: "pending_flags",
+            upSQL: [
+                """
+                CREATE TABLE pending_flags (
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    flag TEXT NOT NULL,
+                    value INTEGER NOT NULL,
+                    previous INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (message_id, flag)
+                );
+                """
+            ]
+        ),
+        // A to-do the person wrote themselves belongs to no mailbox, so `account_id` may be NULL; SQLite takes a column's
+        // NOT NULL away only with a new table. `from_addr` and `subject` are the message's as they were when the to-do was
+        // taken from it: the list says whose it is after the message has left the cache. `offer` is what it was called then,
+        // which tells it from the message's other to-dos after the person has given it words of their own.
+        Migration(
+            version: 41,
+            name: "todos_of_ones_own",
+            upSQL: [
+                """
+                CREATE TABLE mail_todos_new (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_id TEXT REFERENCES messages(id) ON DELETE SET NULL,
+                    header_message_id TEXT NOT NULL DEFAULT '',
+                    waiting_folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+                    waiting_tries INTEGER,
+                    from_addr TEXT NOT NULL DEFAULT '',
+                    subject TEXT NOT NULL DEFAULT '',
+                    offer TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    due_at_ms INTEGER,
+                    done_at_ms INTEGER,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """,
+                """
+                INSERT INTO mail_todos_new (
+                    id, account_id, message_id, header_message_id, waiting_folder_id, waiting_tries, from_addr, subject, offer,
+                    title, due_at_ms, done_at_ms, created_at_ms)
+                SELECT t.id, t.account_id, t.message_id, t.header_message_id, t.waiting_folder_id, t.waiting_tries,
+                       COALESCE(m.from_addr, ''), COALESCE(m.subject, ''), t.title, t.title, t.due_at_ms, t.done_at_ms, t.created_at_ms
+                FROM mail_todos t LEFT JOIN messages m ON m.id = t.message_id;
+                """,
+                "DROP TABLE mail_todos;",
+                "ALTER TABLE mail_todos_new RENAME TO mail_todos;",
+                "CREATE INDEX idx_mail_todos_message ON mail_todos(message_id);"
+            ]
+        ),
+        // How this device's way of receiving a mailbox has been doing: when a sync last went through, since when and how
+        // often the server has refused it, when the app last changed the way by itself, and the ways that did not open the
+        // mailbox either, each with the time to try it again (JSON). It lasts longer than a launch, which is short on the
+        // iPhone. No row: nothing known yet. A mailbox in order when this comes is one whose way works, and is not given up
+        // for two refusals in a minute.
+        //
+        // The index is for taking mail out of the cache by the thousand: without it SQLite reads all invoices for each
+        // message, to let go of those that name it.
+        Migration(
+            version: 42,
+            name: "receiving_state",
+            upSQL: [
+                """
+                CREATE TABLE mail_receiving_state (
+                    account_id TEXT PRIMARY KEY REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    ok_ms INTEGER NOT NULL DEFAULT 0,
+                    refused_ms INTEGER NOT NULL DEFAULT 0,
+                    last_ms INTEGER NOT NULL DEFAULT 0,
+                    refusals INTEGER NOT NULL DEFAULT 0,
+                    switched_ms INTEGER NOT NULL DEFAULT 0,
+                    tried TEXT NOT NULL DEFAULT ''
+                );
+                """,
+                """
+                INSERT INTO mail_receiving_state (account_id, ok_ms)
+                SELECT id, CAST(strftime('%s', 'now') AS INTEGER) * 1000 FROM mail_accounts WHERE health = 'healthy' AND receiving != 'archive';
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_mail_invoices_message ON mail_invoices(message_id);"
+            ]
+        ),
+        // "备注": what the person wrote for themselves about a mail. Not tied to `messages`, whose rows go with every move and
+        // renumbering: a note finds its mail by the Message-ID, and by sender, subject and time where there is none, and never
+        // goes because a row did. `id` is the same on every device. A deleted note stays with its id and time and nothing else
+        // (`text` ''), so that other devices hear of it. One without an account waits for its mailbox, which was removed from
+        // this device at `left_at_ms`, and goes if that does not come back in time: not when the clock first says so, which is
+        // written down in `overdue_at_ms`, but when it still does some days later.
+        //
+        // `mail_notes_item` is the item in iCloud Keychain this device tells the others its notes in: one row, or none before the
+        // first. Kept with the notes, because a database that is lost, or restored from a backup, must not take an item that
+        // knows more than it does for its own and write over it.
+        Migration(
+            version: 43,
+            name: "mail_notes",
+            upSQL: [
+                """
+                CREATE TABLE mail_notes (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT REFERENCES mail_accounts(id) ON DELETE SET NULL,
+                    mailbox TEXT NOT NULL,
+                    header_message_id TEXT NOT NULL DEFAULT '',
+                    from_addr TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    left_at_ms INTEGER,
+                    overdue_at_ms INTEGER
+                );
+                """,
+                "CREATE TABLE mail_notes_item (device TEXT NOT NULL, written_at_ms INTEGER NOT NULL);"
+            ]
+        ),
+        // Finding the mail several mailboxes have reads every Message-ID with its mailbox: from this index alone, without the
+        // messages. It serves every look for one id too, so it takes the place of the index from migration 16.
+        Migration(
+            version: 44,
+            name: "message_copies_index",
+            upSQL: [
+                "CREATE INDEX idx_messages_copies ON messages(header_message_id, account_id);",
+                "DROP INDEX IF EXISTS idx_messages_header_message_id;"
+            ]
+        ),
+        // "不用回": mail the person has put away as needing no answer. Known by the mail itself, as `mail_notes` is, so it stays with
+        // it through moves, renumbering and other ways of receiving, and `id` is the same on every device. One that was taken back
+        // stays with its id and time and nothing else (`is_set` 0), so that other devices hear of it. Without an account it waits
+        // for its mailbox as a note does.
+        //
+        // `mail_snooze_returns`: when mail came back from "稍后提醒", for "今日" to have it at that time of the day. The snooze
+        // itself goes when it ends. Rows go with their message, and after their day.
+        Migration(
+            version: 45,
+            name: "mail_no_replies",
+            upSQL: [
+                """
+                CREATE TABLE mail_no_replies (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT REFERENCES mail_accounts(id) ON DELETE SET NULL,
+                    mailbox TEXT NOT NULL,
+                    header_message_id TEXT NOT NULL DEFAULT '',
+                    from_addr TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    is_set INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    left_at_ms INTEGER,
+                    overdue_at_ms INTEGER
+                );
+                """,
+                "CREATE INDEX idx_mail_no_replies_received ON mail_no_replies(received_at_ms) WHERE is_set != 0;",
+                """
+                CREATE TABLE mail_snooze_returns (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    until_ms INTEGER NOT NULL
+                );
+                """
+            ]
+        ),
+        // To-dos that several devices keep as one. The words, the date and the tick of each have the time the person last gave
+        // them; a deleted one leaves its id and the time of that, apart from the others, where no version before this looks.
+        // `mailbox` is the mailbox's name on every device (provider and address), written down once it is known.
+        // `mail_todos_item` is to the to-dos what `mail_notes_item` is to the notes, and `mail_no_replies_item` to `mail_no_replies`.
+        //
+        // Of those there are, nobody knows when they were changed. What there is a sign of gets the time that is known, the
+        // rest the earliest there can be: neither beats a change made since on another device, and what was done with one on
+        // one device beats another that was only added.
+        Migration(
+            version: 46,
+            name: "todo_changes",
+            upSQL: [
+                "ALTER TABLE mail_todos ADD COLUMN mailbox TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_todos ADD COLUMN title_changed_ms INTEGER NOT NULL DEFAULT 1;",
+                "ALTER TABLE mail_todos ADD COLUMN due_changed_ms INTEGER NOT NULL DEFAULT 1;",
+                "ALTER TABLE mail_todos ADD COLUMN done_changed_ms INTEGER NOT NULL DEFAULT 1;",
+                """
+                UPDATE mail_todos SET
+                    title_changed_ms = CASE WHEN title = offer THEN 1
+                        ELSE MAX(1, MIN(created_at_ms, CAST(strftime('%s', 'now') AS INTEGER) * 1000)) END,
+                    due_changed_ms = MAX(1, MIN(created_at_ms, CAST(strftime('%s', 'now') AS INTEGER) * 1000)),
+                    done_changed_ms = CASE WHEN done_at_ms IS NULL THEN 1
+                        ELSE MAX(1, MIN(done_at_ms, CAST(strftime('%s', 'now') AS INTEGER) * 1000)) END;
+                """,
+                "CREATE TABLE mail_todos_deleted (id TEXT PRIMARY KEY, deleted_at_ms INTEGER NOT NULL);",
+                "CREATE TABLE mail_todos_item (device TEXT NOT NULL, written_at_ms INTEGER NOT NULL);",
+                "CREATE TABLE mail_no_replies_item (device TEXT NOT NULL, written_at_ms INTEGER NOT NULL);"
+            ]
+        ),
+        // Every new mail reads the lists and their counts again. Without these each of it went through all the mail there is, a
+        // tenth of a second and more with 30,000 messages: the newest by date, and a folder's mail with what is unread, from
+        // the index alone.
+        Migration(
+            version: 47,
+            name: "message_list_indexes",
+            upSQL: [
+                "CREATE INDEX idx_messages_received ON messages(received_at_ms DESC, id DESC);",
+                "CREATE INDEX idx_messages_folder_read ON messages(folder_id, account_id, is_read, id);"
+            ]
+        ),
+        // The way of receiving a mailbox the app gave up when it last changed it by itself (`switched_ms`): "imap", "graph",
+        // "pop3" or "ews". Empty for a change made before this was written down.
+        Migration(
+            version: 48,
+            name: "receiving_switched_from",
+            upSQL: ["ALTER TABLE mail_receiving_state ADD COLUMN switched_from TEXT NOT NULL DEFAULT '';"]
+        ),
+        // The fonts, colours and paragraphs of a signature (`PersonalRichBody`), beside its words.
+        Migration(
+            version: 49,
+            name: "signature_formatting",
+            upSQL: ["ALTER TABLE mail_accounts ADD COLUMN signature_rich TEXT NOT NULL DEFAULT '';"]
         )
     ]
 
+    /// Runs what this database has not had yet, whatever it has had since: a version that comes with a later update than a higher
+    /// one (two branches, each with its own number) still runs.
     public static func apply(db: SQLiteDatabase) throws {
         try db.execute(sql: """
             CREATE TABLE IF NOT EXISTS schema_migrations (

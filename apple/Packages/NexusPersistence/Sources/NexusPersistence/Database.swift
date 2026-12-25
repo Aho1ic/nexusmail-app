@@ -113,7 +113,9 @@ public final class SQLiteDatabase: @unchecked Sendable {
         }
     }
 
-    public func query(sql: String, bindings: [Any] = []) throws -> [[String: Any]] {
+    /// `complete`: throws when the statement stops on an error before its last row. The rows read until then otherwise
+    /// come back as if they were all there is.
+    public func query(sql: String, bindings: [Any] = [], complete: Bool = false) throws -> [[String: Any]] {
         lock.lock()
         defer { lock.unlock() }
         guard let handle = db else {
@@ -142,11 +144,14 @@ public final class SQLiteDatabase: @unchecked Sendable {
 
         var rows: [[String: Any]] = []
         let colCount = sqlite3_column_count(stmt)
+        // Once for the statement: a read of thousands of rows spent more on the names than on the values.
+        let names = (0..<colCount).map { String(cString: sqlite3_column_name(stmt, $0)) }
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var status = sqlite3_step(stmt)
+        while status == SQLITE_ROW {
             var row: [String: Any] = [:]
             for col in 0..<colCount {
-                let name = String(cString: sqlite3_column_name(stmt, col))
+                let name = names[Int(col)]
                 let type = sqlite3_column_type(stmt, col)
                 switch type {
                 case SQLITE_INTEGER:
@@ -169,6 +174,10 @@ public final class SQLiteDatabase: @unchecked Sendable {
                 }
             }
             rows.append(row)
+            status = sqlite3_step(stmt)
+        }
+        if complete, status != SQLITE_DONE {
+            throw PlatformError(code: .unknown, message: "Query stopped early: \(String(cString: sqlite3_errmsg(handle)))")
         }
         return rows
     }

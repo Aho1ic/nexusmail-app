@@ -28,8 +28,9 @@ final class StubLoader: HTTPDataLoading, @unchecked Sendable {
 private let nodeOrigin = URL(string: "https://node.example")!
 private let officialOrigin = URL(string: "https://gw.nexusmail.example")!
 private let ownerToken = "owner-token-0123456789-0123456789-abcdef"
+// Expires in 2099: a token about to run out by this machine's clock would be renewed before it is used.
 private let tokens = AuthTokens(
-    accessToken: "access-1", refreshToken: "refresh-1", expiresAtMs: 1_800_000_000_000,
+    accessToken: "access-1", refreshToken: "refresh-1", expiresAtMs: 4_100_000_000_000,
     appAccountToken: "11111111-2222-4333-8444-555555555555"
 )
 
@@ -117,7 +118,7 @@ struct GatewayCredentialTests {
 
     @Test func anOfficial401RefreshesOnceAndRetriesWithTheRotatedToken() async throws {
         let renewed = AuthTokens(
-            accessToken: "access-2", refreshToken: "refresh-2", expiresAtMs: 1_800_000_600_000,
+            accessToken: "access-2", refreshToken: "refresh-2", expiresAtMs: 4_100_000_600_000,
             appAccountToken: tokens.appAccountToken
         )
         let coordinator = RefreshCoordinator { refreshToken in
@@ -146,6 +147,7 @@ struct GatewayCredentialTests {
             Issue.record("a refused refresh was reported as success")
         } catch let error as PlatformError {
             #expect(error.code == .authenticationRequired)
+            #expect(error.isSignedOut)
         }
         #expect(try store.loadCredential(for: ProfileID(rawValue: "gateway.test")) == nil)
     }
@@ -213,7 +215,7 @@ final class Counter: @unchecked Sendable {
 struct ControlAuthClientTests {
     private let session = """
     {"user_id":"usr_1","device_id":"dev-1","access_token":"access-1","refresh_token":"refresh-1",
-     "expires_at_ms":1800000000000,"created":true,"app_account_token":"11111111-2222-4333-8444-555555555555"}
+     "expires_at_ms":4100000000000,"created":true,"app_account_token":"11111111-2222-4333-8444-555555555555"}
     """
 
     private func body(_ request: URLRequest) -> [String: String] {

@@ -26,6 +26,12 @@ func readEntity(reader io.Reader) (*message.Entity, error) {
 	return newEntity(message.Header{Header: header}, buffered)
 }
 
+// isAdvisory is whether an entity came back readable with this error: its charset or transfer encoding has a label
+// go-message does not know, and its body is then read as it stands.
+func isAdvisory(err error) bool {
+	return message.IsUnknownCharset(err) || message.IsUnknownEncoding(err)
+}
+
 // multipartParts is Entity.MultipartReader whose parts have lenient base64 bodies; nil when the entity is not
 // multipart. A multipart entity's Body is its raw body (go-message applies no transfer encoding or charset to it).
 func multipartParts(entity *message.Entity) message.MultipartReader {

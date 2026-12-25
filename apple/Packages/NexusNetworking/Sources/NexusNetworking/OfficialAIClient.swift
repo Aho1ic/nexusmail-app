@@ -39,6 +39,11 @@ public enum OfficialAIError: Error, Sendable, Equatable {
 public struct OfficialAITranslation: Sendable, Equatable {
     public let pieces: [String]
     public let quota: OfficialAIQuota?
+
+    public init(pieces: [String], quota: OfficialAIQuota?) {
+        self.pieces = pieces
+        self.quota = quota
+    }
 }
 
 /// The official AI relay (`/api/ai`, `api/ai-v1.openapi.yaml`), on the overseas (Tokyo) origin.

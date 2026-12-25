@@ -363,6 +363,10 @@ func TestHTMLToTextSeparatesBlocks(t *testing.T) {
 	if !contains(got, "123456") || !contains(got, "10分钟") {
 		t.Fatalf("htmlToText() = %q, want both cell values preserved", got)
 	}
+	// The cleaner keeps <center>, which ends a line like any block.
+	if got := htmlToText(sanitizeHTML("<center>123456</center>10分钟")); contains(got, "12345610") {
+		t.Fatalf("htmlToText() = %q, a centred code ran into the text after it", got)
+	}
 }
 
 func contains(haystack, needle string) bool {
