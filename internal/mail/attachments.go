@@ -80,7 +80,7 @@ func OpenAttachment(reader io.Reader, targetIndex int) (AttachmentHeader, []byte
 func walkAttachments(reader io.Reader, want func(index int) bool, found func(hdr AttachmentHeader, data []byte) bool) error {
 	capped := &cappedReader{reader: reader, remaining: maxParsedMessageBytes + 1}
 	entity, err := readEntity(capped)
-	if err != nil && !message.IsUnknownCharset(err) {
+	if err != nil && !isAdvisory(err) {
 		return fmt.Errorf("create MIME reader: %w", err)
 	}
 	index := 0
@@ -118,7 +118,7 @@ func walkAttachments(reader io.Reader, want func(index int) bool, found func(hdr
 			readers = readers[:len(readers)-1]
 			continue
 		}
-		if err != nil && !message.IsUnknownCharset(err) {
+		if err != nil && !isAdvisory(err) {
 			if capped.capped {
 				return nil
 			}

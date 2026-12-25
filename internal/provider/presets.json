@@ -34,6 +34,7 @@
       "smtp": { "host": "smtp.gmail.com", "port": 465, "tls": "tls" },
       "auth": ["oauth2", "app_password"],
       "serverSavesSent": true,
+      "authservIDs": ["mx.google.com"],
       "note": "OAuth first where the client has it (the self-hosted server); the apps use a Google app password until Google verifies NexusMail's OAuth client. Gmail files sent mail itself."
     },
     {
@@ -52,6 +53,7 @@
       "smtp": { "host": "smtp.mail.me.com", "port": 587, "tls": "starttls" },
       "auth": ["app_password"],
       "serverSavesSent": false,
+      "authservIDs": [".icloud.com"],
       "note": "App-specific password. 587/STARTTLS is what Apple documents; there is no implicit-TLS port. iCloud's SMTP does not file sent mail, so the client appends to Sent."
     },
     {

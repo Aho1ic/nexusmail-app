@@ -73,6 +73,12 @@ func MountOwnerAdmin(engine *gin.Engine, deps RouterDeps) *Router {
 // `MountOwnerAdmin` register cannot drift apart.
 const apiPrefix = "/api/gateway/v2"
 
+// PingPath is the probe's full route, for the call log to skip. pingPath is it relative to apiPrefix.
+const (
+	PingPath = apiPrefix + pingPath
+	pingPath = "/ping"
+)
+
 // ownerDomainsPath is the owner-management route relative to apiPrefix.
 const ownerDomainsPath = "/owner/domains"
 

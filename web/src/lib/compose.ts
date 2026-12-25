@@ -15,15 +15,27 @@ export type ComposePrefill = {
   sourceMessageID?: number
 }
 
-const emailPattern = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g
+const emailPattern = /[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+/g
+
+// addressIn is the one address of a stored "Name <address>" or bare entry. The last
+// <…> is it: a display name may hold an address of its own, in brackets or not.
+function addressIn(entry: string): string | undefined {
+  const bracketed = entry.match(/<([^<>\s]+@[^<>\s]+)>\s*$/)
+  if (bracketed) return bracketed[1]
+  const bare = entry.trim()
+  return /^[^\s<>]+@[^\s<>]+$/.test(bare) ? bare : undefined
+}
 
 // emailsOf pulls bare addresses out of a JSON address list or a header string.
-// Display names are dropped: the recipient fields take addresses only.
+// Display names are dropped: the recipient fields take addresses only. A header
+// string that is not a single address is searched for anything shaped like one.
 export function emailsOf(value: string | undefined): string[] {
   if (!value) return []
   const decoded = decodeAddressList(value)
-  const source = decoded.length > 0 ? decoded.join(', ') : value
-  return Array.from(source.matchAll(emailPattern), match => match[0])
+  const single = decoded.length > 0 ? undefined : addressIn(value)
+  if (single) return [single]
+  if (decoded.length === 0) return Array.from(value.matchAll(emailPattern), match => match[0])
+  return decoded.map(addressIn).filter(address => address !== undefined)
 }
 
 // unique keeps the first copy of each address, case-insensitively, and skips the

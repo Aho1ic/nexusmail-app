@@ -1,10 +1,13 @@
 package mobilebridge
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	goimap "github.com/emersion/go-imap/v2"
 )
@@ -59,6 +62,57 @@ func TestADraftNeedsNoRecipients(t *testing.T) {
 	draft, err := readDraft(raw, t.TempDir())
 	if err != nil || draft.Text != "先记下来" || draft.To != "" {
 		t.Fatalf("draft = %+v, %v", draft, err)
+	}
+}
+
+// The formatting record counts every character of the body, blank lines and spaces at its ends included.
+func TestADraftKeepsTheBlankLinesAroundItsText(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "photo.png")
+	if err := os.WriteFile(image, []byte("png bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"\n\nhello \n", "请看图\n", "  a \n b\t", "\n\n", " " + strings.Repeat("长 ", 60)} {
+		rich := fmt.Sprintf(`{"version":1,"length":%d,"spans":[],"images":[{"at":0,"id":"i1@nexusmail.local"}]}`, len(utf16.Encode([]rune(text))))
+		formatted := outgoingDraft{outgoingSubmission: outgoingSubmission{
+			MessageID: "<a1@nexusmail.local>", Subject: "s", Text: text, HTML: `<p><br><img src="cid:i1@nexusmail.local"></p>`,
+			Attachments: []outgoingAttachment{{Path: image, Filename: "photo.png", ContentType: "image/png", ContentID: "i1@nexusmail.local"}},
+		}, Rich: rich}
+		plain := outgoingDraft{outgoingSubmission: outgoingSubmission{MessageID: "<a1@nexusmail.local>", Subject: "s", Text: text}}
+		for name, input := range map[string]outgoingDraft{"formatted": formatted, "plain": plain} {
+			raw, err := composeDraft("me@example.com", input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := text
+			if name == "plain" {
+				want = strings.TrimSuffix(text, "\n")
+			}
+			draft, err := readDraft(raw, filepath.Join(dir, "out"))
+			if err != nil || draft.Text != want || draft.Rich != input.Rich {
+				t.Errorf("%s %q came back as %q (rich %q), %v", name, text, draft.Text, draft.Rich, err)
+			}
+		}
+	}
+}
+
+// A server that writes the draft down in its own form may end the text with a line of its own.
+func TestALineTheServerAddsIsNotPartOfADraft(t *testing.T) {
+	rich := `{"version":1,"length":5,"spans":[{"start":0,"length":5,"bold":true}],"images":[]}`
+	for _, record := range []string{rich, ""} {
+		raw, err := composeDraft("me@example.com", outgoingDraft{
+			outgoingSubmission: outgoingSubmission{MessageID: "<a1@nexusmail.local>", Subject: "s", Text: "hello", HTML: "<p><b>hello</b></p>"}, Rich: record,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := bytes.Replace(raw, []byte("\r\nhello"), []byte("\r\nhello\r\n"), 1)
+		if bytes.Equal(stored, raw) {
+			t.Fatal("the text part was not found")
+		}
+		if draft, err := readDraft(stored, t.TempDir()); err != nil || draft.Text != "hello" || draft.Rich != record {
+			t.Errorf("came back as %q (rich %q), %v", draft.Text, draft.Rich, err)
+		}
 	}
 }
 

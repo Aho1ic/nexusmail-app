@@ -14,6 +14,7 @@ require (
 	github.com/gin-gonic/gin v1.12.0
 	github.com/google/uuid v1.6.0
 	github.com/microcosm-cc/bluemonday v1.0.27
+	github.com/smallstep/pkcs7 v0.3.0
 	golang.org/x/net v0.60.0
 	golang.org/x/oauth2 v0.30.0
 	gorm.io/driver/sqlite v1.6.0

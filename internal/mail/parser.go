@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -119,7 +120,18 @@ type Parsed struct {
 	Text         string
 	HTML         string
 	Snippet      string
+	// Calendar is the first iCalendar object the message carries: an invitation's text/calendar alternative or its
+	// .ics attachment, whichever comes first. Empty when there is none or it is over maxCalendarBytes. The reader
+	// offers it as an event to add to the calendar; it never stands in for the body.
+	Calendar string
+	// RawText is the first text/plain part with its line ends normalized and nothing trimmed. Drafts are read back
+	// from it, since their formatting record counts every character; readers use Text.
+	RawText string
 }
+
+// maxCalendarBytes bounds the one calendar part read. Invitations are a few kilobytes; a recurring series with
+// many exceptions and time zone blocks stays well under this.
+const maxCalendarBytes = 256 << 10
 
 func Parse(reader io.Reader) (Parsed, error) {
 	return parse(reader, Limits{})
@@ -153,7 +165,7 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 	}
 	capped := &cappedReader{reader: reader, remaining: limits.MessageBytes + 1}
 	entity, err := readEntity(capped)
-	// An unrecognised charset is advisory: go-message still returns a usable entity
+	// An unrecognised charset or transfer encoding is advisory: go-message still returns a usable entity
 	// whose bodies read as raw bytes. Treating it as fatal threw away the whole
 	// message — headers, attachments and all — over a label we could not decode, so
 	// mail tagged with any charset outside x/text's index simply vanished.
@@ -161,7 +173,7 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 	// No nil check on entity: Read returns nil only when reading the header itself
 	// failed, which is exactly this branch; otherwise it forwards message.New, which
 	// always returns an entity. So a nil here is unreachable rather than unchecked.
-	if err != nil && !message.IsUnknownCharset(err) {
+	if err != nil && !isAdvisory(err) {
 		return Parsed{}, &ParseError{Stage: "header", err: fmt.Errorf("create MIME reader: %w", err)}
 	}
 	result := Parsed{
@@ -179,16 +191,29 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 	// The descent is explicit rather than go-message's mail.Reader because that
 	// reader has no depth limit and no way to impose one: it pushes every nested
 	// multipart onto its stack unconditionally.
-	readers := []message.MultipartReader{}
-	if root := multipartParts(entity); root != nil {
-		readers = append(readers, root)
-	} else {
-		result.adoptTextPart(entity, capped, limits)
+	var body bodyContent
+	var walkErr error
+	levels := []*multipartLevel{}
+	closeLevel := func() {
+		closed := levels[len(levels)-1]
+		levels = levels[:len(levels)-1]
+		if len(levels) == 0 {
+			body = closed.body
+		} else {
+			levels[len(levels)-1].add(closed.body, limits.PartBytes)
+		}
 	}
-	for len(readers) > 0 {
-		part, err := readers[len(readers)-1].NextPart()
+	if root := openMultipart(entity); root != nil {
+		levels = append(levels, root)
+	} else {
+		body = result.readTextPart(entity, capped, limits, true)
+	}
+	adopted := 0
+	for len(levels) > 0 {
+		level := levels[len(levels)-1]
+		part, err := level.reader.NextPart()
 		if errors.Is(err, io.EOF) {
-			readers = readers[:len(readers)-1]
+			closeLevel()
 			continue
 		}
 		// Same advisory error, same reasoning as at Read, but here the blast radius
@@ -198,26 +223,39 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 		// know. A nil part is likewise unreachable — NextPart dereferences it before
 		// returning, so it pairs nil only with EOF or a hard error, and both are
 		// handled here.
-		if err != nil && !message.IsUnknownCharset(err) {
+		if err != nil && !isAdvisory(err) {
 			// A message cut off at the ceiling is reported by the multipart reader as a
 			// structural error, which it is — but the truncation is ours, so what was
 			// already parsed is returned instead of discarded.
-			if capped.capped {
-				break
+			if !capped.capped {
+				walkErr = &ParseError{Stage: "part", err: fmt.Errorf("read MIME part: %w", err)}
 			}
-			return result, &ParseError{Stage: "part", err: fmt.Errorf("read MIME part: %w", err)}
+			break
 		}
-		if inner := multipartParts(part); inner != nil {
-			if len(readers) >= maxParsedMIMEDepth {
+		if inner := openMultipart(part); inner != nil {
+			if len(levels) >= maxParsedMIMEDepth {
 				// Not descending leaves this part's body unread; the enclosing reader
 				// drains it while scanning for its own next boundary, so the walk stays
 				// correct and the deeper layers cost one pass instead of one per level.
 				continue
 			}
-			readers = append(readers, inner)
+			levels = append(levels, inner)
 			continue
 		}
-		result.adoptTextPart(part, capped, limits)
+		adopt := adopted < maxBodyParts && level.takes(part)
+		content := result.readTextPart(part, capped, limits, adopt)
+		// HTML that comes to nothing was cleaned all the same.
+		if kind, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type")); !content.empty() || adopt && kind == "text/html" {
+			adopted++
+		}
+		level.add(content, limits.PartBytes)
+	}
+	for len(levels) > 0 {
+		closeLevel()
+	}
+	result.Text, result.HTML = body.text, body.html
+	if walkErr != nil {
+		return result, walkErr
 	}
 	if result.Text == "" && result.HTML != "" {
 		result.Text = strings.TrimSpace(bluemonday.StrictPolicy().Sanitize(result.HTML))
@@ -226,29 +264,37 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 	return result, nil
 }
 
-// adoptTextPart takes one leaf part's body as the message text or HTML if that slot
-// is still empty.
-func (result *Parsed) adoptTextPart(part *message.Entity, capped *cappedReader, limits Limits) {
+// readTextPart reads one leaf part and returns its text or HTML, or nothing when it is not body text. With adopt
+// false the part is only measured.
+func (result *Parsed) readTextPart(part *message.Entity, capped *cappedReader, limits Limits, adopt bool) bodyContent {
 	contentType, params, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
 	disposition, dispositionParams, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+	// A calendar part is read even when it is an attachment: invitations often carry the event only as invite.ics.
+	if isCalendarPart(contentType, dispositionParams["filename"]+params["name"]) {
+		result.adoptCalendar(part, capped)
+		return bodyContent{}
+	}
 	// An attachment's body is never read here: it is fetched on demand by part path,
 	// and slurping it would both hold megabytes in memory and let a text/plain
 	// attachment stand in for the message body.
 	if disposition == "attachment" || dispositionParams["filename"] != "" || params["name"] != "" {
-		return
+		return bodyContent{}
 	}
 	limited := io.LimitReader(part.Body, limits.PartBytes+1)
 	body, readErr := io.ReadAll(limited)
 	// capped means the message ceiling cut this body short, so what was read is a
 	// prefix of the real one rather than the whole part.
 	if readErr != nil || int64(len(body)) > limits.PartBytes || capped.capped {
-		return
+		return bodyContent{}
 	}
 	// Count the decoded body toward the message's occupancy. go-message has already decoded
 	// the transfer encoding by this point, so len(body) is the decoded size §9.1 bounds.
 	// Attachment bodies return above and are measured by the caller (the gateway's ingress adds
 	// ListAttachments' sizes), so a part is never counted twice.
 	result.DecodedBytes += int64(len(body))
+	if !adopt {
+		return bodyContent{}
+	}
 	// No charset conversion here on purpose. go-message decodes the body to UTF-8
 	// while reading it, so the bytes above are already converted; running the
 	// declared charset over them a second time reinterpreted UTF-8 as gb2312 and
@@ -257,15 +303,52 @@ func (result *Parsed) adoptTextPart(part *message.Entity, capped *cappedReader, 
 	// cannot decode, it could not have fixed either: that decoder is the same one.
 	switch strings.ToLower(contentType) {
 	case "text/plain", "":
-		if result.Text == "" {
-			result.Text = normalizeText(string(body))
+		raw := normalizeLineEnds(string(body))
+		if result.RawText == "" {
+			result.RawText = raw
 		}
+		return bodyContent{text: strings.TrimSpace(raw)}
 	case "text/html":
-		if result.HTML == "" {
-			result.HTML = sanitizeHTML(string(body))
-		}
+		return bodyContent{html: sanitizeHTML(string(body))}
 	}
+	return bodyContent{}
 }
+
+// isCalendarPart reports an iCalendar part by its type, or by an .ics name on a generic type.
+func isCalendarPart(contentType, name string) bool {
+	switch strings.ToLower(contentType) {
+	case "text/calendar", "application/ics", "text/x-vcalendar":
+		return true
+	case "application/octet-stream", "":
+		return strings.HasSuffix(strings.ToLower(strings.TrimSpace(name)), ".ics")
+	}
+	return false
+}
+
+// adoptCalendar keeps the first VCALENDAR the message carries, whole or not at all. It does not count toward
+// DecodedBytes: an attachment's size is the caller's to measure, and an inline alternative never counted before.
+func (result *Parsed) adoptCalendar(part *message.Entity, capped *cappedReader) {
+	if result.Calendar != "" {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(part.Body, maxCalendarBytes+1))
+	if err != nil || len(body) > maxCalendarBytes || capped.capped {
+		return
+	}
+	text := strings.TrimPrefix(string(body), "\ufeff")
+	head := text
+	if len(head) > 4096 {
+		head = head[:4096]
+	}
+	if !strings.Contains(strings.ToUpper(head), "BEGIN:VCALENDAR") {
+		return
+	}
+	result.Calendar = strings.ToValidUTF8(calendarFold.ReplaceAllString(text, ""), "\uFFFD")
+}
+
+// calendarFold is a break that folds a long line. Some calendars fold by bytes, in the middle of a character (RFC 5545
+// §3.1), so the lines are joined before anything looks at the characters. Some write two carriage returns.
+var calendarFold = regexp.MustCompile(`\r*\n[ \t]`)
 
 // cappedReader stops the source at a byte ceiling and records that it did. It hands
 // over one byte past the ceiling so capped is exact: a message of precisely the
@@ -293,7 +376,14 @@ func (r *cappedReader) Read(target []byte) (int, error) {
 // tokenises rather than building a tree, and bluemonday walks the same stream, so
 // cost is linear in the input: 100 000 nested <div>s (1.1 MB) took 39 ms. A
 // quadratic walk would be TestSanitizeHTMLIsLinearInNestingDepth's job to catch.
+//
+// repairHTML comes first and is not part of the boundary: everything it writes goes through the policy.
 func sanitizeHTML(input string) string {
+	return blockRemoteImages(mailPolicy().Sanitize(repairHTML(input)))
+}
+
+// mailPolicy is built once: that compiles a good many expressions, and a finished policy may be used by many at a time.
+var mailPolicy = sync.OnceValue(func() *bluemonday.Policy {
 	policy := bluemonday.UGCPolicy()
 	policy.AllowAttrs("class").OnElements("pre", "code")
 	policy.AllowURLSchemes("cid")
@@ -306,8 +396,8 @@ func sanitizeHTML(input string) string {
 	policy.AllowURLSchemeWithCustomPolicy("data", allowInlineRasterImage)
 	policy.RequireNoFollowOnLinks(true)
 	policy.RequireNoReferrerOnLinks(true)
-	return blockRemoteImages(policy.Sanitize(input))
-}
+	return policy
+})
 
 // layoutStyleProperties is the CSS allowlist for the style attribute. Mail is
 // laid out almost entirely with nested tables plus inline style, so dropping the
@@ -337,6 +427,15 @@ var layoutStyleProperties = []string{
 	"list-style-position", "text-overflow",
 }
 
+// styleHandlers is the library's own check of each allowed property's value, behind allowStyleValue.
+var styleHandlers = func() map[string]func(string) bool {
+	handlers := make(map[string]func(string) bool, len(layoutStyleProperties))
+	for _, property := range layoutStyleProperties {
+		handlers[property] = css.GetDefaultHandler(property)
+	}
+	return handlers
+}()
+
 // presentationalTableAttrs restores the pre-CSS table attributes. Mail written for
 // broad client support carries the layout twice — once as style, once as these
 // attributes — so keeping only one half still renders wrong in the other clients'
@@ -346,70 +445,54 @@ func allowPresentationalLayout(policy *bluemonday.Policy) {
 	policy.AllowAttrs("align").Matching(bluemonday.CellAlign).OnElements("table")
 	policy.AllowAttrs("bgcolor").Matching(cssColorValue).OnElements("table", "thead", "tbody", "tfoot", "tr", "td", "th")
 	policy.AllowAttrs("width", "height").Matching(bluemonday.NumberOrPercent).OnElements("img", "table", "td", "th")
-	for _, property := range layoutStyleProperties {
-		property := property
-		handler := css.GetDefaultHandler(property)
+	// A white label is as often a <font> as a style. It is allowed bare as well: where the library drops the start tag
+	// of one element, it also drops the first end tag of that name, and the colour of an inner <font> would run on.
+	policy.AllowAttrs("color").Matching(cssColorValue).OnElements("font")
+	policy.AllowAttrs("size").Matching(fontSize).OnElements("font")
+	policy.AllowNoAttrs().OnElements("font")
+	policy.AllowElements("center")
+	// Blocks like any other. Dropped, they took the dark ground of a mail's header or footer with them.
+	policy.AllowElements("header", "footer", "main", "nav", "address")
+	// The library's own rule for alt refuses & ? : % and full-width punctuation, and a blocked picture is named by its
+	// alt. Any character is safe there, the tokenizer escapes them.
+	policy.AllowAttrs("alt").OnElements("img", "area")
+	for property, library := range styleHandlers {
 		policy.AllowStyles(property).MatchingHandler(func(value string) bool {
-			// bluemonday lowercases the value and expands CSS unicode escapes before
-			// the handler runs, so a literal check catches url\28 as well as url(.
-			if !strings.Contains(value, "url(") {
-				return handler(value)
-			}
-			if property != "background" && property != "background-image" {
-				return false
-			}
-			return allowStyleURLValue(value)
+			return allowStyleValue(property, value, library)
 		}).Globally()
 	}
 }
 
 // remoteCSSURL matches url(...) in a style value. RE2 has no backreferences, so
 // quotes are stripped from the capture in cssURLTarget rather than in the pattern.
-var remoteCSSURL = regexp.MustCompile(`(?i)url\(\s*([^)]+?)\s*\)`)
+var remoteCSSURL = regexp.MustCompile(`(?i)url\(\s*([^)]*?)\s*\)`)
 
-func cssURLTarget(inner string) string {
-	inner = strings.TrimSpace(inner)
+func cssURLTarget(match string) string {
+	inner := strings.TrimSpace(remoteCSSURL.FindStringSubmatch(match)[1])
 	if len(inner) >= 2 {
 		if (inner[0] == '\'' && inner[len(inner)-1] == '\'') || (inner[0] == '"' && inner[len(inner)-1] == '"') {
-			return inner[1 : len(inner)-1]
+			return strings.TrimSpace(inner[1 : len(inner)-1])
 		}
 	}
 	return inner
 }
 
-// allowStyleURLValue admits a background / background-image value that carries
-// url(). Remote http(s) URLs are accepted only so the later defer pass can park
-// them; javascript/behavior/expression and non-image schemes stay rejected.
-func allowStyleURLValue(value string) bool {
-	lower := strings.ToLower(value)
-	for _, bad := range []string{"javascript:", "behavior:", "expression(", "vbscript:", "data:text/html"} {
-		if strings.Contains(lower, bad) {
-			return false
-		}
+// allowStyleURL admits the address of one url() in a background. Remote http(s) URLs are accepted only so the later
+// defer pass can park them; every other scheme but a picture carried by the message itself is refused.
+func allowStyleURL(target string) bool {
+	if isRemoteURL(target) || strings.HasPrefix(target, "cid:") {
+		return true
 	}
-	for _, match := range remoteCSSURL.FindAllStringSubmatch(value, -1) {
-		if len(match) < 2 {
-			continue
-		}
-		target := strings.TrimSpace(cssURLTarget(match[1]))
-		targetLower := strings.ToLower(target)
-		if isRemoteURL(target) || strings.HasPrefix(targetLower, "cid:") {
-			continue
-		}
-		if strings.HasPrefix(targetLower, "data:image/") {
-			opaque := strings.TrimPrefix(targetLower, "data:")
-			if allowInlineRasterImage(&url.URL{Opaque: opaque}) {
-				continue
-			}
-		}
-		return false
-	}
-	return true
+	opaque, isData := strings.CutPrefix(target, "data:")
+	return isData && allowInlineRasterImage(&url.URL{Opaque: opaque})
 }
 
 // cssColorValue bounds bgcolor to a colour. bluemonday has no exported matcher for
-// it, and Paragraph — the closest one — would also admit arbitrary prose.
-var cssColorValue = regexp.MustCompile(`(?i)^(#[0-9a-f]{3,8}|[a-z]+|rgba?\([0-9%,.\s]+\)|hsla?\([0-9%,.\s]+\))$`)
+// it, and Paragraph — the closest one — would also admit arbitrary prose. Browsers
+// read the attribute without its # and with a semicolon after it, so both pass.
+var cssColorValue = regexp.MustCompile(`(?i)^\s*(#?[0-9a-f]{3,8}|[a-z]+|rgba?\([0-9%,.\s]+\)|hsla?\([0-9%,.\s]+\))\s*;?\s*$`)
+
+var fontSize = regexp.MustCompile(`^[+-]?[1-7]$`)
 
 // inlineRasterImage matches the data URI payloads an embedded image legitimately
 // uses. Raster only and base64 only: SVG is a document format that can carry script,
@@ -450,11 +533,13 @@ func blockRemoteImages(input string) string {
 		token := tokenizer.Token()
 		if tokenType == html.StartTagToken || tokenType == html.SelfClosingTagToken {
 			isMedia := token.Data == "img" || token.Data == "source"
-			hasStyle := false
+			hasStyle, colour := false, ""
 			for _, attr := range token.Attr {
-				if attr.Key == "style" {
+				switch attr.Key {
+				case "style":
 					hasStyle = true
-					break
+				case "bgcolor":
+					colour = attributeColour(attr.Val)
 				}
 			}
 			if isMedia || hasStyle {
@@ -468,9 +553,12 @@ func blockRemoteImages(input string) string {
 						attr.Key = "data-nexusmail-remote-src"
 					}
 					if attr.Key == "style" {
-						cleaned, remote := deferStyleBackgroundURLs(attr.Val)
-						attr.Val = cleaned
+						cleaned, remote := deferStyleBackgroundURLs(attr.Val, colour)
 						remoteStyle = remote
+						if cleaned == "" {
+							continue
+						}
+						attr.Val = cleaned
 					}
 					attrs = append(attrs, attr)
 				}
@@ -487,34 +575,54 @@ func blockRemoteImages(input string) string {
 // deferStyleBackgroundURLs strips remote url() out of a style value and returns
 // the URLs separately. Multiple layers are joined with ||| so the client can
 // restore a stacked background. cid: and data:image raster URLs stay in the live
-// style — they are local to the message and not a tracking fetch.
-func deferStyleBackgroundURLs(style string) (string, string) {
-	if style == "" || !strings.Contains(strings.ToLower(style), "url(") {
+// style — they are local to the message and not a tracking fetch. Only the last
+// background counts, as in a browser: a picture that a later declaration takes
+// away must not come back on top of it when images are allowed.
+//
+// The style is read again rather than searched for url(: the cleaner judges a
+// value with its escapes read and writes it as it came, so \75rl('https://…')
+// and a url('https://… nobody closed would pass a search and load on render.
+// splitDeclarations drops the one and closes the other.
+//
+// A background left without a value goes with its picture. What a shorthand says
+// besides stays, and with it the element's own colour, which the shorthand resets:
+// it is all the text has to stand on until the picture is loaded.
+func deferStyleBackgroundURLs(style, colour string) (string, string) {
+	if !strings.Contains(strings.ToLower(style), "url(") && !strings.Contains(style, `\`) {
 		return style, ""
 	}
-	var remotes []string
-	cleaned := remoteCSSURL.ReplaceAllStringFunc(style, func(match string) string {
-		sub := remoteCSSURL.FindStringSubmatch(match)
-		if len(sub) < 2 {
+	var kept, remotes []string
+	for _, one := range splitDeclarations(style) {
+		if one.property == "background" || one.property == "background-image" {
+			remotes = nil
+		}
+		if !strings.Contains(strings.ToLower(one.value), "url(") {
+			if one.property == "background-color" || one.property == "background" && cssColorValue.MatchString(one.value) {
+				colour = one.value
+			}
+			kept = append(kept, one.property+": "+one.value)
+			continue
+		}
+		parked := false
+		rest := mapPictures(one.value, func(picture, address string) string {
+			if isRemoteURL(address) {
+				remotes, parked = append(remotes, address), true
+				return ""
+			}
+			if allowStyleURL(strings.ToLower(address)) {
+				return picture
+			}
 			return ""
+		})
+		if rest == "" {
+			continue
 		}
-		target := strings.TrimSpace(cssURLTarget(sub[1]))
-		targetLower := strings.ToLower(target)
-		if isRemoteURL(target) {
-			remotes = append(remotes, target)
-			return ""
+		kept = append(kept, one.property+": "+rest)
+		if parked && colour != "" && one.property == "background" && !namesPaint(rest) {
+			kept = append(kept, "background-color: "+colour)
 		}
-		if strings.HasPrefix(targetLower, "cid:") || strings.HasPrefix(targetLower, "data:image/") {
-			return match
-		}
-		return ""
-	})
-	cleaned = regexp.MustCompile(`url\(\s*\)`).ReplaceAllString(cleaned, "")
-	cleaned = regexp.MustCompile(`;\s*;+`).ReplaceAllString(cleaned, ";")
-	cleaned = strings.TrimSpace(cleaned)
-	cleaned = strings.Trim(cleaned, ";")
-	cleaned = strings.TrimSpace(cleaned)
-	return cleaned, strings.Join(remotes, "|||")
+	}
+	return strings.Join(kept, "; "), strings.Join(remotes, "|||")
 }
 
 // isRemoteURL reports whether a browser would fetch value from the network. It has
@@ -562,10 +670,9 @@ func parseAddressList(input string) ([]*mail.Address, error) {
 // DecodeHeaderText decodes the RFC 2047 encoded words in header text.
 func DecodeHeaderText(input string) string { return decodeHeader(input) }
 
-func normalizeText(input string) string {
+func normalizeLineEnds(input string) string {
 	input = strings.ReplaceAll(input, "\r\n", "\n")
-	input = strings.ReplaceAll(input, "\r", "\n")
-	return strings.TrimSpace(input)
+	return strings.ReplaceAll(input, "\r", "\n")
 }
 
 func snippet(input string, maxRunes int) string {

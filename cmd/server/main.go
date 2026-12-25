@@ -23,10 +23,12 @@ import (
 	"nexusmail/internal/realtime"
 	"nexusmail/internal/repository/sqlite"
 	accountservice "nexusmail/internal/service/account"
+	"nexusmail/internal/service/apitoken"
 	"nexusmail/internal/service/devicepair"
 	draftservice "nexusmail/internal/service/draft"
 	messageservice "nexusmail/internal/service/message"
 	oauthclientservice "nexusmail/internal/service/oauthclient"
+	"nexusmail/internal/service/pushnotify"
 	sendservice "nexusmail/internal/service/send"
 	sessionservice "nexusmail/internal/service/session"
 	"nexusmail/internal/service/tempmail"
@@ -115,7 +117,10 @@ func run(rootCtx context.Context) error {
 		return err
 	}
 	oauthManager.SetClientStore(oauthClientSvc)
-	syncer := imapprovider.NewSupervisor(repo, blobStore, accountSvc, oauthManager, hub, imapOptions...)
+	// New inbox mail is also offered to the owner's own push services. Only the sync's events go
+	// there, and the push service's Publish never blocks it.
+	pushSvc := pushnotify.New(repo, box, cfg.PublicURL, cfg.PolicyAllowPrivateTargets)
+	syncer := imapprovider.NewSupervisor(repo, blobStore, accountSvc, oauthManager, teePublisher{hub, pushSvc}, imapOptions...)
 	messageSvc := messageservice.New(repo, syncer, hub)
 	draftSvc := draftservice.New(repo, hub, syncer)
 	sessionSvc := sessionservice.New(repo, cfg.APIKey, cfg.SessionIdleTTL, cfg.SessionMaxTTL)
@@ -151,6 +156,12 @@ func run(rootCtx context.Context) error {
 	defer func() {
 		stopWorkers()
 		workers.Wait()
+	}()
+	// Run returns when workerCtx ends, after the notifications already being sent have recorded their outcome.
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		pushSvc.Run(workerCtx)
 	}()
 	// TempMail Gateway: the temp mailbox service shares the hub, blob store and
 	// credential services with the primary mailbox; the policy engine consumes an
@@ -311,6 +322,8 @@ func run(rootCtx context.Context) error {
 		LogRepo:      repo,
 		Box:          box,
 		DevicePair:   devicePairSvc,
+		Push:         pushSvc,
+		APITokens:    apitoken.New(repo),
 		Ingress:      ingressReceiver,
 		TenantStore:  repo,
 		Events:       gatewayEvents,
@@ -337,6 +350,15 @@ func run(rootCtx context.Context) error {
 		return server.Shutdown(shutdownCtx)
 	case serveErr := <-errCh:
 		return serveErr
+	}
+}
+
+// teePublisher hands every event to each publisher in turn.
+type teePublisher []ports.Publisher
+
+func (t teePublisher) Publish(event ports.Event) {
+	for _, publisher := range t {
+		publisher.Publish(event)
 	}
 }
 

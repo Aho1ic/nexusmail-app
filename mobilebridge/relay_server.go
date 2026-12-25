@@ -268,7 +268,9 @@ func (s *relayServer) handle(conn net.Conn) {
 		reply(relayStatusNotAllowed)
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, proxyConnectTimeout)
+	// Reaching the server has a time of its own, and the answer must still be writable after it.
+	_ = conn.SetDeadline(time.Time{})
+	ctx, cancel := context.WithTimeout(s.ctx, relayConnectTimeout)
 	upstream, status := s.connect(ctx, request.host, request.port)
 	cancel()
 	if status != relayStatusOK {
@@ -279,7 +281,6 @@ func (s *relayServer) handle(conn net.Conn) {
 		return
 	}
 	reply(relayStatusOK)
-	_ = conn.SetDeadline(time.Time{})
 	s.mu.Lock()
 	if s.ctx.Err() != nil {
 		s.mu.Unlock()

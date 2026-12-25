@@ -16,6 +16,12 @@ import (
 // appended to "Sent" by Message-ID, and returns the config TrashSentCopy dials with and the memory user to inspect.
 func sentCopyServer(t *testing.T, move bool, sent []string, boxes ...*goimap.ListData) (*ConnectConfig, *imapmemserver.User) {
 	t.Helper()
+	return sentCopyServerSearching(t, move, true, sent, boxes...)
+}
+
+// sentCopyServerSearching is sentCopyServer on a server whose header search finds nothing unless headerSearch is set.
+func sentCopyServerSearching(t *testing.T, move, headerSearch bool, sent []string, boxes ...*goimap.ListData) (*ConnectConfig, *imapmemserver.User) {
+	t.Helper()
 	cert := loopbackCertificate(t)
 	backend := imapmemserver.New()
 	user := imapmemserver.NewUser("user", "secret")
@@ -39,7 +45,7 @@ func sentCopyServer(t *testing.T, move bool, sent []string, boxes ...*goimap.Lis
 	}
 	server := imapserver.New(&imapserver.Options{
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
-			return &roleStubSession{Session: backend.NewSession(), declared: declared}, nil, nil
+			return &roleStubSession{Session: backend.NewSession(), declared: declared, noHeaderSearch: !headerSearch}, nil, nil
 		},
 		Caps: caps, InsecureAuth: true,
 	})

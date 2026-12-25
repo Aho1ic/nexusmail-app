@@ -109,10 +109,15 @@ func TestFetchHeadersCarriesRecipientsReplyAndBulk(t *testing.T) {
 		"Message-Id: <reply-1@example.test>\r\n\r\nhello\r\n"
 	news := "From: News <news@example.test>\r\nTo: me@example.test\r\nSubject: Weekly\r\n" +
 		"List-Unsubscribe: <mailto:leave@example.test>\r\nMessage-Id: <n1@example.test>\r\n\r\nbody\r\n"
+	away := "From: Ann <ann@example.test>\r\nTo: me@example.test\r\nSubject: Away\r\nAuto-Submitted: auto-replied\r\n" +
+		"In-Reply-To: <sent-1@nexusmail.local>\r\nMessage-Id: <away-1@example.test>\r\n\r\nback Monday\r\n"
 	if _, err := user.Append("INBOX", bytes.NewReader([]byte(personal)), &goimap.AppendOptions{Flags: []goimap.Flag{goimap.FlagAnswered}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := user.Append("INBOX", bytes.NewReader([]byte(news)), &goimap.AppendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := user.Append("INBOX", bytes.NewReader([]byte(away)), &goimap.AppendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	backend.AddUser(user)
@@ -157,5 +162,21 @@ func TestFetchHeadersCarriesRecipientsReplyAndBulk(t *testing.T) {
 	}
 	if list.IsAnswered || !list.IsBulk || list.InReplyTo != "" {
 		t.Errorf("list answered=%v bulk=%v inReplyTo=%q", list.IsAnswered, list.IsBulk, list.InReplyTo)
+	}
+	if reply.Category != "" || list.Category != "subscription" {
+		t.Errorf("category reply=%q list=%q", reply.Category, list.Category)
+	}
+
+	// An automatic answer says so, and an ordinary one says it is not one rather than nothing.
+	data, err = session.FetchHeadersJSON("INBOX", "[3]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = nil
+	if err := json.Unmarshal([]byte(data), &rows); err != nil || len(rows) != 1 || !rows[0].IsAutoReply {
+		t.Fatalf("automatic reply = %s (%v)", data, err)
+	}
+	if reply.IsAutoReply || list.IsAutoReply || !bytes.Contains([]byte(data), []byte(`"isAutoReply":true`)) {
+		t.Errorf("isAutoReply reply=%v list=%v", reply.IsAutoReply, list.IsAutoReply)
 	}
 }

@@ -29,6 +29,18 @@ public struct GatewayCapabilities: Sendable, Codable, Equatable {
         }
     }
 
+    /// Whether the official service makes new mailboxes now, and the sentence to show when it does not. Mailboxes that
+    /// exist go on receiving, so `Flags.receive` stays true. A gateway that says nothing about it makes them.
+    public struct Maintenance: Sendable, Codable, Equatable {
+        public let acceptNew: Bool
+        public let notice: String?
+
+        public init(acceptNew: Bool, notice: String?) {
+            self.acceptNew = acceptNew
+            self.notice = notice
+        }
+    }
+
     public let instanceId: String
     public let apiVersion: String
     public let deployment: Deployment
@@ -37,10 +49,11 @@ public struct GatewayCapabilities: Sendable, Codable, Equatable {
     public let limitsVersion: Int
     public let serverTimeMs: Int64
     public let purchaseEnabled: Bool
+    public let maintenance: Maintenance?
 
     public init(
         instanceId: String, apiVersion: String, deployment: Deployment, authMethods: [String],
-        capabilities: Flags, limitsVersion: Int, serverTimeMs: Int64, purchaseEnabled: Bool
+        capabilities: Flags, limitsVersion: Int, serverTimeMs: Int64, purchaseEnabled: Bool, maintenance: Maintenance? = nil
     ) {
         self.instanceId = instanceId
         self.apiVersion = apiVersion
@@ -50,6 +63,7 @@ public struct GatewayCapabilities: Sendable, Codable, Equatable {
         self.limitsVersion = limitsVersion
         self.serverTimeMs = serverTimeMs
         self.purchaseEnabled = purchaseEnabled
+        self.maintenance = maintenance
     }
 
     /// Whether DEC-22's 60-second offline read lease is enforced. Only official
@@ -82,6 +96,11 @@ public struct EntitlementLedger: Sendable, Codable, Equatable {
         public let grantId: String
         public let remaining: Int
         public let expiresAt: Int64
+        public init(grantId: String, remaining: Int, expiresAt: Int64) {
+            self.grantId = grantId
+            self.remaining = remaining
+            self.expiresAt = expiresAt
+        }
     }
 
     public let freeQuota: FreeQuota
@@ -94,6 +113,13 @@ public struct EntitlementLedger: Sendable, Codable, Equatable {
         self.subscription = subscription
         self.manualGrants = manualGrants
         self.serverTimeMs = serverTimeMs
+    }
+
+    /// The units left in gifts that could pay for a mailbox when the gateway answered. Expiry is judged by the
+    /// gateway's clock, not the device's; a gift that runs out afterwards is refused by the gateway. An older
+    /// gateway does not report gifts, which counts as none.
+    public var giftsRemaining: Int {
+        (manualGrants ?? []).reduce(0) { $1.expiresAt > serverTimeMs ? $0 + max(0, $1.remaining) : $0 }
     }
 }
 
@@ -275,12 +301,12 @@ public struct GatewayMessageDetail: Sendable, Codable, Equatable, Identifiable {
 
 public protocol GatewayTransport: Sendable {
     func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse)
-    /// A WebSocket task for `request`, carrying this profile's credential. Not resumed.
-    func webSocketTask(for request: URLRequest) async throws -> URLSessionWebSocketTask
+    /// The event socket for `request`, carrying this profile's credential. Not opened.
+    func eventSocket(for request: URLRequest) async throws -> any GatewayEventSocket
 }
 
 extension GatewayTransport {
-    public func webSocketTask(for request: URLRequest) async throws -> URLSessionWebSocketTask {
+    public func eventSocket(for request: URLRequest) async throws -> any GatewayEventSocket {
         throw PlatformError(code: .capabilityNotAllowed, message: String(localized: "此连接不支持实时事件。"))
     }
 }
@@ -290,8 +316,8 @@ extension APIClient: GatewayTransport {
         try await send(request)
     }
 
-    public func webSocketTask(for request: URLRequest) async throws -> URLSessionWebSocketTask {
-        try await authorizedWebSocketTask(for: request)
+    public func eventSocket(for request: URLRequest) async throws -> any GatewayEventSocket {
+        URLSessionEventSocket(task: try await authorizedWebSocketTask(for: request))
     }
 }
 
@@ -363,8 +389,9 @@ public protocol GatewayService: Sendable {
     func deleteMessage(id: String) async throws
     /// The attachment's bytes, as the gateway streams them.
     func attachmentData(messageID: String, attachmentID: String) async throws -> Data
-    /// This owner's realtime events until the connection ends. Ending (or throwing) is normal: the caller
-    /// reconciles over REST and reconnects.
+    /// This owner's realtime events until the connection ends. Returns once the gateway has accepted the connection, so
+    /// a caller can take a return for "following again"; a refused or unreachable one throws. Ending is normal: the
+    /// caller reconnects and reads again what it may have missed.
     func events() async throws -> AsyncThrowingStream<GatewayEvent, Error>
 }
 
@@ -414,7 +441,7 @@ public actor GatewayClient: GatewayService {
         self.encoder = encoder
     }
 
-    /// `GET /events` as a WebSocket. The server pings every 20 seconds and URLSession answers them, so the
+    /// `GET /events` as a WebSocket, returned once it is open. The server pings every 20 seconds and URLSession answers them, so the
     /// connection needs nothing from this side; the client never sends a data frame (the server closes on one).
     public func events() async throws -> AsyncThrowingStream<GatewayEvent, Error> {
         guard var components = URLComponents(
@@ -426,19 +453,14 @@ public actor GatewayClient: GatewayService {
         guard let url = components.url else {
             throw PlatformError(code: .invalidRequest, message: String(localized: "网关地址无效。"))
         }
-        let task = try await transport.webSocketTask(for: URLRequest(url: url))
-        task.resume()
+        let socket = try await transport.eventSocket(for: URLRequest(url: url))
+        try await socket.open()
         return AsyncThrowingStream { continuation in
             let reader = Task {
                 let decoder = JSONDecoder()
                 do {
                     while !Task.isCancelled {
-                        let frame: Data
-                        switch try await task.receive() {
-                        case .string(let text): frame = Data(text.utf8)
-                        case .data(let data): frame = data
-                        @unknown default: continue
-                        }
+                        let frame = try await socket.receive()
                         // A frame this client does not understand is skipped, not fatal: the server may add types.
                         if let event = try? decoder.decode(GatewayEvent.self, from: frame) {
                             continuation.yield(event)
@@ -451,7 +473,7 @@ public actor GatewayClient: GatewayService {
             }
             continuation.onTermination = { _ in
                 reader.cancel()
-                task.cancel(with: .goingAway, reason: nil)
+                socket.close()
             }
         }
     }

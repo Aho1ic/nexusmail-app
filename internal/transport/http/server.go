@@ -17,10 +17,12 @@ import (
 	"nexusmail/internal/provider/oauth"
 	"nexusmail/internal/realtime"
 	accountservice "nexusmail/internal/service/account"
+	apitokenservice "nexusmail/internal/service/apitoken"
 	devicepairservice "nexusmail/internal/service/devicepair"
 	draftservice "nexusmail/internal/service/draft"
 	messageservice "nexusmail/internal/service/message"
 	oauthclientservice "nexusmail/internal/service/oauthclient"
+	pushnotifyservice "nexusmail/internal/service/pushnotify"
 	sessionservice "nexusmail/internal/service/session"
 	"nexusmail/internal/service/tempmail"
 	"nexusmail/internal/transport/gatewayv2"
@@ -62,6 +64,10 @@ type GatewayDeps struct {
 	LogRepo      ports.GatewayLogRepo
 	Box          *cryptobox.Box
 	DevicePair   *devicepairservice.Service
+	// Push and APITokens are the self-hosted server's new-mail notifications and personal API tokens.
+	// Nil leaves their settings endpoints answering 404 and refuses every token.
+	Push      *pushnotifyservice.Service
+	APITokens *apitokenservice.Service
 	// Ingress is the signed v2 ingress receiver. It is nil unless the operator has
 	// configured an inbound secret, which is what keeps an unconfigured deployment
 	// from exposing an unauthenticated delivery endpoint.
@@ -189,6 +195,15 @@ func (s *Server) routes() *gin.Engine {
 	protected.POST("/drafts/:id/send", s.sendDraft)
 	protected.POST("/drafts/:id/retry", s.sendDraft)
 	protected.GET("/ws", s.websocket)
+	protected.GET("/push-targets", s.listPushTargets)
+	protected.POST("/push-targets", s.createPushTarget)
+	protected.PATCH("/push-targets/:id", s.patchPushTarget)
+	protected.DELETE("/push-targets/:id", s.deletePushTarget)
+	protected.POST("/push-targets/:id/test", s.testPushTarget)
+	protected.GET("/api-tokens", s.listAPITokens)
+	protected.POST("/api-tokens", s.createAPIToken)
+	protected.GET("/api-tokens/self", s.apiTokenSelf)
+	protected.DELETE("/api-tokens/:id", s.deleteAPIToken)
 	// The v2 ingress carries its own signature authentication, so it is mounted
 	// outside the session-protected group on purpose: the caller is a service, not
 	// a user, and it must not be able to present a user session.

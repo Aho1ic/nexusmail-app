@@ -476,8 +476,8 @@ func TestParseBoundsADeeplyNestedBomb(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the nested bomb failed the parse: %v", err)
 	}
-	if elapsed >= 2*time.Second {
-		t.Fatalf("Parse took %v on an %d-deep nest, want < 2s", elapsed, depth)
+	if elapsed >= 2*tooSlow {
+		t.Fatalf("Parse took %v on an %d-deep nest, want < %v", elapsed, depth, 2*tooSlow)
 	}
 	if parsed.Text != "visible" {
 		t.Errorf("text = %q, want the sibling that sat above the ceiling", parsed.Text)

@@ -97,6 +97,9 @@ func (c *ControlReportClient) post(ctx context.Context, target, scope string, bo
 // owner connection implements it.
 type UsageCounter interface {
 	CountUsage(ctx context.Context, fromMs, toMs int64) (mailboxCreations, messagesReceived int64, err error)
+	// CountMailboxAccounts is how many accounts ever created a mailbox, as far as the ledger still shows: one
+	// number, never which accounts.
+	CountMailboxAccounts(ctx context.Context) (int64, error)
 }
 
 // UsageSender delivers a usage report; ControlReportClient is the production one.
@@ -114,7 +117,13 @@ type UsageReporter struct {
 	sender  UsageSender
 	nodeID  string
 	now     func() time.Time
+	// probe is where the inbound self-test's arrival is read from, nil when this node has no self-test.
+	probe InboundProbeStore
 }
+
+// WithInboundProbe adds the inbound self-test's last arrival to every report. Without it the report says nothing
+// about one, which the control plane reads as "not measured".
+func (r *UsageReporter) WithInboundProbe(store InboundProbeStore) { r.probe = store }
 
 // NewUsageReporter builds the reporter.
 func NewUsageReporter(counter UsageCounter, sender UsageSender, nodeID string, now func() time.Time) (*UsageReporter, error) {
@@ -146,6 +155,18 @@ func (r *UsageReporter) ReportOnce(ctx context.Context) error {
 		report.Days = append(report.Days, internalapi.UsageDay{
 			Day: day.Format("2006-01-02"), MailboxCreations: creations, MessagesReceived: received,
 		})
+	}
+	accounts, err := r.counter.CountMailboxAccounts(ctx)
+	if err != nil {
+		return fmt.Errorf("count the accounts with a mailbox: %w", err)
+	}
+	report.MailboxAccounts = &accounts
+	if r.probe != nil {
+		arrivedAtMs, err := r.probe.InboundProbeAt(ctx)
+		if err != nil {
+			return fmt.Errorf("read the inbound self-test's arrival: %w", err)
+		}
+		report.InboundProbeAtMs = &arrivedAtMs
 	}
 	return r.sender.ReportUsage(ctx, report)
 }

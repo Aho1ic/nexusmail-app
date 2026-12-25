@@ -92,11 +92,13 @@ public actor GraphMailSession: MailEngineSession {
     private static let folderSelect = "$select=id,displayName,parentFolderId,childFolderCount"
 
     /// Every folder, by its path. Only the inbox has to be there: a subfolder Graph will not list, or a standard
-    /// folder it will not name (refused, throttled), is left out rather than keeping the mailbox from opening.
+    /// folder it will not name (refused, throttled), is left out rather than keeping the mailbox from opening; the
+    /// list then says it is partial.
     public func listFolders() async throws -> [FolderDTO] {
         var raw: [Folder] = []
         var pending: [(path: String, top: Bool)] = [("/me/mailFolders?$top=250&\(Self.folderSelect)", true)]
         var seen = Set<String>()
+        var partial = false
         while !pending.isEmpty, raw.count < 1000 {
             let (path, top) = pending.removeFirst()
             var next: String? = path
@@ -112,9 +114,11 @@ public actor GraphMailSession: MailEngineSession {
                     next = decoded.nextLink
                 }
             } catch where !top && !closed && error is PlatformError {
+                partial = true
                 continue
             }
         }
+        if !pending.isEmpty { partial = true }
         // The standard folders by their well-known names, in one batch; a mailbox without one answers 404. A batch
         // Graph refuses or throttles as a whole only costs the roles: the inbox is asked for on its own below.
         let answers: [Answer]
@@ -154,7 +158,8 @@ public actor GraphMailSession: MailEngineSession {
             // Two folders of one name: the first keeps it, as a name is how the app finds a folder.
             guard index[path] == nil else { continue }
             index[path] = GraphFolder(id: folder.id, name: path, role: role)
-            folders.append(FolderDTO(name: path, delimiter: "/", attributes: role.hasPrefix("\\") ? [role] : []))
+            let mark = role == "inbox" && partial ? [FolderDTO.partialList] : []
+            folders.append(FolderDTO(name: path, delimiter: "/", attributes: role.hasPrefix("\\") ? [role] : mark))
         }
         folderIndex = index
         return folders
@@ -304,6 +309,32 @@ public actor GraphMailSession: MailEngineSession {
         return try headers(found, folder: folder.id, placement: .found)
     }
 
+    public func find(folder name: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO] {
+        guard !messageID.isEmpty else { return [] }
+        let folder = try await checked(name, uidvalidity)
+        let filter = "internetMessageId eq '\(messageID.replacingOccurrences(of: "'", with: "''"))'"
+        let found = try await collect(
+            "/me/mailFolders/\(Self.escape(folder.id))/messages?$filter=\(Self.escapeQuery(filter))"
+                + "&$top=10&$select=\(Self.select)",
+            limit: 10
+        )
+        return try headers(found, folder: folder.id, placement: .found)
+    }
+
+    /// Which of these Message-IDs the mailbox has, in whatever folder.
+    public func known(messageIDs: [String]) async throws -> Set<String> {
+        let answers = try await batch(messageIDs.map { id in
+            let filter = Self.escapeQuery("internetMessageId eq '\(id.replacingOccurrences(of: "'", with: "''"))'")
+            return (method: "GET", url: "/me/messages?$filter=\(filter)&$top=1&$select=id", body: nil)
+        })
+        var known = Set<String>()
+        for (id, answer) in zip(messageIDs, answers) {
+            guard answer.status == 200 else { throw PlatformError(code: .capacityUnavailable, message: "graph: status=\(answer.status) looking for mail") }
+            if let found = answer.body?["value"] as? [Any], !found.isEmpty { known.insert(id) }
+        }
+        return known
+    }
+
     public func flaggedHeaders(folder name: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
         guard limit > 0 else { return [] }
         let folder = try await checked(name, uidvalidity)
@@ -405,6 +436,14 @@ public actor GraphMailSession: MailEngineSession {
         } catch {
             throw PlatformError(code: .unknown, message: "The mail bridge returned an unexpected payload")
         }
+    }
+
+    public func saveRawMessage(folder: String, uid: UInt32, uidvalidity: UInt32, to destination: URL) async throws -> Int64 {
+        guard destination.isFileURL else { throw PlatformError(code: .invalidRequest, message: "Invalid message request") }
+        let raw = try await mime(folder: try await checked(folder, uidvalidity), uid: uid)
+        guard !closed else { throw Self.closedError }
+        try MailRawFile.write(raw, to: destination)
+        return Int64(raw.count)
     }
 
     /// The message's MIME document; the last one read is kept, since opening a message and then its attachment

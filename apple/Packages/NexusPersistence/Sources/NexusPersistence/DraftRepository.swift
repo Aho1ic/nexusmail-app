@@ -22,6 +22,8 @@ public struct DraftEntity: Sendable, Hashable, Identifiable {
     public var bodyRich: String
     /// The alias the draft is sent from; empty for the mailbox's own address.
     public var fromAddress: String
+    /// A reply to a meeting invitation: the iCalendar REPLY sent beside the text; empty for any other mail.
+    public var calendarReply: String
 
     public init(
         id: DraftID = DraftID(),
@@ -41,7 +43,8 @@ public struct DraftEntity: Sendable, Hashable, Identifiable {
         outgoingMessageId: String? = nil,
         sentArchiveFailed: Bool = false,
         bodyRich: String = "",
-        fromAddress: String = ""
+        fromAddress: String = "",
+        calendarReply: String = ""
     ) {
         self.id = id
         self.profileId = profileId
@@ -61,6 +64,7 @@ public struct DraftEntity: Sendable, Hashable, Identifiable {
         self.sentArchiveFailed = sentArchiveFailed
         self.bodyRich = bodyRich
         self.fromAddress = fromAddress
+        self.calendarReply = calendarReply
     }
 }
 
@@ -84,9 +88,9 @@ public final class DraftRepository: Sendable {
             INSERT INTO drafts (
                 id, profile_id, account_id, revision, base_revision, state, to_recipients, subject, body_text, updated_at_ms,
                 cc_recipients, bcc_recipients, in_reply_to, references_json, outgoing_message_id, sent_archive_failed, body_rich,
-                from_address
+                from_address, calendar_reply
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 account_id = excluded.account_id,
                 revision = drafts.revision + 1,
@@ -103,7 +107,8 @@ public final class DraftRepository: Sendable {
                 outgoing_message_id = excluded.outgoing_message_id,
                 sent_archive_failed = excluded.sent_archive_failed,
                 body_rich = excluded.body_rich,
-                from_address = excluded.from_address
+                from_address = excluded.from_address,
+                calendar_reply = excluded.calendar_reply
             WHERE drafts.profile_id = excluded.profile_id AND drafts.revision = excluded.revision
             RETURNING id;
         """
@@ -127,7 +132,8 @@ public final class DraftRepository: Sendable {
                 draft.outgoingMessageId,
                 Int64(draft.sentArchiveFailed ? 1 : 0),
                 draft.bodyRich,
-                draft.fromAddress
+                draft.fromAddress,
+                draft.calendarReply
             ]
         )
         guard !rows.isEmpty else { throw revisionConflict() }
@@ -296,7 +302,8 @@ public final class DraftRepository: Sendable {
             outgoingMessageId: outgoingMessageId.isEmpty ? nil : outgoingMessageId,
             sentArchiveFailed: sentArchiveFailed == 1,
             bodyRich: row["body_rich"] as? String ?? "",
-            fromAddress: row["from_address"] as? String ?? ""
+            fromAddress: row["from_address"] as? String ?? "",
+            calendarReply: row["calendar_reply"] as? String ?? ""
         )
     }
 

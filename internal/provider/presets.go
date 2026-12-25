@@ -41,6 +41,10 @@ type Preset struct {
 	// authorization code or app password).
 	AuthType        string
 	ServerSavesSent bool
+	// AuthservIDs are the authserv-ids this provider writes its own Authentication-Results under: an exact name, or
+	// one starting with "." for any name below it. Only a provider that always writes its results is listed; for
+	// one that may write none, the topmost result could be the sender's (mail.ReceiverSenderAuth).
+	AuthservIDs []string
 }
 
 // AcceptsPassword reports whether the provider takes an authorization code or app password at all, which is what
@@ -66,6 +70,7 @@ type presetEntry struct {
 	SMTP            presetServer `json:"smtp"`
 	Auth            []string     `json:"auth"`
 	ServerSavesSent bool         `json:"serverSavesSent"`
+	AuthservIDs     []string     `json:"authservIDs,omitempty"`
 	Note            string       `json:"note"`
 }
 
@@ -120,6 +125,12 @@ func loadPresets(data []byte) ([]presetEntry, map[domain.Provider]Preset, error)
 			}
 			seenDomains[name] = entry.ID
 		}
+		for _, id := range entry.AuthservIDs {
+			name := strings.TrimPrefix(id, ".")
+			if id != strings.ToLower(id) || !strings.Contains(name, ".") || strings.ContainsAny(id, " ;=*") {
+				return nil, nil, fmt.Errorf("provider %q has a malformed authserv-id %q", entry.ID, id)
+			}
+		}
 		authType := "password"
 		if entry.Auth[0] == AuthOAuth2 {
 			authType = "oauth2"
@@ -129,6 +140,7 @@ func loadPresets(data []byte) ([]presetEntry, map[domain.Provider]Preset, error)
 			IMAPHost: entry.IMAP.Host, IMAPPort: entry.IMAP.Port, IMAPTLSMode: serverTLSMode(entry.IMAP.TLS),
 			SMTPHost: entry.SMTP.Host, SMTPPort: entry.SMTP.Port, SMTPTLSMode: serverTLSMode(entry.SMTP.TLS),
 			AuthMethods: slices.Clone(entry.Auth), AuthType: authType, ServerSavesSent: entry.ServerSavesSent,
+			AuthservIDs: slices.Clone(entry.AuthservIDs),
 		}
 	}
 	return file.Providers, loaded, nil
@@ -140,4 +152,16 @@ func serverTLSMode(mode string) string {
 		return "implicit"
 	}
 	return mode
+}
+
+// ReceiverAuthservIDs returns the authserv-ids of the provider whose IMAP server is imapHost, or none when the host
+// is not a preset's or the provider is not known to write its own Authentication-Results.
+func ReceiverAuthservIDs(imapHost string) []string {
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(imapHost)), ".")
+	for _, preset := range presets {
+		if host != "" && preset.IMAPHost == host {
+			return slices.Clone(preset.AuthservIDs)
+		}
+	}
+	return nil
 }

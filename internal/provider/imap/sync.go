@@ -2,8 +2,12 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"nexusmail/internal/domain"
@@ -37,6 +41,9 @@ import (
 // not persisted and a caller that needs them — ensureArchiveMailbox looks for
 // exactly these \Noselect containers to nest an archive under — would otherwise
 // have to LIST a second time.
+//
+// A stored mailbox the provider no longer has is removed at the end; see
+// dropMissingMailboxes.
 func (s *Supervisor) refreshMailboxCatalog(ctx context.Context, rt *runtime, client *imapclient.Client) ([]*goimap.ListData, error) {
 	items, err := client.List("", "*", nil).Collect()
 	if err != nil {
@@ -62,7 +69,55 @@ func (s *Supervisor) refreshMailboxCatalog(ctx context.Context, rt *runtime, cli
 			return nil, err
 		}
 	}
+	s.dropMissingMailboxes(ctx, rt, client, items)
 	return items, nil
+}
+
+// dropMissingMailboxes removes stored mailboxes that were deleted or renamed at
+// the provider. Kept, such a folder failed its SELECT on every pass, stayed in the
+// sidebar, and stayed the target of its role: archiving went on naming a folder
+// that did not exist instead of creating one.
+//
+// Removing a mailbox removes its mail here, so an absence from LIST is not enough:
+// a LIST can be incomplete. The provider also has to refuse a STATUS on that very
+// name as nonexistent. Anything else — a throttle, a dropped connection, a folder
+// that is merely locked — leaves the row for the next pass.
+func (s *Supervisor) dropMissingMailboxes(ctx context.Context, rt *runtime, client *imapclient.Client, items []*goimap.ListData) {
+	listed := make(map[string]bool, len(items))
+	hasInbox := false
+	for _, item := range items {
+		// A name kept only for its subfolders is no mailbox any more.
+		if !isNoselect(item) {
+			listed[item.Mailbox] = true
+		}
+		hasInbox = hasInbox || strings.EqualFold(item.Mailbox, "INBOX")
+	}
+	if !hasInbox {
+		return
+	}
+	stored, err := s.repo.ListMailboxes(ctx, rt.account.ID)
+	if err != nil {
+		slog.Warn("list stored mailboxes failed", "account_id", rt.account.ID, "error", err)
+		return
+	}
+	for _, mailbox := range stored {
+		if mailbox.Role == "inbox" || listed[mailbox.RemoteName] {
+			continue
+		}
+		if _, err := client.Status(mailbox.RemoteName, &goimap.StatusOptions{UIDValidity: true}).Wait(); !isMissingMailbox(err) {
+			continue
+		}
+		if err := s.repo.DeleteMailbox(ctx, mailbox.ID); err != nil {
+			slog.Warn("remove missing mailbox failed", "account_id", rt.account.ID, "mailbox_id", mailbox.ID, "error", err)
+			continue
+		}
+		s.lastReconcile.Delete(mailbox.ID)
+		s.forgetFetchTrouble(mailbox.ID, math.MaxUint32)
+		slog.Info("removed a mailbox the provider no longer has", "account_id", rt.account.ID, "mailbox_id", mailbox.ID)
+		s.events.Publish(ports.Event{Type: "MESSAGE_UPDATED", Data: map[string]any{
+			"bulk": true, "account_id": rt.account.ID, "mailbox_id": mailbox.ID, "mailbox_removed": true,
+		}})
+	}
 }
 
 // syncAllMailboxes iterates the catalog and runs syncMailbox on each non-lazy
@@ -87,7 +142,7 @@ func (s *Supervisor) syncAllMailboxes(ctx context.Context, rt *runtime, client *
 		if mailbox.Role != "inbox" && s.mailboxQuiet(client, mailbox) {
 			continue
 		}
-		if err := s.syncMailbox(ctx, client, mailbox, false); err != nil {
+		if err := s.syncFolder(ctx, client, mailbox); err != nil {
 			return fmt.Errorf("sync %s: %w", mailbox.RemoteName, err)
 		}
 		// A full sync can span minutes on large accounts. Serve queued inbox
@@ -96,6 +151,21 @@ func (s *Supervisor) syncAllMailboxes(ctx context.Context, rt *runtime, client *
 			return err
 		}
 	}
+	return nil
+}
+
+// syncFolder syncs one mailbox for a caller that has other mail to look after. A
+// folder other than the inbox that the server refuses is logged and passed over:
+// ending the pass there kept the whole account in backoff, without bodies and
+// without user actions, for as long as that one folder was refused. Everything that
+// is not an answer about this folder — a lost connection, a throttle, a rejected
+// credential, a database error — still ends the pass.
+func (s *Supervisor) syncFolder(ctx context.Context, client *imapclient.Client, mailbox domain.Mailbox) error {
+	err := s.syncMailbox(ctx, client, mailbox, false)
+	if err == nil || mailbox.Role == "inbox" || !isCommandRefused(err) {
+		return err
+	}
+	slog.Warn("mailbox refused by the server, skipped", "account_id", mailbox.AccountID, "mailbox_id", mailbox.ID, "error", err)
 	return nil
 }
 
@@ -144,19 +214,24 @@ func (s *Supervisor) drainPending(ctx context.Context, rt *runtime, client *imap
 // carries bare ids, so a crossed or stale request is a mistake to ignore, not a
 // failure of this connection. Servicing it would SELECT another account's mailbox on
 // this account's connection. A lookup or sync failure does propagate, because the
-// caller rebuilds the connection on one.
+// caller rebuilds the connection on one; a folder the server refuses is not one,
+// see syncFolder.
 func (s *Supervisor) servicePending(ctx context.Context, rt *runtime, client *imapclient.Client, mailboxID int64) error {
 	if mailboxID == 0 {
 		return s.syncRole(ctx, client, rt.account.ID, "inbox", false)
 	}
 	mailbox, err := s.repo.GetMailbox(ctx, mailboxID)
+	if errors.Is(err, ports.ErrNotFound) {
+		// Asked for while the folder was open, and removed since (dropMissingMailboxes).
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	if mailbox.AccountID != rt.account.ID {
 		return nil
 	}
-	return s.syncMailbox(ctx, client, mailbox, false)
+	return s.syncFolder(ctx, client, mailbox)
 }
 
 func (s *Supervisor) syncRole(ctx context.Context, client *imapclient.Client, accountID int64, role string, skipReconcile bool) error {
@@ -273,45 +348,52 @@ func (s *Supervisor) syncMailbox(ctx context.Context, client *imapclient.Client,
 	} else if mailbox.UIDValidity != 0 && mailbox.LastUID == 0 && mailbox.LastSyncAt == nil {
 		rebuilt = true
 	}
+	// A mailbox whose earlier passes found nothing to import has no last UID, but
+	// it does know where new mail starts. Asked by date again, it never found older
+	// mail that was moved in since: a move keeps the date.
+	byUID := rebuilt
+	if !rebuilt && mailbox.LastUID == 0 && mailbox.LastSyncAt != nil && mailbox.UIDNext != nil && *mailbox.UIDNext > 0 {
+		mailbox.LastUID = *mailbox.UIDNext - 1
+		byUID = true
+	}
 	// existing is mail the user already had: everything a first import or a
 	// rebuild ingests. flushPending announces it quietly, in one event per chunk.
 	existing := rebuilt || mailbox.LastSyncAt == nil
 	mailbox.UIDValidity = selected.UIDValidity
-	uids, err := searchNewUIDs(client, mailbox.LastUID, selected.UIDNext, rebuilt)
+	uids, err := searchNewUIDs(client, mailbox.LastUID, selected.UIDNext, byUID)
 	if err != nil {
 		return err
 	}
 	lastUID := mailbox.LastUID
+	if len(uids) == 0 && lastUID == 0 && selected.UIDNext > 0 {
+		// Nothing to import: what arrives from here on has a UID of UIDNEXT or
+		// above, whatever its date. Not done when mail was found, because a UID the
+		// date search left out may still belong to the next pass.
+		lastUID = uint32(selected.UIDNext) - 1
+	}
+	// held is the lowest UID this pass could not read and will ask for again. The
+	// cursor stops below it; what lies above is stored now all the same.
+	var held uint32
 	// pending collects a chunk of built messages so the flush at the end of the
 	// chunk can write them under one writeMu + one transaction. Without this
 	// batching, a 100-message syncMailbox pass would pay 100 commits.
 	var pending []pendingMessage
 	for start := 0; start < len(uids); start += 100 {
 		end := min(start+100, len(uids))
-		// The header section stands in for ENVELOPE: a server that mis-quotes
-		// one envelope breaks the parser and the connection with it, and the same
-		// message then failed every pass. fillEnvelopes rebuilds the envelope.
-		fetchOptions := &goimap.FetchOptions{
-			UID: true, Flags: true, InternalDate: true, RFC822Size: true,
-			BodyStructure: &goimap.FetchItemBodyStructure{Extended: true},
-			BodySection:   []*goimap.FetchItemBodySection{envelopeSection},
-		}
-		messages, err := client.Fetch(goimap.UIDSetNum(uids[start:end]...), fetchOptions).Collect()
+		messages, unread, err := s.fetchNewMessages(client, mailbox, uids[start:end])
 		if err != nil {
 			return fmt.Errorf("fetch envelopes: %w", err)
 		}
-		fillEnvelopes(messages)
+		if len(unread) > 0 && held == 0 {
+			held = uint32(slices.Min(unread))
+		}
+		lastUID = max(lastUID, uint32(slices.Max(uids[start:end])))
 		for _, fetched := range messages {
 			// Drafts are not messages: they land in the draft table via their own
-			// importer and never join the pending batch. The cursor advances either
-			// way, which is why this runs before the lastUID update rather than
-			// carrying its own.
+			// importer and never join the pending batch.
 			if mailbox.Role == "drafts" {
 				if err := s.importRemoteDraft(ctx, client, mailbox, fetched); err != nil {
 					return err
-				}
-				if uint32(fetched.UID) > lastUID {
-					lastUID = uint32(fetched.UID)
 				}
 				continue
 			}
@@ -319,14 +401,8 @@ func (s *Supervisor) syncMailbox(ctx context.Context, client *imapclient.Client,
 			// whole chunk to the store at once. The previous shape paid one
 			// writeMu and one commit per message; a 100-message sync paid 100
 			// commits, and WAL fsync is the dominant cost on the new-mail path.
-			input, attachments, err := s.buildFetchedMessage(mailbox, fetched)
-			if err != nil {
-				return err
-			}
+			input, attachments := s.buildFetchedMessage(mailbox, fetched)
 			pending = append(pending, pendingMessage{input: input, attachments: attachments, fetched: fetched, uid: uint32(fetched.UID)})
-			if uint32(fetched.UID) > lastUID {
-				lastUID = uint32(fetched.UID)
-			}
 		}
 		if len(pending) > 0 {
 			if err := s.flushPending(ctx, mailbox, pending, existing); err != nil {
@@ -338,7 +414,10 @@ func (s *Supervisor) syncMailbox(ctx context.Context, client *imapclient.Client,
 	// Appending new UIDs is only half of sync: flags set elsewhere and messages
 	// deleted elsewhere are invisible to the pass above. Skip this on the 5s
 	// inbox probe — see the skipReconcile comment on syncMailbox.
-	if !skipReconcile {
+	//
+	// Drafts wait while one of them could not be read: it may be the copy that
+	// replaced one now missing, and that draft is not gone.
+	if !skipReconcile && (held == 0 || mailbox.Role != "drafts") {
 		if err := s.reconcileMailbox(ctx, client, mailbox, selected); err != nil {
 			// Reconciliation is a repair pass, not the ingest path. Failing the mailbox
 			// here would also discard the new mail just stored and stop the cursor from
@@ -348,7 +427,19 @@ func (s *Supervisor) syncMailbox(ctx context.Context, client *imapclient.Client,
 	}
 	uidNext := uint32(selected.UIDNext)
 	highest := selected.HighestModSeq
-	return s.repo.UpdateMailboxCursor(ctx, mailbox.ID, selected.UIDValidity, lastUID, &uidNext, &highest)
+	if held != 0 {
+		lastUID = held - 1
+		if lastUID == 0 {
+			// A zero cursor is resumed from the stored UIDNEXT, which must not be
+			// past the message still being waited for.
+			uidNext = held
+		}
+	}
+	if err := s.repo.UpdateMailboxCursor(ctx, mailbox.ID, selected.UIDValidity, lastUID, &uidNext, &highest); err != nil {
+		return err
+	}
+	s.forgetFetchTrouble(mailbox.ID, lastUID)
+	return nil
 }
 
 // searchNewUIDs asks which UIDs this pass has to fetch. A mailbox with no cursor
@@ -356,16 +447,17 @@ func (s *Supervisor) syncMailbox(ctx context.Context, client *imapclient.Client,
 // cursor asks only for the range above it, and asks nothing at all when
 // incrementalUIDRange reports the range is empty.
 //
-// rebuilt makes a reset mailbox take the cursor path from UID 1 instead of the
-// 30-day seed. The window exists so adding an account does not import years of
-// mail at once; on a UIDVALIDITY change it would instead lose mail. QQ and 163
-// renumber a mailbox whenever the server rebuilds its index, and ResetMailbox has
-// by then deleted every local row for it — so anything the window excludes is gone
-// from this app while still sitting on the provider, and no later pass asks again:
-// the cursor advances past it on this very sync.
-func searchNewUIDs(client *imapclient.Client, lastUID uint32, uidNext goimap.UID, rebuilt bool) ([]goimap.UID, error) {
+// byUID makes a zero cursor mean "from UID 1" instead of the 30-day seed: for a
+// mailbox that was empty when it was first synced, and for one that was reset. The
+// window exists so adding an account does not import years of mail at once; on a
+// UIDVALIDITY change it would instead lose mail. QQ and 163 renumber a mailbox whenever
+// the server rebuilds its index, and ResetMailbox has by then deleted every local row
+// for it — so anything the window excludes is gone from this app while still sitting on
+// the provider, and no later pass asks again: the cursor advances past it on this very
+// sync.
+func searchNewUIDs(client *imapclient.Client, lastUID uint32, uidNext goimap.UID, byUID bool) ([]goimap.UID, error) {
 	criteria := &goimap.SearchCriteria{}
-	if lastUID == 0 && !rebuilt {
+	if lastUID == 0 && !byUID {
 		criteria.Since = time.Now().AddDate(0, 0, -30)
 	} else {
 		set, search := incrementalUIDRange(lastUID, uidNext)

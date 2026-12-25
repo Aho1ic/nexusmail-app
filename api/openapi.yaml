@@ -1,0 +1,1935 @@
+openapi: 3.1.0
+info:
+  title: NexusMail API
+  version: 0.1.0
+  description: >
+    Single-user unified mail gateway. Browser clients use a session cookie and CSRF token; external clients use
+    X-API-Key, or a personal API token (`Authorization: Bearer nmat_…`) that reaches only the operations its scopes
+    list: each operation a token may call says which scope it needs in `x-token-scope`, and every other operation
+    answers a token 403 token_route_forbidden. A session cookie is refused three distinct ways: 401 unauthorized when the session does not exist or
+    has expired, 403 csrf_mismatch when the session is live but a write carries another CSRF token (or none), and
+    503 session_check_failed when the session store could not answer.
+servers:
+  - url: /
+security:
+  - apiKey: []
+  - sessionCookie: []
+  - apiToken: []
+paths:
+  /api/v1/auth/session:
+    post:
+      security: []
+      summary: Exchange the deployment API key for a browser session
+      description: >-
+        The request body is limited to 4 KiB before it is decoded, for a declared Content-Length and a chunked body
+        alike; larger bodies answer 413 payload_too_large. Session token and CSRF hashes are keyed to the API key in
+        effect, so rotating NEXUSMAIL_API_KEY ends every session created before the rotation.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [api_key]
+              properties:
+                api_key: { type: string, minLength: 32 }
+      responses:
+        '201':
+          description: Session created
+          headers:
+            Set-Cookie: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  csrf_token: { type: string }
+                  expires_at:
+                    type: integer
+                    format: int64
+                    description: >-
+                      The session's absolute cap, which the cookie's Expires also carries. The idle deadline is
+                      earlier and slides on every request; a session idle past it answers 401 before this time.
+        '401': { $ref: '#/components/responses/Error' }
+        '400': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: End the browser session
+      description: >-
+        204 only once the server has deleted the session; the cookie is then cleared. If the delete fails the answer
+        is 503 session_revoke_failed and the cookie is left in place, so the client can retry the revocation; the
+        session stays valid until it is revoked or expires.
+      responses:
+        '204': { description: Session deleted }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/accounts:
+    get:
+      x-token-scope: mail.read
+      summary: List accounts and connection health
+      responses:
+        '200':
+          description: Account list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Account' } }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Add a password account or begin an OAuth flow
+      description: >-
+        A password provider is created inline and answers 201. An oauth2 provider
+        answers 202 with the consent URL instead, and needs a client for that
+        provider first: with none stored through
+        `PUT /api/v1/oauth/clients/{provider}` and none in the environment the
+        call is 400 `oauth_not_configured`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AccountInput' }
+      responses:
+        '201':
+          description: Password account created
+          content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } }
+        '202':
+          description: OAuth authorization required
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { authorization_url: { type: string, format: uri } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/oauth/{provider}/authorize:
+    post:
+      summary: Start an OAuth flow and return the consent URL to the caller
+      description: >-
+        Same authorization URL the accounts endpoint hands back in 202, except the
+        state is returned with it, so a caller whose callback is unreachable can
+        finish through `POST /api/v1/oauth/{provider}/code` instead of waiting for
+        the redirect. 400 `oauth_not_configured` means no client is stored for the
+        provider and its environment variables are empty too.
+      parameters: [ { $ref: '#/components/parameters/Provider' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: { type: string }
+      responses:
+        '200':
+          description: Consent URL and the state that pairs with it
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorization_url, state, redirect_uri]
+                properties:
+                  authorization_url: { type: string, format: uri }
+                  state: { type: string, description: Opaque single-use value to send back with the pasted code }
+                  redirect_uri: { type: string, format: uri }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/oauth/{provider}/callback:
+    get:
+      security: []
+      summary: Complete Google or Microsoft OAuth authorization
+      description: >
+        Always redirects to the SPA, never returns a body: the browser that lands
+        here is the consent popup the client is waiting on, and it reads the outcome
+        from the query string before closing itself. Success redirects to
+        `/?oauth=success`. Every failure redirects to `/?oauth=error&reason=<cause>`,
+        where the cause is the provider's own error code, `exchange_failed` when the
+        state is unknown or expired or the code exchange fails, or
+        `account_rejected` when the address is already connected.
+      parameters:
+        - { $ref: '#/components/parameters/Provider' }
+        - { in: query, name: state, required: true, schema: { type: string } }
+        - { in: query, name: code, required: true, schema: { type: string } }
+      responses:
+        '302': { description: Redirect to the SPA carrying the outcome }
+  /api/v1/oauth/{provider}/code:
+    post:
+      summary: Complete an OAuth flow from a manually pasted authorization code
+      description: >-
+        Escape hatch for deployments where the callback cannot reach the server:
+        the user copies the address bar of the failed redirect and pastes it here.
+        `code` takes either the bare authorization code or the whole redirect URL,
+        whose query string is parsed server-side. `state` comes from the authorize
+        call and is single-use — an expired state, a rejected code or a failed
+        exchange all consume it and answer 400, so the client must call authorize
+        again for a fresh one. 409 means the address is already connected.
+      parameters: [ { $ref: '#/components/parameters/Provider' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state, code]
+              properties:
+                state: { type: string, description: State returned by the authorize call }
+                code: { type: string, description: Bare authorization code or the full redirect URL carrying it }
+      responses:
+        '201':
+          description: Account connected
+          content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/oauth/clients:
+    get:
+      summary: List the OAuth client configuration status of every provider
+      description: >-
+        One entry per OAuth provider in a fixed order. `source` says where the
+        credentials in effect come from: a client stored through this API wins over
+        the environment variables named in the entry.
+      responses:
+        '200':
+          description: Client status per provider
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/OAuthClientStatus' } }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/oauth/clients/{provider}:
+    put:
+      summary: Store the OAuth client of a provider
+      description: >-
+        The secret is encrypted with the master key before it is written and is
+        never read back. Takes effect immediately and overrides the provider's
+        environment variables until it is deleted.
+      parameters: [ { $ref: '#/components/parameters/Provider' } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/OAuthClientInput' } } }
+      responses:
+        '200':
+          description: Stored client status
+          content: { application/json: { schema: { $ref: '#/components/schemas/OAuthClientStatus' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete the stored OAuth client and fall back to the environment
+      description: >-
+        Idempotent. Afterwards the provider reads its environment variables again
+        and reports source none when those are empty too.
+      parameters: [ { $ref: '#/components/parameters/Provider' } ]
+      responses:
+        '204': { description: Stored client deleted }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/accounts/{id}:
+    delete:
+      summary: Disconnect an account and delete its local mail
+      description: >-
+        Stops the account's IMAP sync loops and closes its connections first, then
+        deletes the account row. Everything stored locally for it — mailboxes,
+        messages, attachments and drafts — is removed with it, so this is not a
+        pause: reconnecting the same address resyncs from the provider. Mail on the
+        provider is never touched.
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '204': { description: Account disconnected and its local data deleted }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/accounts/{id}/mailboxes:
+    get:
+      x-token-scope: mail.read
+      summary: List account mailboxes
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: Mailboxes
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Mailbox' } }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/messages:
+    get:
+      x-token-scope: mail.read
+      summary: Query the unified message feed
+      parameters:
+        - { in: query, name: account_id, schema: { type: integer, format: int64 } }
+        - { in: query, name: mailbox_id, schema: { type: integer, format: int64 } }
+        - { in: query, name: folder, schema: { type: string } }
+        - { in: query, name: is_read, schema: { type: boolean } }
+        - { in: query, name: is_starred, description: Only starred (favourited) messages; the starred view spans every account and folder, schema: { type: boolean } }
+        - { in: query, name: has_attachments, description: Only mail with (true) or without (false) attachments; a scope like is_starred, so unread_total honours it, schema: { type: boolean } }
+        - { in: query, name: sender, description: Narrow to one sender mailbox address (case-insensitive substring match on from_json/sender); used by the sender-stack pane, schema: { type: string } }
+        - { in: query, name: query, schema: { type: string } }
+        - { in: query, name: cursor, schema: { type: string } }
+        - in: query
+          name: limit
+          description: >-
+            Page size. Absent, non-numeric or below 1 falls back to 20; anything
+            above 100 is clamped to 100 rather than rejected.
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: Keyset page
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, unread_total]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/MessageSummary' } }
+                  next_cursor: { type: string }
+                  unread_total:
+                    type: integer
+                    description: >-
+                      Unread incoming messages in the whole view, not just on this
+                      page. Independent of cursor and limit, so it is the count to
+                      show in a badge; items alone cannot produce it.
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/messages/mark-read:
+    post:
+      x-token-scope: mail.organize
+      summary: Mark every unread message in the current view as read
+      description: >-
+        The view is described with the same account_id/mailbox_id/folder/query
+        parameters as the feed, so an active search narrows this call the same way
+        it narrows the list. \Seen is set on the provider first and only the
+        messages it accepted are written locally, so one bounded pass is applied
+        at most; capped reports that more unread mail remains than a single call
+        may touch.
+      parameters:
+        - { in: query, name: account_id, schema: { type: integer, format: int64 } }
+        - { in: query, name: mailbox_id, schema: { type: integer, format: int64 } }
+        - { in: query, name: folder, schema: { type: string } }
+        - { in: query, name: is_starred, schema: { type: boolean } }
+        - { in: query, name: has_attachments, schema: { type: boolean } }
+        - { in: query, name: query, description: Same full-text term as the feed; restricts the pass to the matching messages, schema: { type: string } }
+        - { in: query, name: sender, description: Same sender filter as the feed, schema: { type: string } }
+      responses:
+        '200':
+          description: Number of messages marked read
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  updated: { type: integer }
+                  capped: { type: boolean, description: More unread mail remains; call again to continue }
+                  partial: { type: boolean, description: Some accounts failed; the reported messages were still applied }
+        '400': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/messages/{id}:
+    get:
+      x-token-scope: mail.read
+      summary: Read a message; queues body retrieval when necessary
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200': { $ref: '#/components/responses/MessageDetail' }
+        '202': { $ref: '#/components/responses/MessageDetail' }
+        '404': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+    patch:
+      x-token-scope: mail.organize
+      summary: Change read/starred state, or move the message on the provider
+      description: >-
+        At least one field must be present; an empty body is 400. archive, junk,
+        trash and mailbox_id each move the message and are mutually exclusive;
+        naming two is 400. trash and mailbox_id are also 400 on an outgoing row
+        (a local sent copy has nothing on the provider to move).
+        The provider is updated before the local row, so a provider failure leaves
+        both unchanged and answers 503 (offline account, or no reachable archive
+        mailbox). 404 covers an unknown id and an archive whose message has no
+        mapping in the mailbox it is being moved out of. Outgoing rows have no
+        mapping by design and are patched locally without contacting the provider.
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                is_read: { type: boolean }
+                is_starred: { type: boolean }
+                archive: { type: boolean }
+                junk: { type: boolean, description: Move the message to the account's junk/spam mailbox }
+                trash: { type: boolean, description: "Move the message to the account's trash mailbox, creating one when the account has none; already in the trash is a no-op" }
+                mailbox_id: { type: integer, format: int64, minimum: 1, description: Move the message into this folder; it must belong to the message's account }
+      responses:
+        '200':
+          description: Updated message
+          content: { application/json: { schema: { $ref: '#/components/schemas/Message' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/messages/{id}/calendar:
+    get:
+      x-token-scope: mail.read
+      summary: Download/open one message as a calendar event (ICS)
+      description: >-
+        Serves text/calendar inline so a macOS browser can hand the event to
+        Calendar.app with fields pre-filled. Answers 400 when the message has
+        no usable date and no received_at.
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: ICS payload
+          content:
+            text/calendar:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/translate/disclosure:
+    get:
+      summary: Who receives a message when it is translated, and what is sent
+      description: >-
+        Shown before the first translation. endpoint omits userinfo and query (where an operator puts credentials)
+        and ends in "?…" when there is a query. endpoint_id fingerprints the full configured URL; the translate call
+        must echo it, so consent given for one endpoint never covers another.
+      responses:
+        '200':
+          description: Disclosure
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TranslateDisclosure' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/messages/{id}/translate:
+    post:
+      summary: Translate a message body for display
+      description: >-
+        Requires NEXUSMAIL_TRANSLATE_URL on the gateway. Without it the call is
+        400 translate_not_configured. Without the current endpoint_id from
+        /api/v1/translate/disclosure it is 409 translate_consent_required and
+        nothing is sent; details.disclosure carries the current disclosure. The
+        outbound request sends exactly text (body text, or the snippet without
+        one, at most 12000 characters) and target_lang, runs under the caller's
+        request (a client that disconnects cancels it) and is bounded at 20 s.
+        The message row is never rewritten; the translation is returned for the
+        client to show beside the original.
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_lang, endpoint_id]
+              properties:
+                target_lang: { type: string, example: zh-CN }
+                endpoint_id: { type: string, description: endpoint_id of the disclosure the user agreed to. }
+      responses:
+        '200':
+          description: Translation result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [text]
+                properties:
+                  text: { type: string }
+                  detected_source_lang: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/messages/{id}/attachments/{attachment_id}:
+    get:
+      x-token-scope: mail.attachments
+      summary: Fetch and stream an attachment
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - { in: path, name: attachment_id, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '200':
+          description: Attachment bytes
+          content: { application/octet-stream: { schema: { type: string, contentEncoding: binary } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/drafts:
+    get:
+      x-token-scope: mail.drafts
+      summary: List drafts or outbox entries
+      parameters:
+        - { in: query, name: status, schema: { $ref: '#/components/schemas/DraftStatus' } }
+      responses:
+        '200':
+          description: Drafts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Draft' } }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      x-token-scope: mail.drafts
+      summary: Create a local draft
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/DraftInput' } } }
+      responses:
+        '201':
+          description: Draft created
+          content: { application/json: { schema: { $ref: '#/components/schemas/Draft' } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/drafts/{id}:
+    get:
+      x-token-scope: mail.drafts
+      summary: Get a draft and its attachments
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: Draft detail
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  draft: { $ref: '#/components/schemas/Draft' }
+                  attachments: { type: array, items: { $ref: '#/components/schemas/DraftAttachment' } }
+        '401': { $ref: '#/components/responses/Error' }
+    patch:
+      x-token-scope: mail.drafts
+      summary: Update a draft using optimistic locking
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - { in: header, name: If-Match, required: true, schema: { type: string }, description: Current revision, optionally quoted }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/DraftInput' } } }
+      responses:
+        '200':
+          description: Updated draft
+          headers: { ETag: { schema: { type: string } } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Draft' } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a draft
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '204': { description: Draft deleted }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/drafts/{id}/attachments:
+    post:
+      summary: Add an attachment to a draft
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        description: >-
+          Multipart field `file`. The whole request is bounded by
+          NEXUSMAIL_MAX_OUTBOUND_BYTES (default 20 MiB); exceeding it is 400
+          `invalid_attachment`. A draft the outbox holds (queued, scheduled,
+          retrying, sending or sent) keeps its attachments: 409 `conflict`.
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties: { file: { type: string, format: binary } }
+      responses:
+        '201':
+          description: Attachment created
+          content: { application/json: { schema: { $ref: '#/components/schemas/DraftAttachment' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/drafts/{id}/attachments/{attachment_id}:
+    delete:
+      summary: Remove a draft attachment
+      description: A draft the outbox holds keeps its attachments (409 `conflict`).
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - { in: path, name: attachment_id, required: true, schema: { type: integer, format: int64 } }
+      responses:
+        '204': { description: Attachment removed }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/drafts/{id}/send:
+    post:
+      summary: Queue a draft for delivery
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '202': { $ref: '#/components/responses/Queued' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/drafts/{id}/retry:
+    post:
+      summary: Explicitly retry a failed or unknown delivery
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '202': { $ref: '#/components/responses/Queued' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/ws:
+    get:
+      summary: Upgrade to the realtime WebSocket stream
+      responses:
+        '101': { description: WebSocket upgrade }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/push-targets:
+    get:
+      summary: List where notifications of new inbox mail go
+      description: >-
+        Bark, ntfy, Gotify or plain JSON. The address and the token are sealed with the master key and never returned;
+        url_hint names the host. allow_private says whether NEXUSMAIL_POLICY_ALLOW_PRIVATE_TARGETS lets a target be a
+        local address (and only then plain http); link_available whether NEXUSMAIL_PUBLIC_URL is set for include_link.
+      responses:
+        '200':
+          description: Targets, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, limit, allow_private, link_available]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/PushTarget' } }
+                  limit: { type: integer }
+                  allow_private: { type: boolean }
+                  link_available: { type: boolean }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Add a push target
+      description: >-
+        format and url are required. A public address must be https (400 push_url_insecure). Bark takes its key in
+        the address; Gotify needs its application token. At most `limit` targets (409 push_target_limit).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PushTargetInput' } } }
+      responses:
+        '201':
+          description: Stored target
+          content: { application/json: { schema: { $ref: '#/components/schemas/PushTarget' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/push-targets/{id}:
+    parameters: [ { $ref: '#/components/parameters/StringID' } ]
+    patch:
+      summary: Edit a push target
+      description: >-
+        Absent fields keep their value. A new address on another host drops the stored token unless a token comes
+        with it. Turning a paused target on clears its failures. Changing the format needs the address again.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PushTargetInput' } } }
+      responses:
+        '200':
+          description: Stored target
+          content: { application/json: { schema: { $ref: '#/components/schemas/PushTarget' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete a push target
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/push-targets/{id}/test:
+    parameters: [ { $ref: '#/components/parameters/StringID' } ]
+    post:
+      summary: Send a test notification now
+      description: >-
+        Counts as a delivery. 502 push_delivery_failed carries details.reason, one of timeout, blocked_address,
+        plain_http_public, redirect, connect_failed, stored_secret_unreadable or http_<status>.
+      responses:
+        '200':
+          description: Delivered
+          content: { application/json: { schema: { type: object, properties: { delivered: { type: boolean } } } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+  /api/v1/api-tokens:
+    get:
+      summary: List personal API tokens
+      description: Newest first, expired ones included so they can be deleted. The tokens themselves are never returned.
+      responses:
+        '200':
+          description: Tokens and the choices a new one has
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, scopes, expiry_days]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/APIToken' } }
+                  scopes: { type: array, items: { $ref: '#/components/schemas/APITokenScope' } }
+                  expiry_days: { type: array, items: { type: integer } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Create a personal API token
+      description: >-
+        The token is in this answer only (Cache-Control no-store); the server keeps its SHA-256. Every token expires.
+        At most 20 tokens (409 api_token_limit).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, scopes, expires_in_days]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 40 }
+                scopes: { type: array, minItems: 1, items: { $ref: '#/components/schemas/APITokenScope' } }
+                expires_in_days: { type: integer, enum: [7, 30, 90, 365] }
+      responses:
+        '201':
+          description: The new token, shown once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, item]
+                properties:
+                  token: { type: string, pattern: '^nmat_[A-Za-z0-9_-]{43}$' }
+                  item: { $ref: '#/components/schemas/APIToken' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/api-tokens/self:
+    get:
+      x-token-scope: any
+      summary: The token making this request
+      description: Only for a token request; anything else gets 404.
+      responses:
+        '200':
+          description: The token
+          content: { application/json: { schema: { $ref: '#/components/schemas/APIToken' } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/api-tokens/{id}:
+    parameters: [ { $ref: '#/components/parameters/StringID' } ]
+    delete:
+      summary: Revoke a personal API token
+      description: It stops working at once.
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/inbound/webhook:
+    post:
+      security: []
+      summary: Cloudflare Email Routing webhook inbound
+      requestBody:
+        required: true
+        content:
+          message/rfc822:
+            schema: { type: string, format: binary }
+      responses:
+        '202': { description: Accepted }
+        '200': { description: Duplicate }
+        '400':
+          description: malformed_mime — the message could not be parsed; final for this message
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429':
+          description: rate_limited — the recipient mailbox's inbound rate was exceeded; retry later
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: >-
+            Inbound is not configured, or ingress_busy (with Retry-After) when the concurrent-delivery bound
+            is reached; temporary
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /api/v1/inbound/deliver:
+    post:
+      security: []
+      summary: LMTP daemon HTTP delivery endpoint
+      requestBody:
+        required: true
+        content:
+          message/rfc822:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Delivery results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        recipient: { type: string }
+                        status: { type: string }
+                        code: { type: integer }
+                        message_id: { type: integer, format: int64 }
+        '401': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/config:
+    get:
+      summary: Get Gateway configuration
+      responses:
+        '200':
+          description: Gateway config
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GatewayConfig' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/mailboxes:
+    get:
+      x-token-scope: temp.read
+      summary: List temporary mailboxes
+      responses:
+        '200':
+          description: Temporary mailboxes list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  server_time: { type: integer, format: int64 }
+                  items: { type: array, items: { $ref: '#/components/schemas/TempMailboxSummary' } }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Create a temporary mailbox
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domain_id: { type: integer, format: int64 }
+                local_part: { type: string }
+                mode: { type: string, enum: [single, wildcard] }
+                subdomain: { type: string }
+                ttl_minutes: { type: integer }
+                pinned: { type: boolean }
+                label: { type: string }
+      responses:
+        '201':
+          description: Created mailbox
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempMailbox' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/mailboxes/{id}:
+    get:
+      x-token-scope: temp.read
+      summary: Get temporary mailbox details
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: Mailbox details
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempMailbox' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      summary: Update temporary mailbox
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label: { type: string }
+                pinned: { type: boolean }
+      responses:
+        '200':
+          description: Updated mailbox
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempMailbox' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete temporary mailbox
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/mailboxes/{id}/extend:
+    post:
+      summary: Extend temporary mailbox expiration
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                minutes: { type: integer }
+      responses:
+        '200':
+          description: Extended mailbox
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempMailbox' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/messages:
+    get:
+      x-token-scope: temp.read
+      summary: List gateway messages
+      parameters:
+        - in: query
+          name: mailbox_id
+          schema: { type: integer, format: int64 }
+        - in: query
+          name: query
+          schema: { type: string }
+        - in: query
+          name: cursor
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer }
+      responses:
+        '200':
+          description: Messages page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/TempMessage' } }
+                  next_cursor: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/messages/{id}:
+    get:
+      x-token-scope: temp.read
+      summary: Get gateway message detail
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: Message detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempMessage' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      summary: Update gateway message read status
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [is_read]
+              properties:
+                is_read: { type: boolean }
+      responses:
+        '200':
+          description: Updated message
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempMessage' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete gateway message
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/messages/{id}/raw:
+    get:
+      summary: Download raw message RFC822 .eml
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: Raw EML
+          content:
+            message/rfc822: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/messages/{id}/attachments/{index}:
+    get:
+      summary: Download gateway message attachment by index
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - in: path
+          name: index
+          required: true
+          schema: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: Attachment data
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/domains:
+    get:
+      summary: List configured gateway domains
+      responses:
+        '200':
+          description: Domains list
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/TempDomain' }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Add a gateway domain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [domain]
+              properties:
+                domain: { type: string }
+                ingress: { type: string, enum: [direct, cloudflare] }
+                catch_all: { type: boolean }
+      responses:
+        '201':
+          description: Created domain
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempDomain' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/domains/{id}:
+    patch:
+      summary: Update gateway domain settings
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum: [active, disabled]
+                  description: >-
+                    The user's two transitions; pending and suspended belong to the domain verifier, and any other
+                    value is refused with 400 invalid_input.
+                catch_all: { type: boolean }
+      responses:
+        '200':
+          description: Updated domain
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempDomain' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete gateway domain
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/domains/{id}/check:
+    post:
+      summary: Trigger domain DNS inspection
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: >-
+            The inspection's result, in the TempDomain resource's names. A deployment with no verifier
+            configured answers {"status": "queued"} instead.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [pending, active, suspended, disabled, queued] }
+                  supports_single: { type: boolean }
+                  supports_wildcard: { type: boolean }
+                  mx_hosts_json: { type: string }
+                  consecutive_failures: { type: integer }
+                  last_checked_at: { type: integer, format: int64 }
+                  next_check_at: { type: integer, format: int64 }
+                  last_error: { type: [string, 'null'] }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/domains/{id}/dns:
+    get:
+      summary: Get domain DNS wizard records and snippets
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: DNS configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dns_records: { type: array, items: { type: object } }
+                  cf_worker_snippet: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/policies:
+    get:
+      summary: List automation policies
+      responses:
+        '200':
+          description: Policies list
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/MailPolicy' } }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Create automation policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MailPolicyInput' }
+      responses:
+        '201':
+          description: Created policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MailPolicy' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/policies/{id}:
+    get:
+      summary: Get automation policy
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: Policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MailPolicy' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    patch:
+      summary: Update automation policy with optimistic locking
+      description: >
+        A request that changes neither actions_json nor secrets (a rename, a toggle) leaves the stored actions and
+        sealed secrets as they are. One that would seal the secrets again is refused with 409
+        policy_secrets_unreadable when the stored secrets do not open with this deployment's key, and nothing is
+        changed; the ciphertext may open again once the right master key is configured. 409 revision_conflict is a
+        stale If-Match.
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - in: header
+          name: If-Match
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MailPolicyInput' }
+      responses:
+        '200':
+          description: Updated policy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MailPolicy' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Delete automation policy
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/policies/reorder:
+    post:
+      summary: Reorder policies
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids: { type: array, items: { type: integer, format: int64 } }
+      responses:
+        '200': { description: Reordered }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/policies/{id}/test:
+    post:
+      summary: Dry-run test policy against a message
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message_id]
+              properties:
+                message_id: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Condition evaluation results
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  matched: { type: boolean }
+                  results: { type: array, items: { type: object } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/shares:
+    get:
+      summary: List public shares
+      responses:
+        '200':
+          description: Shares list
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/PublicShare' } }
+        '401': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Create public share
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, target_id]
+              properties:
+                kind: { type: string, enum: [temp_message, temp_mailbox] }
+                target_id: { type: integer, format: int64 }
+                ttl_hours: { type: integer }
+      responses:
+        '201':
+          description: Created share with one-time plain URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  share: { $ref: '#/components/schemas/PublicShare' }
+                  share_url: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/shares/{id}:
+    patch:
+      summary: Update share expiration
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ttl_hours: { type: integer }
+      responses:
+        '200':
+          description: Updated share
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicShare' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Revoke public share
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/shares/{id}/rotate:
+    post:
+      summary: Rotate share token
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: New share URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  share: { $ref: '#/components/schemas/PublicShare' }
+                  share_url: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/gateway/logs:
+    get:
+      summary: List system logs with filtering and FTS
+      parameters:
+        - in: query
+          name: module
+          schema: { type: string }
+        - in: query
+          name: level
+          schema: { type: string }
+        - in: query
+          name: query
+          schema: { type: string }
+        - in: query
+          name: cursor
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer }
+      responses:
+        '200':
+          description: Logs page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/GatewayLog' } }
+                  next_cursor: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+  /api/v1/public/shares/{token}:
+    get:
+      security: []
+      summary: Public share metadata
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: >-
+            What the share shows. A mailbox share carries only the address and when it stops receiving — never
+            the owner's label, source or history; expires_at is null for a pinned mailbox.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kind]
+                properties:
+                  kind: { type: string, enum: [temp_message, temp_mailbox] }
+                  message: { $ref: '#/components/schemas/TempMessage' }
+                  mailbox:
+                    type: object
+                    required: [address, expires_at]
+                    properties:
+                      address: { type: string }
+                      expires_at: { type: [integer, 'null'], format: int64 }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /api/v1/public/shares/{token}/messages:
+    get:
+      security: []
+      summary: Public messages list for mailbox share
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+        - { in: query, name: query, schema: { type: string } }
+        - in: query
+          name: cursor
+          description: The next_cursor of the previous page. A page holds up to 20 messages, newest first.
+          schema: { type: string }
+      responses:
+        '200':
+          description: Messages
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/TempMessage' } }
+                  next_cursor: { type: string }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /api/v1/public/shares/{token}/messages/{id}:
+    get:
+      security: []
+      summary: Public message detail
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+        - { $ref: '#/components/parameters/ID' }
+      responses:
+        '200':
+          description: Message detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TempMessage' }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /api/v1/public/shares/{token}/messages/{id}/attachments/{index}:
+    get:
+      security: []
+      summary: Public attachment download
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+        - { $ref: '#/components/parameters/ID' }
+        - in: path
+          name: index
+          required: true
+          schema: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: Attachment data
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /s/{token}:
+    get:
+      security: []
+      summary: Public share SPA landing page
+      parameters:
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Public share HTML page
+          content:
+            text/html: { schema: { type: string } }
+  /healthz:
+    get:
+      security: []
+      summary: Process liveness
+      responses:
+        '200': { description: Process is alive }
+  /readyz:
+    get:
+      security: []
+      summary: Database readiness
+      responses:
+        '200': { description: Ready to serve }
+        '503': { description: Database is not ready }
+
+components:
+  securitySchemes:
+    apiKey: { type: apiKey, in: header, name: X-API-Key }
+    sessionCookie: { type: apiKey, in: cookie, name: nexusmail_session }
+    apiToken:
+      type: http
+      scheme: bearer
+      description: >-
+        A personal API token, `nmat_` and 43 base64url characters. Refusals: 401 invalid_token, 401 token_expired,
+        403 token_route_forbidden, 403 token_scope_missing (details.scope), 403 token_move_forbidden (a move to Trash,
+        Junk, Drafts or Sent), 429 rate_limited.
+  parameters:
+    ID: { in: path, name: id, required: true, schema: { type: integer, format: int64, minimum: 1 } }
+    StringID: { in: path, name: id, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    Provider: { in: path, name: provider, required: true, schema: { type: string, enum: [gmail, outlook] } }
+  responses:
+    Error:
+      description: Error response
+      content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
+    MessageDetail:
+      description: Message body may still be queued when status is 202
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { $ref: '#/components/schemas/Message' }
+              attachments: { type: array, items: { $ref: '#/components/schemas/Attachment' } }
+              otp_code:
+                type: string
+                description: Verification code detected in the subject or body; absent when none was found. Derived on read, never stored.
+    Queued:
+      description: Accepted for asynchronous delivery
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              id: { type: integer, format: int64 }
+              status: { type: string, const: queued }
+  schemas:
+    AccountInput:
+      type: object
+      required: [provider]
+      properties:
+        provider: { type: string, enum: [qq, '163', '126', gmail, outlook, icloud, yahoo, aol] }
+        email: { type: string, format: email }
+        display_name: { type: string }
+        username: { type: string }
+        auth:
+          type: object
+          properties:
+            type: { type: string, enum: [password, oauth2] }
+            password: { type: string }
+    Account:
+      type: object
+      required: [id, email, provider, status]
+      properties:
+        id: { type: integer, format: int64 }
+        email: { type: string, format: email }
+        display_name: { type: string }
+        provider: { type: string, enum: [qq, '163', '126', gmail, outlook, icloud, yahoo, aol] }
+        auth_type: { type: string, enum: [password, oauth2] }
+        username: { type: string }
+        status: { type: string, enum: [disconnected, connecting, syncing, connected, backoff, auth_error, error] }
+        last_error: { type: [string, 'null'] }
+        last_connected_at: { type: [integer, 'null'], format: int64 }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    OAuthClientInput:
+      type: object
+      required: [client_id, client_secret]
+      properties:
+        client_id: { type: string, minLength: 1 }
+        client_secret: { type: string, minLength: 1 }
+    OAuthClientStatus:
+      type: object
+      required: [provider, configured, source, client_id, redirect_uri, env_client_id_key, env_client_secret_key]
+      properties:
+        provider: { type: string, enum: [gmail, outlook] }
+        configured: { type: boolean, description: A usable Client ID and secret are in effect from either source }
+        source: { type: string, enum: [database, environment, none], description: none whenever configured is false }
+        client_id: { type: string, description: Empty when nothing is configured; client_secret is never returned by any endpoint }
+        redirect_uri: { type: string, format: uri, description: Callback to register with the provider }
+        env_client_id_key: { type: string, description: Name of the environment variable read for the Client ID }
+        env_client_secret_key: { type: string, description: Name of the environment variable read for the secret }
+        updated_at: { type: integer, format: int64, description: UTC ms the stored client was last written; present only when source is database }
+    PushTarget:
+      type: object
+      required: [id, name, format, url_hint, has_token, account_ids, include_sender, include_subject, include_code, include_link, enabled, failures, last_error, last_delivered_at, created_at, updated_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        format: { type: string, enum: [bark, ntfy, gotify, json] }
+        url_hint: { type: string, description: The host and at most the last three characters of the path }
+        has_token: { type: boolean }
+        account_ids: { type: array, items: { type: integer, format: int64 }, description: Empty for every account }
+        include_sender: { type: boolean }
+        include_subject: { type: boolean }
+        include_code: { type: boolean, description: The verification code found in the mail }
+        include_link: { type: boolean, description: A link to the web client at NEXUSMAIL_PUBLIC_URL }
+        enabled: { type: boolean, description: False when turned off, or paused after five failures in a row }
+        failures: { type: integer, description: Consecutive failed deliveries }
+        last_error: { type: string, description: The latest failure's reason code (see the test operation), empty after a success }
+        last_delivered_at: { type: integer, format: int64 }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    PushTargetInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, maxLength: 40 }
+        format: { type: string, enum: [bark, ntfy, gotify, json] }
+        url: { type: string, maxLength: 2048 }
+        token: { type: string, maxLength: 512, description: Empty clears it. Not for Bark. }
+        account_ids: { type: array, maxItems: 100, items: { type: integer, format: int64, minimum: 1 } }
+        include_sender: { type: boolean }
+        include_subject: { type: boolean }
+        include_code: { type: boolean }
+        include_link: { type: boolean }
+        enabled: { type: boolean }
+    APITokenScope:
+      type: string
+      enum: [mail.read, mail.attachments, mail.organize, mail.drafts, temp.read]
+      description: >-
+        mail.read lists accounts, folders and messages and reads them; mail.attachments downloads attachments;
+        mail.organize marks read and starred, archives and moves (not to Trash, Junk, Drafts or Sent); mail.drafts
+        writes plain-text drafts (not attachments, deleting or sending); temp.read reads temporary mailboxes.
+    APIToken:
+      type: object
+      required: [id, name, scopes, created_at, expires_at, last_used_at, expired]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        scopes: { type: array, items: { $ref: '#/components/schemas/APITokenScope' } }
+        created_at: { type: integer, format: int64 }
+        expires_at: { type: integer, format: int64 }
+        last_used_at: { type: integer, format: int64, description: 0 when never used; written at most once a minute }
+        expired: { type: boolean }
+    Mailbox:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        account_id: { type: integer, format: int64 }
+        remote_name: { type: string }
+        display_name: { type: string }
+        role: { type: string, enum: [inbox, sent, drafts, archive, trash, junk, all, custom] }
+        sync_mode: { type: string, enum: [realtime, periodic, lazy] }
+        uid_validity: { type: integer }
+        last_uid: { type: integer }
+        last_sync_at: { type: [integer, 'null'], format: int64 }
+    MessageSummary:
+      type: object
+      description: >-
+        Feed projection. body_text and body_html are always absent here: a page of
+        50 full bodies is megabytes of payload the list never renders. Read a single
+        message to get them.
+      properties:
+        id: { type: integer, format: int64 }
+        account_id: { type: integer, format: int64 }
+        direction: { type: string, enum: [incoming, outgoing] }
+        rfc_message_id: { type: [string, 'null'] }
+        subject: { type: string }
+        sender: { type: string }
+        recipients: { type: string }
+        from: { type: string, description: JSON address array }
+        to: { type: string, description: JSON address array }
+        cc: { type: string, description: JSON address array }
+        bcc: { type: string, description: JSON address array }
+        reply_to: { type: string, description: 'JSON address array of the Reply-To header; "[]" when absent. A reply goes here, else to from.' }
+        snippet: { type: string }
+        body_state: { type: string, enum: [metadata, queued, fetching, ready, error] }
+        size_bytes: { type: integer, format: int64 }
+        received_at: { type: integer, format: int64 }
+        is_read: { type: boolean }
+        is_starred: { type: boolean }
+        has_attachments: { type: boolean }
+    Message:
+      allOf:
+        - $ref: '#/components/schemas/MessageSummary'
+        - type: object
+          properties:
+            body_text: { type: string }
+            body_html: { type: string, description: Server-sanitized HTML }
+    Attachment:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        message_id: { type: integer, format: int64 }
+        part_id: { type: string }
+        filename: { type: string }
+        content_type: { type: string }
+        content_id: { type: [string, 'null'], description: 'RFC 2392 Content-ID with angle brackets, e.g. <img001@example>; present on inline parts and absent otherwise. Clients resolve cid: URLs in body_html against it.' }
+        size_bytes: { type: integer, format: int64 }
+        fetch_state: { type: string, enum: [metadata, fetching, ready, error] }
+    DraftStatus:
+      type: string
+      enum: [draft, queued, sending, retry_wait, failed, unknown, sent]
+    DraftInput:
+      type: object
+      required: [account_id]
+      properties:
+        account_id: { type: integer, format: int64 }
+        source_message_id: { type: [integer, 'null'], format: int64 }
+        to: { type: array, items: { type: string, format: email } }
+        cc: { type: array, items: { type: string, format: email } }
+        bcc: { type: array, items: { type: string, format: email } }
+        subject: { type: string }
+        body_text: { type: string }
+    Draft:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        account_id: { type: integer, format: int64 }
+        conflict_of_id:
+          type: [integer, 'null']
+          format: int64
+          description: >-
+            Set on a conflict copy: the id of the local draft this was split from
+            when a remote edit collided with an unsynced local one. Absent on
+            ordinary drafts; a copy carries remote_sync_state conflict.
+        rfc_message_id: { type: string }
+        revision: { type: integer, format: int64 }
+        to: { type: string, description: JSON address array }
+        cc: { type: string, description: JSON address array }
+        bcc: { type: string, description: JSON address array }
+        subject: { type: string }
+        body_text: { type: string }
+        status: { $ref: '#/components/schemas/DraftStatus' }
+        remote_sync_state: { type: string, enum: [dirty, syncing, synced, error, conflict] }
+        remote_incomplete:
+          type: boolean
+          description: >-
+            True for a draft imported from the provider's Drafts folder whose copy there
+            has attachments, or a body too large to import. Its row holds recipients,
+            subject and text only, so updating or sending it is refused with 409
+            draft_incomplete; the provider's copy is never replaced from here.
+        attempt_count: { type: integer }
+        last_error: { type: [string, 'null'] }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    DraftAttachment:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        draft_id: { type: integer, format: int64 }
+        filename: { type: string }
+        content_type: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        position: { type: integer }
+    Event:
+      type: object
+      required: [type, sequence, occurred_at, data]
+      properties:
+        type: { type: string, enum: [NEW_EMAIL, MESSAGE_UPDATED, ACCOUNT_STATUS, DRAFT_UPDATED, OUTBOX_UPDATED, TEMP_MAIL_RECEIVED, TEMP_MAILBOX_UPDATED, TEMP_DOMAIN_UPDATED] }
+        sequence: { type: integer, format: int64 }
+        occurred_at: { type: integer, format: int64 }
+        data:
+          type: object
+          additionalProperties: true
+          description: >-
+            NEW_EMAIL and MESSAGE_UPDATED carry otp_code and otp_subject when a
+            verification code was detected in a message received within the last
+            ten minutes. MESSAGE_UPDATED from a bulk mark-read carries bulk and
+            count instead of message_id. Synchronisation announces in batches: a first
+            sync or a UIDVALIDITY rebuild sends one MESSAGE_UPDATED per batch of up to
+            100 messages, and an incremental sync that brings more than ten new messages
+            sends one NEW_EMAIL; both carry bulk: true, count, account_id and mailbox_id
+            and no message_id. A recent message with a verification code is still
+            announced on its own. A folder that no longer exists at the provider
+            sends one MESSAGE_UPDATED with bulk: true, account_id, mailbox_id and
+            mailbox_removed: true: the folder list and its messages have to be read again.
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, request_id]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            request_id: { type: string }
+            details: {}
+    GatewayConfig:
+      type: object
+      properties:
+        mx_host: { type: string }
+        server_ips: { type: array, items: { type: string } }
+        inbound_configured: { type: boolean }
+        lmtp_enabled: { type: boolean }
+        default_ttl_minutes: { type: integer }
+        extend_step_minutes: { type: integer }
+        max_lifetime_hours: { type: integer }
+        webhook_url: { type: string }
+    TempDomain:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        domain: { type: string }
+        base_domain: { type: string }
+        kind: { type: string, enum: [exact, wildcard] }
+        ingress: { type: string, enum: [direct, cloudflare] }
+        status: { type: string, enum: [pending, active, suspended, disabled] }
+        supports_single: { type: boolean }
+        supports_wildcard: { type: boolean }
+        catch_all: { type: boolean }
+        mx_hosts_json: { type: string }
+        consecutive_failures: { type: integer }
+        last_checked_at: { type: [integer, 'null'], format: int64 }
+        next_check_at: { type: [integer, 'null'], format: int64 }
+        last_inbound_at: { type: [integer, 'null'], format: int64 }
+        last_error: { type: [string, 'null'] }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    TempMailbox:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        domain_id: { type: integer, format: int64 }
+        local_part: { type: string }
+        address: { type: string }
+        source: { type: string, enum: [manual, random, catch_all, api] }
+        label: { type: string }
+        expires_at: { type: [integer, 'null'], format: int64 }
+        extend_count: { type: integer }
+        last_message_at: { type: [integer, 'null'], format: int64 }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    TempMailboxSummary:
+      type: object
+      properties:
+        mailbox: { $ref: '#/components/schemas/TempMailbox' }
+        message_count: { type: integer }
+        unread_count: { type: integer }
+        latest_otp: { type: [string, 'null'] }
+    TempMessage:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        mailbox_id: { type: integer, format: int64 }
+        rfc_message_id: { type: [string, 'null'] }
+        envelope_from: { type: string }
+        sender: { type: string }
+        from: { type: string }
+        recipients: { type: string }
+        subject: { type: string }
+        snippet: { type: string }
+        body_text: { type: string }
+        body_html: { type: string }
+        otp_code: { type: [string, 'null'] }
+        attachments_json:
+          type: string
+          description: >
+            JSON-encoded attachment metadata array. New inbound messages without
+            attachments use "[]"; legacy records may contain "null" or an empty
+            string, which clients must treat as an empty array.
+        has_attachments: { type: boolean }
+        size_bytes: { type: integer, format: int64 }
+        ingress: { type: string, enum: [webhook, deliver, lmtp] }
+        is_read: { type: boolean }
+        loop_detected: { type: boolean }
+        received_at: { type: integer, format: int64 }
+        created_at: { type: integer, format: int64 }
+    PolicyCondition:
+      type: object
+      properties:
+        field: { type: string, enum: [from, from_domain, to, domain, subject, content, has_attachments, has_otp] }
+        operator: { type: string, enum: [contains, equals, starts_with, ends_with, regex] }
+        value: { type: string }
+    PolicyAction:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [webhook, telegram, forward] }
+        config:
+          type: object
+          additionalProperties: true
+          description: >-
+            For webhook: url, method, headers ([WebhookHeader]), body_type, body, timeout_ms, sign. A header with
+            secret=true is a reference: its value is sealed with the policy's secrets (submit it inline once, or
+            through secrets.<id>.header_secrets) and comes back as an empty string. Removing the header or unmarking
+            it drops the sealed value. Redirects are followed only within the configured origin (scheme, host, port),
+            at most 3; any other redirect fails the action, so headers and the body are never sent to a second origin
+            or over a downgraded scheme.
+    WebhookHeader:
+      type: object
+      required: [key]
+      properties:
+        key: { type: string }
+        value: { type: string, description: Always empty in responses when secret is true. }
+        secret: { type: boolean }
+    PolicyActionSecrets:
+      type: object
+      properties:
+        webhook_secret: { type: string, description: HMAC key for sign=true. }
+        bot_token: { type: string }
+        header_secrets:
+          type: object
+          description: Header name (case-insensitive) -> value, for headers marked secret in this action.
+          additionalProperties: { type: string }
+    TranslateDisclosure:
+      type: object
+      required: [configured, local, fields, max_chars]
+      properties:
+        configured: { type: boolean }
+        endpoint: { type: string, example: 'https://translate.example.com/v1/translate?…' }
+        host: { type: string }
+        endpoint_id: { type: string }
+        local: { type: boolean, description: The endpoint is on this host (loopback). }
+        fields: { type: array, items: { type: string }, example: [text, target_lang] }
+        max_chars: { type: integer, example: 12000 }
+    MailPolicy:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string }
+        enabled: { type: boolean }
+        position: { type: integer }
+        condition_mode: { type: string, enum: [all, any] }
+        conditions_json: { type: array, items: { $ref: '#/components/schemas/PolicyCondition' } }
+        actions_json: { type: array, items: { $ref: '#/components/schemas/PolicyAction' } }
+        stop_on_match: { type: boolean }
+        revision: { type: integer }
+        secret_configured: { type: boolean }
+        last_run_at: { type: [integer, 'null'], format: int64 }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    MailPolicyInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        enabled: { type: boolean }
+        condition_mode: { type: string, enum: [all, any] }
+        conditions_json: { type: array, items: { $ref: '#/components/schemas/PolicyCondition' } }
+        actions_json: { type: array, items: { $ref: '#/components/schemas/PolicyAction' } }
+        stop_on_match: { type: boolean }
+        secrets:
+          type: object
+          description: >-
+            action_id -> secrets of that action. Write-only: no response returns them (secret_configured says whether
+            any are stored). Omitted keys keep stored secrets; an empty string clears that key. Without a master key
+            the request is refused with 503 rather than storing a secret in plaintext.
+          additionalProperties: { $ref: '#/components/schemas/PolicyActionSecrets' }
+    PublicShare:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        kind: { type: string, enum: [temp_message, temp_mailbox] }
+        token_prefix: { type: string }
+        temp_message_id: { type: [integer, 'null'], format: int64 }
+        temp_mailbox_id: { type: [integer, 'null'], format: int64 }
+        expires_at: { type: [integer, 'null'], format: int64 }
+        created_at: { type: integer, format: int64 }
+        updated_at: { type: integer, format: int64 }
+    GatewayLog:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        module: { type: string, enum: [inbound, mailbox, policy, domain, cleaner, share] }
+        level: { type: string, enum: [info, warn, error] }
+        action: { type: string }
+        status: { type: string }
+        target: { type: string }
+        message: { type: string }
+        ref_type: { type: [string, 'null'] }
+        ref_id: { type: [integer, 'null'], format: int64 }
+        created_at: { type: integer, format: int64 }

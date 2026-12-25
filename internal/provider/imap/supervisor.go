@@ -48,6 +48,10 @@ type Supervisor struct {
 	// time to try again, and persisting it would need a migration the runner
 	// cannot apply.
 	bodyAttempts sync.Map
+	// fetchTroubles remembers the messages the list fetch had trouble with, by
+	// fetchTroubleKey. A response the client cannot parse closes the connection, so
+	// what the next connection should do differently has to outlive this one.
+	fetchTroubles sync.Map
 	// lastReconcile tracks when each mailbox last had its flags and deletions
 	// checked against the provider.
 	lastReconcile sync.Map

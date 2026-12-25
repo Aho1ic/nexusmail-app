@@ -12,6 +12,54 @@ servers:
 security:
   - bearerAuth: []
 paths:
+  /ping:
+    get:
+      summary: Whether this service can be reached through the entry the request came by
+      description: For uptime probes. It reads nothing and is not in the request log.
+      security: []
+      responses:
+        '200':
+          description: Reachable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [ok] }
+
+  /client-config:
+    get:
+      summary: The configuration every installed app reads
+      description: >-
+        The published document of kind `apps`: build floors, switches of official services and notices. It needs no
+        session and is not in the request log. An app believes it for its signature, not for where it came from. A new
+        version takes up to 30 seconds to be answered here.
+      security: []
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: The version in force
+          headers:
+            ETag: { schema: { type: string, example: '"v12"' } }
+            Cache-Control: { schema: { type: string, example: 'public, max-age=300' } }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SignedClientConfig'
+        '304': { description: The version the caller already holds is in force }
+        '404':
+          description: Nothing an app could check has been published (code version_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
+        '503': { $ref: '#/components/responses/Error' }
+
   /auth/challenges:
     post:
       summary: Request a cryptographic challenge for Apple Sign-In
@@ -488,7 +536,12 @@ components:
         id: { type: string }
         device_name: { type: string }
         created_at_ms: { type: integer, format: int64 }
-        last_seen_at_ms: { type: integer, format: int64 }
+        last_seen_at_ms:
+          type: integer
+          format: int64
+          description: >-
+            The device's last sign-in or session refresh. When an account is at its device limit, a sign-in on another
+            device retires the one with the oldest.
 
     # Today's free usage is not part of this view: the gateway records it and reports it at its own
     # GET /api/gateway/v2/me/entitlements. Nor is an "applied" revision, which nothing acknowledges.
@@ -531,6 +584,73 @@ components:
             will_renew: { type: boolean }
             terms: { type: object }
         server_time_ms: { type: integer, format: int64 }
+
+    SignedClientConfig:
+      type: object
+      required: [kind, version, body, signature]
+      properties:
+        kind: { type: string, enum: [apps] }
+        version:
+          type: integer
+          format: int64
+          description: Only grows. An app refuses a version older than the one it holds.
+        body:
+          type: string
+          format: byte
+          description: Base64 of the exact bytes that were signed, a ClientConfig in JSON.
+        signature:
+          type: string
+          format: byte
+          description: >-
+            Base64 Ed25519 signature over the text "nexusmail-client-config-v1", the kind and the version in decimal, each
+            followed by a newline, and then the body's bytes. The public key ships in the app.
+
+    # Every part is present, and empty when there is nothing in it. It holds no address, and personal mail never
+    # depends on it.
+    ClientConfig:
+      type: object
+      additionalProperties: false
+      required: [schema, platforms, switches, notices]
+      properties:
+        schema: { type: integer, enum: [1], description: An app ignores a document of a schema it does not know. }
+        platforms:
+          type: object
+          description: By platform, ios or macos.
+          additionalProperties:
+            type: object
+            required: [minimum_build]
+            properties:
+              minimum_build:
+                type: integer
+                minimum: 0
+                description: An app below it asks its user to update, and keeps working.
+        switches:
+          type: array
+          items:
+            type: object
+            required: [name, enabled, percentage]
+            properties:
+              name: { type: string, enum: [official_translation, official_alerts, temporary_mail] }
+              enabled: { type: boolean }
+              percentage: { type: integer, minimum: 0, maximum: 100 }
+        notices:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            required: [id, text, audience, starts_at_ms, ends_at_ms]
+            properties:
+              id: { type: string, maxLength: 64 }
+              text:
+                type: object
+                description: One line without a link. zh is required; en is what every other language gets, or zh without it.
+                required: [zh]
+                properties:
+                  zh: { type: string, maxLength: 120 }
+                  en: { type: string, maxLength: 120 }
+              audience: { type: string, enum: [all, ios, macos] }
+              starts_at_ms: { type: integer, format: int64 }
+              ends_at_ms: { type: integer, format: int64 }
 
     ErrorPayload:
       type: object

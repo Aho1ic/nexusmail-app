@@ -6,6 +6,7 @@ import (
 	"net"
 	netmail "net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-msgauth/dkim"
@@ -13,18 +14,109 @@ import (
 )
 
 const (
-	// dkimBudget bounds the whole check, every key lookup included. A code message is checked while the person
-	// may be waiting for it (the notification extension has a few seconds in all), and a slow resolver must cost a
-	// verification, not the code: on timeout the message is simply not marked as signed.
+	// dkimBudget bounds the whole check, every key lookup included. The mail itself never waits for it, but AutoFill
+	// does (the notification extension has a few seconds in all), and a slow resolver must cost a verification, not the
+	// code: on timeout the message is simply not marked as signed.
 	dkimBudget = 3 * time.Second
 	// dkimMaxSignatures caps the signatures checked per message, so a message carrying many cannot make the
 	// device do many lookups.
 	dkimMaxSignatures = 4
 )
 
+// maxSignatureChecks is how many checks are remembered. The app asks for the result of each right after the fetch
+// that began it, so only checks nobody asks about are ever dropped.
+const maxSignatureChecks = 64
+
+type signatureCheck struct {
+	done   chan struct{}
+	domain string // written before done is closed
+}
+
+var signatureChecks struct {
+	sync.Mutex
+	last  int64
+	known map[int64]*signatureCheck
+}
+
+// beginSignatureCheck checks raw's signature (signedByDomain) beside whatever the caller does next, and returns the
+// number SignedBy takes; zero when raw has no signature. The text of a mail with a code used to wait for the DNS
+// lookups in it, up to dkimBudget, which also ends the goroutine here.
+func beginSignatureCheck(raw []byte) int64 {
+	message, err := netmail.ReadMessage(bytes.NewReader(raw))
+	if err != nil || len(message.Header["Dkim-Signature"]) == 0 {
+		return 0
+	}
+	check := &signatureCheck{done: make(chan struct{})}
+	signatureChecks.Lock()
+	defer signatureChecks.Unlock()
+	signatureChecks.last++
+	id := signatureChecks.last
+	if signatureChecks.known == nil {
+		signatureChecks.known = map[int64]*signatureCheck{}
+	}
+	signatureChecks.known[id] = check
+	delete(signatureChecks.known, id-maxSignatureChecks)
+	go func() {
+		defer close(check.done)
+		check.domain = signedByDomain(raw)
+	}()
+	return id
+}
+
+// SignedBy waits for a check a fetch began (ParsedMessage.SignatureCheck) and returns the domain whose DKIM signature
+// verified on the device and vouches for the message's From address (signedByDomain); empty when it did not verify, or
+// the check is not known any more.
+func SignedBy(check int64) string {
+	signatureChecks.Lock()
+	begun := signatureChecks.known[check]
+	signatureChecks.Unlock()
+	if begun == nil {
+		return ""
+	}
+	<-begun.done
+	return begun.domain
+}
+
 // dkimLookup resolves a DKIM key record. A variable so tests answer from a fixed table instead of DNS.
-var dkimLookup = func(ctx context.Context, name string) ([]string, error) {
-	return net.DefaultResolver.LookupTXT(ctx, name)
+var dkimLookup = keptLookup(net.DefaultResolver.LookupTXT, time.Now)
+
+// dkimKeyLife is how long a key found in DNS is used without asking again. A service sends its codes minutes apart, and
+// on some networks each question takes over a second. A sender who withdraws a key gives the world its record's own time
+// to notice, commonly an hour or more.
+const (
+	dkimKeyLife = time.Hour
+	maxDKIMKeys = 128
+)
+
+// keptLookup is lookup with its answers kept for dkimKeyLife. A question that failed is asked again.
+func keptLookup(
+	lookup func(context.Context, string) ([]string, error), now func() time.Time,
+) func(context.Context, string) ([]string, error) {
+	type answer struct {
+		records []string
+		until   time.Time
+	}
+	var mu sync.Mutex
+	kept := map[string]answer{}
+	return func(ctx context.Context, name string) ([]string, error) {
+		mu.Lock()
+		found, ok := kept[name]
+		mu.Unlock()
+		if ok && now().Before(found.until) {
+			return found.records, nil
+		}
+		records, err := lookup(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(kept) >= maxDKIMKeys {
+			clear(kept)
+		}
+		kept[name] = answer{records, now().Add(dkimKeyLife)}
+		return records, nil
+	}
 }
 
 // signedByDomain returns the domain whose DKIM signature on raw verified on this device and vouches for the

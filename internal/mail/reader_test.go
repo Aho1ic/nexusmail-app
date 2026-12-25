@@ -28,6 +28,38 @@ func TestReaderHTMLRestoresOnlySanitizedImageMarkers(t *testing.T) {
 	}
 }
 
+// A background that is waiting for consent leaves no trace in the style: the dark page turned anything that named one
+// back to its light colours, and its text was then dark on dark. Allowed, both ways to give one come back.
+func TestReaderHTMLRestoresBackgroundPictures(t *testing.T) {
+	for _, input := range []string{
+		`<table style="color:#333;background-image:url(https://images.example/bg.png)"><tr><td>x</td></tr></table>`,
+		`<table style="color:#333" background="https://images.example/bg.png"><tr><td>x</td></tr></table>`,
+	} {
+		cleaned := sanitizeHTML(input)
+		if cleaned != `<table style="color: #333" data-nexusmail-remote-style-bg="https://images.example/bg.png"><tr><td>x</td></tr></table>` {
+			t.Errorf("blocked = %s", cleaned)
+		}
+		if allowed := ReaderHTML(cleaned, true); allowed != `<table style="color: #333;background-image:url(&#34;https://images.example/bg.png&#34;);"><tr><td>x</td></tr></table>` {
+			t.Errorf("allowed = %s", allowed)
+		}
+	}
+	// The layer under a picture stays; the picture's own place goes with it.
+	if got := sanitizeHTML(`<td style="background-image:url(https://images.example/a.png), linear-gradient(#111, #333)">x</td>`); got != `<td style="background-image: linear-gradient(#111, #333)" data-nexusmail-remote-style-bg="https://images.example/a.png">x</td>` {
+		t.Errorf("layers = %s", got)
+	}
+	// A picture that a later declaration takes away stays away when pictures are allowed.
+	for input, want := range map[string]string{
+		`<style>.a{background:url(https://images.example/a.png)} .b{background:#C74634}</style><td class="a b">x</td>`:       `<td style="background: #C74634">x</td>`,
+		`<td background="https://images.example/a.png" style="background:#fff">x</td>`:                                       `<td style="background: #fff">x</td>`,
+		`<td style="background:url(https://images.example/a.png);background-image:url(https://images.example/b.png)">x</td>`: `<td style="background-image:url(&#34;https://images.example/b.png&#34;);">x</td>`,
+		`<td background="https://images.example/a.png" style="background-color:#fff">x</td>`:                                 `<td style="background-color: #fff;background-image:url(&#34;https://images.example/a.png&#34;);">x</td>`,
+	} {
+		if got := ReaderHTML(sanitizeHTML(input), true); got != want {
+			t.Errorf("%s\n got %s\nwant %s", input, got, want)
+		}
+	}
+}
+
 func TestReaderInlineImageLimits(t *testing.T) {
 	pixel, err := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 	if err != nil {

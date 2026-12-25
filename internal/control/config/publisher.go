@@ -28,10 +28,12 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Errors for the configuration path.
@@ -44,6 +46,8 @@ var (
 	ErrUnsafeURL         = errors.New("the URL targets a private or unsafe address")
 	ErrBudgetNotSet      = errors.New("no budget is configured")
 	ErrGradualInvalid    = errors.New("the gradual rollout percentage is invalid")
+	// ErrNoPublicKey refuses an apps document in a process without the key installed apps trust.
+	ErrNoPublicKey = errors.New("no client configuration key is configured, so installed apps could not check the document")
 )
 
 // Kind names a configuration document's type, so a document of one kind cannot be applied where another is
@@ -58,14 +62,56 @@ const (
 	KindAlerts   Kind = "alerts"
 )
 
-// forbiddenKeys are the field names that would make configuration executable or evaluable.
+// forbiddenKeys are the words that would make configuration executable or evaluable when a field is named by one.
 //
 // The list is checked recursively, because a script hidden under a nested key is the same script. §15.5 says
 // remote config must not be executed, and the cheapest enforcement is to refuse the key names that would make
-// it possible.
+// it possible. A key is compared word by word (keyWords), so "post_script" and "evalExpression" are refused and
+// "description", which merely contains the letters of one, is not.
 var forbiddenKeys = []string{
 	"script", "javascript", "expression", "eval", "regex", "regexp", "template",
 	"code", "function", "handler", "sql", "shell", "exec", "executable",
+}
+
+// keyWords splits a key into its lower-case words: at anything that is not a letter, and where camel case starts a
+// new word ("postScript", "SQLQuery").
+func keyWords(key string) []string {
+	var words []string
+	var word []rune
+	flush := func() {
+		if len(word) > 0 {
+			words = append(words, strings.ToLower(string(word)))
+			word = nil
+		}
+	}
+	runes := []rune(key)
+	for i, r := range runes {
+		if !unicode.IsLetter(r) {
+			flush()
+			continue
+		}
+		if unicode.IsUpper(r) && i > 0 {
+			afterLower := unicode.IsLower(runes[i-1])
+			// The last capital of a run belongs to the word it starts: "SQLQuery" is "SQL" and "Query".
+			startsWord := unicode.IsUpper(runes[i-1]) && i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if afterLower || startsWord {
+				flush()
+			}
+		}
+		word = append(word, r)
+	}
+	flush()
+	return words
+}
+
+// executableKey reports whether a word of the key, or its plural, is one that names something to run.
+func executableKey(key string) bool {
+	for _, word := range keyWords(key) {
+		if slices.Contains(forbiddenKeys, word) || slices.Contains(forbiddenKeys, strings.TrimSuffix(word, "s")) {
+			return true
+		}
+	}
+	return false
 }
 
 // Document is a configuration version's payload.
@@ -82,6 +128,8 @@ type SigVersion struct {
 	Kind      Kind
 	Body      json.RawMessage
 	Signature string
+	// PublicSignature is the Ed25519 signature installed apps check, on an apps document only (PublicSigner).
+	PublicSignature string
 	// DryRun is the impact estimate produced before publication, kept so a version can be explained later.
 	DryRun json.RawMessage
 	// SchemaVersion is the schema the document was validated against, so a reader knows which rules applied.
@@ -184,11 +232,8 @@ func rejectExecutable(value any, path string) error {
 	switch typed := value.(type) {
 	case map[string]any:
 		for key, child := range typed {
-			lower := strings.ToLower(key)
-			for _, forbidden := range forbiddenKeys {
-				if strings.Contains(lower, forbidden) {
-					return fmt.Errorf("%w: key %q at %s", ErrScriptNotAllowed, key, path)
-				}
+			if executableKey(key) {
+				return fmt.Errorf("%w: key %q at %s", ErrScriptNotAllowed, key, path)
 			}
 			if err := rejectExecutable(child, path+"/"+key); err != nil {
 				return err
@@ -269,7 +314,7 @@ func validateRoutes(body map[string]any) error {
 			return fmt.Errorf("%w: node %d base_origin: %v", ErrSchemaInvalid, i, err)
 		}
 	}
-	return nil
+	return validateTemporaryMail(body)
 }
 
 // validateBudgets checks a budgets document.
@@ -320,29 +365,6 @@ func validateFeatures(body map[string]any) error {
 		percent := numberOrZero(flag["percentage"])
 		if percent < 0 || percent > 100 {
 			return fmt.Errorf("%w: flag %q percentage %v", ErrSchemaInvalid, name, percent)
-		}
-	}
-	return nil
-}
-
-// validateApps checks an apps document.
-func validateApps(body map[string]any) error {
-	entries, ok := body["apps"].([]any)
-	if !ok {
-		return fmt.Errorf("%w: apps require an apps list", ErrSchemaInvalid)
-	}
-	for i, entry := range entries {
-		app, ok := entry.(map[string]any)
-		if !ok {
-			return fmt.Errorf("%w: app %d is not an object", ErrSchemaInvalid, i)
-		}
-		if _, ok := app["bundle_id"].(string); !ok {
-			return fmt.Errorf("%w: app %d has no bundle_id", ErrSchemaInvalid, i)
-		}
-		// A secret must be a reference, never the value. §14.7: "密钥只保存 secret ref". A literal that looks
-		// like a key is refused so it cannot reach the config document or its audit trail.
-		if secret, ok := app["secret"].(string); ok && secret != "" && !strings.HasPrefix(secret, "secretref:") {
-			return fmt.Errorf("%w: app %d carries a literal secret where a reference is required", ErrSchemaInvalid, i)
 		}
 	}
 	return nil
@@ -488,6 +510,7 @@ func parseAlternateIP(host string) (netip.Addr, bool) {
 type Publisher struct {
 	store  Store
 	signer Signer
+	public *PublicSigner
 	now    func() time.Time
 	// schemaVersion is the schema every document is validated against.
 	schemaVersion int
@@ -516,7 +539,10 @@ type Signer interface {
 
 // Config configures the publisher.
 type Config struct {
-	Signer        Signer
+	Signer Signer
+	// Public signs apps documents. Without it an apps document cannot be published (ErrNoPublicKey); the other
+	// kinds do not need it.
+	Public        *PublicSigner
 	SchemaVersion int
 	Now           func() time.Time
 }
@@ -539,7 +565,7 @@ func NewPublisher(store Store, cfg Config) (*Publisher, error) {
 	if schema == 0 {
 		schema = 1
 	}
-	return &Publisher{store: store, signer: cfg.Signer, now: now, schemaVersion: schema}, nil
+	return &Publisher{store: store, signer: cfg.Signer, public: cfg.Public, now: now, schemaVersion: schema}, nil
 }
 
 // PublishInput is a publish request.
@@ -590,8 +616,15 @@ func (p *Publisher) Publish(ctx context.Context, in PublishInput) (SigVersion, e
 	if err != nil {
 		return SigVersion{}, err
 	}
+	publicSignature := ""
+	if in.Kind == KindApps {
+		if p.public == nil {
+			return SigVersion{}, ErrNoPublicKey
+		}
+		publicSignature = p.public.Sign(in.Kind, version, body)
+	}
 	record := SigVersion{
-		Version: version, Kind: in.Kind, Body: body, Signature: signature,
+		Version: version, Kind: in.Kind, Body: body, Signature: signature, PublicSignature: publicSignature,
 		DryRun: in.DryRun, SchemaVersion: p.schemaVersion,
 		PublishedAtMs: p.now().UnixMilli(), CreatedBy: in.CreatedBy, Cohort: in.Cohort,
 	}

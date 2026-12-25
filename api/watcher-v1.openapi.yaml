@@ -5,7 +5,10 @@ info:
   description: >-
     The official mail watcher (opt-in). A signed-in user hands over a mailbox's app password so the watcher can keep an
     IMAP IDLE on INBOX (or poll it with NOOP where the server has no IDLE, as 163 and 126) and have the control plane
-    push a content-free "new mail" notification. The watcher never fetches a header or a body; it fetches UIDs only. The login is sealed with a per-account data key under a KMS master key and is never
+    push a content-free "new mail" notification. The watcher never fetches a header or a body; of the newest messages
+    it fetches the UIDs and the flags only, to tell whether unread mail came.
+    A POP3 mailbox on its own server is checked every few minutes with one login, UIDL and QUIT; the watcher never
+    sends TOP, RETR or DELE to it. The login is sealed with a per-account data key under a KMS master key and is never
     returned by any route. The server is chosen from the provider presets; a request cannot name a host.
 servers:
   - url: /api/watcher/v1
@@ -78,14 +81,21 @@ paths:
                 server:
                   type: object
                   description: >-
-                    Required for provider imap and ignored otherwise. Port 993 with tls or 143 with starttls. The
-                    host must be a dotted name or a public address; every connection is refused when the name
-                    resolves to a loopback, private, link-local or reserved address (400 server_forbidden).
+                    Required for provider imap and ignored otherwise. For IMAP port 993 with tls or 143 with
+                    starttls; for POP3 port 995 with tls or 110 with starttls. The host must be a dotted name or a
+                    public address; every connection is refused when the name resolves to a loopback, private,
+                    link-local or reserved address (400 server_forbidden). A watcher from before POP3 refuses ports
+                    995 and 110 with 400 invalid_request, so it never reads a POP3 server as IMAP.
                   required: [host, port, tls]
                   properties:
                     host: { type: string, maxLength: 253 }
-                    port: { type: integer, enum: [993, 143] }
+                    port: { type: integer, enum: [993, 143, 995, 110] }
                     tls: { type: string, enum: [tls, starttls] }
+                    protocol:
+                      type: string
+                      enum: [imap, pop3]
+                      default: imap
+                      description: How the mailbox is read. pop3 only with provider imap.
       responses:
         '200':
           description: Watched

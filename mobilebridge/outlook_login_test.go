@@ -63,8 +63,43 @@ func (f *exchangeFixture) snapshot() []wireLine {
 	return append([]wireLine(nil), f.lines...)
 }
 
+// answer scripts the reply to each login by its number, in place of the scenario. It runs on the connection's own
+// goroutine, so it may also take its time.
+func (f *exchangeFixture) answer(reply func(attempt int, inline bool) (goimap.StatusResponseType, goimap.ResponseCode, string)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reply = reply
+}
+
+// attempts counts the logins the server was sent.
+func (f *exchangeFixture) attempts() int {
+	count := 0
+	for _, line := range f.snapshot() {
+		if strings.HasPrefix(line.label, "mode=") {
+			count++
+		}
+	}
+	return count
+}
+
+// waitForAttempts returns once the server has been sent this many logins.
+func (f *exchangeFixture) waitForAttempts(t *testing.T, count int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); f.attempts() < count; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d logins arrived, want %d", f.attempts(), count)
+		}
+	}
+}
+
 // The response chosen by attempt and wire form, never by a secret string.
 func (f *exchangeFixture) respond(attempt int, inline bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+	f.mu.Lock()
+	reply := f.reply
+	f.mu.Unlock()
+	if reply != nil {
+		return reply(attempt, inline)
+	}
 	if f.scenario == wireBad11 {
 		if attempt == 1 {
 			return goimap.StatusResponseTypeBad, "", "Command Argument Error. 11"
@@ -230,18 +265,26 @@ func labelsFor(lines []wireLine) []string {
 	}
 	return out
 }
+
+// A refused mailbox is asked for a second time only while the person waits (adding it, signing in again). In a sync
+// that would double the logins just when Microsoft turns them away. A server that did not understand the first form
+// gets the other one in both.
 func TestBoundedOutlookExchangeRecords(t *testing.T) {
 	scenarios := []struct {
-		name     string
-		code     int
-		expected []string
+		name        string
+		code        int
+		interactive bool
+		expected    []string
 	}{
-		{"mailbox", wireNotConnected, []string{"1:initial/inline", "1:reply NO", "2:challenge/continuation", "2:reply NO"}},
-		{"bad11", wireBad11, []string{"1:initial/inline", "1:reply BAD", "2:challenge/continuation", "2:accepted"}},
+		{"mailbox, person waiting", wireNotConnected, true, []string{"1:initial/inline", "1:reply NO", "2:challenge/continuation", "2:reply NO"}},
+		{"mailbox, in a sync", wireNotConnected, false, []string{"1:initial/inline", "1:reply NO"}},
+		{"bad11, person waiting", wireBad11, true, []string{"1:initial/inline", "1:reply BAD", "2:challenge/continuation", "2:accepted"}},
+		{"bad11, in a sync", wireBad11, false, []string{"1:initial/inline", "1:reply BAD", "2:challenge/continuation", "2:accepted"}},
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
 			cfg, fixture := startOutlookTransfer(t, sc.code)
+			cfg.Interactive = sc.interactive
 			session, err := Dial(cfg, "fixed-test-value", nil)
 			if (err == nil) != (sc.code == wireBad11) {
 				t.Fatalf("unexpected acceptance state: %v", err)
@@ -342,9 +385,9 @@ func TestOutlookInlineAndContinuationLimitsAndBad11Shapes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, fixture := startOutlookTransfer(t, wireLimit)
-			fixture.reply = func(int, bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+			fixture.answer(func(int, bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
 				return tc.reply.Type, tc.reply.Code, tc.reply.Text
-			}
+			})
 			session, err := Dial(cfg, "fixed-test-value", nil)
 			if err == nil {
 				if session != nil {
@@ -361,5 +404,128 @@ func TestOutlookInlineAndContinuationLimitsAndBad11Shapes(t *testing.T) {
 				t.Fatalf("classification %q does not start with %q", kind, tc.kind)
 			}
 		})
+	}
+}
+
+func shortenOutlookLogins(t *testing.T, turn, login time.Duration) {
+	t.Helper()
+	previousTurn, previousLogin := outlookTurnLimit, dialTimeout
+	outlookTurnLimit, dialTimeout = turn, login
+	t.Cleanup(func() { outlookTurnLimit, dialTimeout = previousTurn, previousLogin })
+}
+
+// One login at a time goes to Microsoft. While a mailbox gets no answer, the next one waits for its turn; that wait
+// used to run on its own clock, so the one hanging mailbox made the healthy ones fail with it.
+func TestWaitingForTheSlotDoesNotUseUpTheLogin(t *testing.T) {
+	shortenOutlookLogins(t, 500*time.Millisecond, 900*time.Millisecond)
+	cfg, fixture := startOutlookTransfer(t, wireAccepted)
+	hanging := make(chan struct{})
+	defer close(hanging)
+	fixture.answer(func(attempt int, _ bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+		if attempt == 1 {
+			<-hanging
+		}
+		// Later than what the wait leaves of a login's time, well within a whole one.
+		time.Sleep(500 * time.Millisecond)
+		return goimap.StatusResponseTypeOK, "", ""
+	})
+	first := make(chan error, 1)
+	started := time.Now()
+	go func() {
+		_, err := Dial(cfg, "fixed-test-value", nil)
+		first <- err
+	}()
+	fixture.waitForAttempts(t, 1)
+	session, err := Dial(cfg, "fixed-test-value", nil)
+	if err != nil {
+		t.Fatalf("the login behind the hanging one: %v", err)
+	}
+	defer session.Close()
+	if waited := time.Since(started); waited < outlookTurnLimit {
+		t.Fatalf("the second login did not wait for its turn (%v)", waited)
+	}
+	// The first kept the whole of its own time as well: handing over its turn did not end it.
+	err = <-first
+	requireCode(t, err, CodeTimeout)
+	if err.Error() != "timeout: login: operation timed out" {
+		t.Errorf("err = %v", err)
+	}
+	if took := time.Since(started); took < dialTimeout {
+		t.Errorf("the hanging login was cut after %v", took)
+	}
+}
+
+// Behind a slow proxy a login may take longer than its turn. It is not cut for that.
+func TestASlowLoginOutlivesItsTurn(t *testing.T) {
+	shortenOutlookLogins(t, 100*time.Millisecond, 5*time.Second)
+	cfg, fixture := startOutlookTransfer(t, wireAccepted)
+	fixture.answer(func(int, bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+		time.Sleep(400 * time.Millisecond)
+		return goimap.StatusResponseTypeOK, "", ""
+	})
+	session, err := Dial(cfg, "fixed-test-value", nil)
+	if err != nil {
+		t.Fatalf("a login longer than its turn: %v", err)
+	}
+	session.Close()
+}
+
+// The person's own login goes before those of the syncs; one that is given up leaves the queue; a turn ends once,
+// however it ends.
+func TestOutlookTurnsGoToThePersonFirst(t *testing.T) {
+	shortenOutlookLogins(t, time.Minute, time.Minute)
+	endFirst, err := waitForOutlookLogin(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waiting := func() int {
+		outlookLogins.Lock()
+		defer outlookLogins.Unlock()
+		return len(outlookLogins.waiting)
+	}
+	order := make(chan string, 2)
+	var done sync.WaitGroup
+	queue := func(name string, interactive bool) {
+		before := waiting()
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			end, err := waitForOutlookLogin(context.Background(), interactive)
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+				return
+			}
+			order <- name
+			end()
+			end()
+		}()
+		for waiting() == before {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	queue("sync", false)
+	gone, giveUp := context.WithCancel(context.Background())
+	given := make(chan error, 1)
+	go func() {
+		_, err := waitForOutlookLogin(gone, true)
+		given <- err
+	}()
+	for waiting() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	giveUp()
+	if err := <-given; err != context.Canceled {
+		t.Fatalf("given up: %v", err)
+	}
+	queue("person", true)
+	endFirst()
+	done.Wait()
+	if first, second := <-order, <-order; first != "person" || second != "sync" {
+		t.Fatalf("order = %s, %s", first, second)
+	}
+	outlookLogins.Lock()
+	defer outlookLogins.Unlock()
+	if outlookLogins.busy || len(outlookLogins.waiting) != 0 {
+		t.Fatal("the queue is not empty after the last login")
 	}
 }

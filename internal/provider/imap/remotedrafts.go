@@ -289,9 +289,10 @@ func (s *Supervisor) storeRemoteDraft(ctx context.Context, mailbox domain.Mailbo
 		Subject: fetched.Envelope.Subject, BodyText: parsed.Text, Status: "draft", RemoteSyncState: "synced",
 		RemoteMailboxID: &mailboxID, RemoteUIDValidity: &validity, RemoteUID: &uid, RemoteUpdatedAt: &remoteTime,
 		// The row holds recipients, subject and text only. A copy with attachments,
-		// or one too large to fetch inline (no body at all), is shown but never
-		// saved over or sent from here (2026-12-01 R02).
-		RemoteIncomplete: (len(raw) == 0 && fetched.RFC822Size > 0) || hasAttachmentParts(fetched.BodyStructure),
+		// one too large to fetch inline (no body at all), or one whose structure the
+		// server could not give, is shown but never saved over or sent from here
+		// (2026-12-01 R02).
+		RemoteIncomplete: (len(raw) == 0 && fetched.RFC822Size > 0) || fetched.BodyStructure == nil || hasAttachmentParts(fetched.BodyStructure),
 		CreatedAt:        remoteTime, UpdatedAt: remoteTime,
 	}
 	if parsed.Subject != "" {

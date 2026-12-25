@@ -167,7 +167,7 @@ func (s *Supervisor) moveToMailbox(ctx context.Context, client *imapclient.Clien
 		if moveErr != nil {
 			return moveErr
 		}
-		return s.repo.MoveMessageLocation(ctx, messageID, location.Mailbox.ID, destination.ID, firstDestinationUID(data.DestUIDs))
+		return s.recordMove(ctx, client, messageID, location, destination, firstDestinationUID(data.DestUIDs))
 	}
 	// COPY + \Deleted + expunge is the fallback. The expunge is not optional: the
 	// local row is dropped from the source mailbox either way, so a message left
@@ -223,7 +223,39 @@ func (s *Supervisor) moveToMailbox(ctx context.Context, client *imapclient.Clien
 	if copyData != nil {
 		destinationUID = firstDestinationUID(copyData.DestUIDs)
 	}
-	return s.repo.MoveMessageLocation(ctx, messageID, location.Mailbox.ID, destination.ID, destinationUID)
+	return s.recordMove(ctx, client, messageID, location, destination, destinationUID)
+}
+
+// recordMove files the row where the provider just put the message. A server that did
+// not say where is asked by Message-ID: left to the destination's next sync, mail older
+// than the first import's 30 days was never found in a folder not synced before, and
+// was then in no folder at all.
+func (s *Supervisor) recordMove(ctx context.Context, client *imapclient.Client, messageID int64, location ports.MessageLocation, destination domain.Mailbox, uid *uint32) error {
+	if uid == nil {
+		uid = s.findMoved(ctx, client, messageID, destination)
+	}
+	return s.repo.MoveMessageLocation(ctx, messageID, location.Mailbox.ID, destination.ID, uid)
+}
+
+// findMoved returns the UID of a message in the folder it was just moved to, or nil when
+// it cannot be told. The move has happened, so nothing here is an error to report. The
+// newest match is taken: UIDs only grow, and an older one is a copy that was already
+// there. A UID under another UIDVALIDITY than the stored one is no use, because the
+// next sync resets the folder.
+func (s *Supervisor) findMoved(ctx context.Context, client *imapclient.Client, messageID int64, destination domain.Mailbox) *uint32 {
+	message, _, err := s.repo.GetMessage(ctx, messageID)
+	if err != nil || message.RFCMessageID == nil {
+		return nil
+	}
+	if err := selectForStoredUID(client, destination, &goimap.SelectOptions{ReadOnly: true}); err != nil {
+		return nil
+	}
+	uids, err := searchMessageID(client, *message.RFCMessageID)
+	if err != nil || len(uids) == 0 {
+		return nil
+	}
+	uid := uint32(slices.Max(uids))
+	return &uid
 }
 
 // noPendingDeletes reports whether the selected mailbox currently holds no

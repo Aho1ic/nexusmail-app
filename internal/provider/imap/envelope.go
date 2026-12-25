@@ -16,8 +16,8 @@ var envelopeSection = &goimap.FetchItemBodySection{Specifier: goimap.PartSpecifi
 
 // fillEnvelopes builds each message's Envelope from its fetched header, so
 // everything downstream keeps reading fetched.Envelope. A message whose header
-// is missing keeps a nil Envelope and fails ingest the way a missing ENVELOPE
-// did.
+// is missing keeps a nil Envelope, which is how fetchNewMessages knows to ask for
+// it again.
 func fillEnvelopes(messages []*imapclient.FetchMessageBuffer) {
 	for _, fetched := range messages {
 		if raw := fetched.FindBodySection(envelopeSection); raw != nil {

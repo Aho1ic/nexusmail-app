@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	goimap "github.com/emersion/go-imap/v2"
+
+	"nexusmail/internal/mail"
 )
 
 func TestParsedReaderPresentationCarriesSanitizedVariantsAndSafeInlineImages(t *testing.T) {
@@ -154,6 +156,35 @@ func TestReaderListsAttachmentsAndSavesOneToAFile(t *testing.T) {
 		t.Fatalf("temporary files left behind: %v", leftovers)
 	}
 
+	// The original, whole and unread, for an export.
+	original := filepath.Join(t.TempDir(), "export", "2.eml")
+	size, err := session.SaveRawMessage("INBOX", 2, mailbox.Validity, original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written, err := os.ReadFile(original); err != nil || !bytes.Equal(written, raw) || size != int64(len(raw)) {
+		t.Fatalf("original = %d bytes (%v), want %d", len(written), err, len(raw))
+	}
+	session.mu.Lock()
+	flagged, err := session.client.Fetch(goimap.UIDSetNum(2), &goimap.FetchOptions{Flags: true}).Collect()
+	session.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range flagged {
+		for _, flag := range item.Flags {
+			if flag == goimap.FlagSeen {
+				t.Fatal("saving the original marked the message seen")
+			}
+		}
+	}
+	if _, err := session.SaveRawMessage("INBOX", 2, mailbox.Validity+1, original+".x"); err == nil {
+		t.Fatal("stale epoch accepted for the original")
+	}
+	if _, err := session.SaveRawMessage("INBOX", 2, mailbox.Validity, "2.eml"); err == nil {
+		t.Fatal("relative path accepted for the original")
+	}
+
 	for name, call := range map[string]func() error{
 		"missing index": func() error { _, err := session.SaveAttachment("INBOX", 2, mailbox.Validity, 5, dest+".x"); return err },
 		"relative path": func() error {
@@ -180,7 +211,7 @@ func TestReaderListsAttachmentsAndSavesOneToAFile(t *testing.T) {
 }
 
 func TestParsedMessageCarriesListUnsubscribe(t *testing.T) {
-	raw := []byte("From: News <news@list.example.com>\r\nSubject: Weekly\r\n" +
+	raw := []byte("From: News <news@list.example.com>\r\nSubject: Weekly\r\nList-Id: Weekly <Weekly.List.Example.com>\r\n" +
 		"List-Unsubscribe: <mailto:leave@list.example.com?subject=unsubscribe>, <https://list.example.com/u/abc>\r\n" +
 		"List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n" +
 		"Content-Type: text/plain\r\n\r\nHello\r\n")
@@ -197,7 +228,10 @@ func TestParsedMessageCarriesListUnsubscribe(t *testing.T) {
 		t.Fatalf("unsubscribe = %q %q %v", parsed.UnsubscribeHTTPS, parsed.UnsubscribeMailto, parsed.UnsubscribeOneClick)
 	}
 	// The Swift side decodes these exact keys (BridgeParsed.CodingKeys); a rename must fail here first.
-	for _, key := range []string{`"UnsubscribeHTTPS"`, `"UnsubscribeMailto"`, `"UnsubscribeOneClick"`} {
+	if parsed.UnsubscribeListID != "weekly.list.example.com" {
+		t.Fatalf("list id = %q", parsed.UnsubscribeListID)
+	}
+	for _, key := range []string{`"UnsubscribeHTTPS"`, `"UnsubscribeMailto"`, `"UnsubscribeOneClick"`, `"UnsubscribeListID"`} {
 		if !strings.Contains(encoded, key) {
 			t.Fatalf("encoded message lacks %s", key)
 		}
@@ -213,6 +247,71 @@ func TestParsedMessageCarriesListUnsubscribe(t *testing.T) {
 	}
 	if none.UnsubscribeHTTPS != "" || none.UnsubscribeMailto != "" || none.UnsubscribeOneClick {
 		t.Fatal("a message without List-Unsubscribe offered a way to unsubscribe")
+	}
+}
+
+func TestParsedMessageCarriesPhishingSignals(t *testing.T) {
+	raw := []byte("From: \"PayPal Support\" <paypal.help.desk@gmail.com>\r\nSubject: Your account is limited\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<p>Sign in at <a href="https://login-pp.xyz/a">www.paypal.com</a></p>` + "\r\n")
+	encoded, err := ParseMIMEJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed ParsedMessage
+	if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	var signals []mail.PhishingSignal
+	if err := json.Unmarshal([]byte(parsed.PhishingJSON), &signals); err != nil {
+		t.Fatalf("PhishingJSON %q: %v", parsed.PhishingJSON, err)
+	}
+	kinds := map[string]bool{}
+	for _, signal := range signals {
+		kinds[signal.Kind] = true
+	}
+	if !kinds[mail.PhishingBrandDisplayName] || !kinds[mail.PhishingLinkTextMismatch] {
+		t.Fatalf("signals = %+v", signals)
+	}
+	// The Swift side decodes this key (BridgeParsed.CodingKeys).
+	if !strings.Contains(encoded, `"PhishingJSON"`) {
+		t.Fatal("encoded message lacks PhishingJSON")
+	}
+
+	quiet, err := ParseMIMEJSON([]byte("From: PayPal <service@paypal.com>\r\nSubject: Receipt\r\n\r\nThanks\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain ParsedMessage
+	if err := json.Unmarshal([]byte(quiet), &plain); err != nil {
+		t.Fatal(err)
+	}
+	if plain.PhishingJSON != "" {
+		t.Fatalf("PayPal's own mail has signals: %s", plain.PhishingJSON)
+	}
+}
+
+func TestApplySenderAuthAddsTheVerdict(t *testing.T) {
+	var verified ParsedMessage
+	applySenderAuth(&verified, mail.SenderAuth{VerifiedDomain: "paypal.com", FromDomain: "paypal.com"})
+	if verified.VerifiedDomain != "paypal.com" || verified.PhishingJSON != "" {
+		t.Fatalf("verified = %+v", verified)
+	}
+
+	failed := ParsedMessage{PhishingJSON: `[{"kind":"brand-display-name","level":"danger","brand":"PayPal"}]`}
+	applySenderAuth(&failed, mail.SenderAuth{DMARCFailed: true, FromDomain: "example-shop.com"})
+	var signals []mail.PhishingSignal
+	if err := json.Unmarshal([]byte(failed.PhishingJSON), &signals); err != nil {
+		t.Fatal(err)
+	}
+	if len(signals) != 2 || signals[0].Kind != mail.PhishingBrandDisplayName ||
+		signals[1] != (mail.PhishingSignal{Kind: mail.PhishingSenderUnverified, Level: mail.PhishingLevelCaution, Actual: "example-shop.com"}) {
+		t.Fatalf("signals = %+v", signals)
+	}
+	// The Swift side decodes this key (BridgeParsed.CodingKeys).
+	encoded, _ := json.Marshal(verified)
+	if !strings.Contains(string(encoded), `"VerifiedDomain"`) {
+		t.Fatal("encoded message lacks VerifiedDomain")
 	}
 }
 
@@ -234,5 +333,39 @@ func TestParsedMessageCarriesTheSignInLink(t *testing.T) {
 	// The Swift side decodes this key (BridgeParsed.CodingKeys).
 	if !strings.Contains(encoded, `"SignInLink"`) {
 		t.Fatal("encoded message lacks SignInLink")
+	}
+}
+
+// The corpus mail with the everyday kinds of buttons, as the app receives it: each keeps the colour its white label
+// stands on and the address it leads to, with the pictures blocked and with them allowed.
+func TestParsedMessageKeepsItsButtons(t *testing.T) {
+	raw, err := os.ReadFile("../tests/fixtures/mail/native-reader/11-buttons.eml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := ParseMIMEJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed ParsedMessage
+	if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	const verify = "https://signup.example.invalid/verify?token=3f9c&lang=en"
+	for name, body := range map[string]string{"blocked": parsed.HTML, "allowed": parsed.RemoteImagesHTML} {
+		for _, want := range []string{
+			`href="` + strings.ReplaceAll(verify, "&", "&amp;") + `"`, "background-color: #C74634", "linear-gradient(180deg,#1c7bd0 0%,#0572ce 100%)",
+			`href="https://signup.example.invalid/survey?id=7"`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: %q is gone: %s", name, want, body)
+			}
+		}
+	}
+	if strings.Contains(parsed.HTML, "url(") || !strings.Contains(parsed.RemoteImagesHTML, `background-image:url(&#34;https://track.invalid/cell.png&#34;)`) {
+		t.Errorf("the cell's picture did not wait for consent, or did not come back with it")
+	}
+	if parsed.SignInLink != verify {
+		t.Errorf("SignInLink = %q, want the button's address", parsed.SignInLink)
 	}
 }

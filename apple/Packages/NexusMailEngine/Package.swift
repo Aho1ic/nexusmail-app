@@ -63,7 +63,10 @@ let package = Package(
             ],
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency")
-            ]
+            ],
+            // Go's resolver reaches the system's res_ninit (libresolv) for the CNAME lookup discovery makes
+            // (`autodiscover.<domain>`, mobilebridge/discovery.go); every client of the engine links it through here.
+            linkerSettings: [.linkedLibrary("resolv")]
         ),
         .testTarget(
             name: "NexusMailEngineTests",

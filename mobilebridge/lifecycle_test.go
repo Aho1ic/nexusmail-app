@@ -6,9 +6,12 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	goimap "github.com/emersion/go-imap/v2"
 )
 
 // These tests cover the bridge's lifecycle guarantees: every command can be
@@ -313,5 +316,210 @@ func TestQuietIdleOutlivesTheStallWindow(t *testing.T) {
 	changed, err := session.WaitIdle(7, nil)
 	if err != nil || changed {
 		t.Fatalf("a quiet IDLE ended with changed=%v err=%v; silence must not count as a stall", changed, err)
+	}
+}
+
+// startSilenceCuttingPath forwards connections to target and closes one that carried nothing for limit, as proxies do.
+func startSilenceCuttingPath(t *testing.T, target int, limit time.Duration) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			client, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			server, dialErr := net.Dial("tcp", net.JoinHostPort("localhost", strconv.Itoa(target)))
+			if dialErr != nil {
+				_ = client.Close()
+				continue
+			}
+			cut := time.AfterFunc(limit, func() { _ = client.Close(); _ = server.Close() })
+			forward := func(to, from net.Conn) {
+				buffer := make([]byte, 32<<10)
+				for {
+					n, readErr := from.Read(buffer)
+					cut.Reset(limit)
+					if _, writeErr := to.Write(buffer[:n]); readErr != nil || writeErr != nil {
+						_ = to.Close()
+						return
+					}
+				}
+			}
+			go forward(server, client)
+			go forward(client, server)
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+// A watch says nothing for minutes, and a proxy on the way closes a connection that carries nothing for a while. IDLE
+// is re-issued before that. That exchange is not a change: whoever waits is not woken for it.
+func TestIdleIsRenewedBeforeThePathCutsIt(t *testing.T) {
+	previous := idleRestart
+	idleRestart = 300 * time.Millisecond
+	t.Cleanup(func() { idleRestart = previous })
+
+	server := startStubIMAPServer(t)
+	session, err := Dial(&ConnectConfig{
+		Host: "localhost", Port: startSilenceCuttingPath(t, server.port, 600*time.Millisecond), Username: "user", TLSMode: "implicit",
+	}, "secret", nil)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	if err := session.StartIdle("INBOX", nil); err != nil {
+		t.Fatalf("StartIdle failed: %v", err)
+	}
+	changed, err := session.WaitIdle(3, nil)
+	if err != nil || changed {
+		t.Fatalf("after ten renewals: changed=%v err=%v, want a live and quiet watch", changed, err)
+	}
+	// Mail is still announced under a later IDLE.
+	if err := seedMessage(server.user); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := session.WaitIdle(5, nil); err != nil || !changed {
+		t.Fatalf("new mail after the renewals: changed=%v err=%v", changed, err)
+	}
+}
+
+// The shipped values: every renewal falls inside the 300 seconds after which proxies commonly close a silent path.
+func TestIdleRenewalStaysInsideFiveMinutes(t *testing.T) {
+	for range 1000 {
+		if wait := idleRestart - idleJitter(idleRestart); wait > 4*time.Minute || wait < 3*time.Minute {
+			t.Fatalf("renewed after %v", wait)
+		}
+	}
+}
+
+// idleRefusingFixture accepts the first login and answers every later one with reply.
+func idleRefusingFixture(t *testing.T, reply func(attempt int) (goimap.StatusResponseType, goimap.ResponseCode, string)) (*Session, *exchangeFixture) {
+	t.Helper()
+	cfg, fixture := startOutlookTransfer(t, wireAccepted)
+	fixture.answer(func(attempt int, _ bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+		if attempt == 1 {
+			return goimap.StatusResponseTypeOK, "", ""
+		}
+		return reply(attempt)
+	})
+	session, err := Dial(cfg, "fixed-test-value", nil)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	return session, fixture
+}
+
+// A watch that cannot start says what the server said. It used to report "canceled" whatever the reason was. Its login
+// is never the person's, so a refused mailbox is asked for once, also on a session opened to add it.
+func TestStartIdleSaysWhyItFailed(t *testing.T) {
+	session, fixture := idleRefusingFixture(t, func(int) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+		return goimap.StatusResponseTypeNo, "", "User is authenticated but not connected."
+	})
+	err := session.StartIdle("INBOX", nil)
+	requireCode(t, err, CodeProtocol)
+	if !strings.HasPrefix(err.Error(), "protocol: login: mode=inline") || !strings.Contains(err.Error(), "kind=mailbox_not_connected") {
+		t.Fatalf("err = %v", err)
+	}
+	if got := fixture.attempts(); got != 2 {
+		t.Fatalf("%d logins, want the session's own and one for the watch", got)
+	}
+	fixture.answer(func(int, bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+		return goimap.StatusResponseTypeNo, goimap.ResponseCodeExpired, "expired"
+	})
+	requireCode(t, session.StartIdle("INBOX", nil), CodeAuthFailed)
+
+	// A caller that gives up is told that, not what the server might have said.
+	handle := NewCancelHandle()
+	hanging := make(chan struct{})
+	defer close(hanging)
+	fixture.answer(func(int, bool) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+		<-hanging
+		return goimap.StatusResponseTypeNo, "", ""
+	})
+	go func() {
+		fixture.waitForAttempts(t, 4)
+		handle.Cancel()
+	}()
+	requireCode(t, session.StartIdle("INBOX", handle), CodeCanceled)
+}
+
+// The watch logs in beside the session's commands: they are not held up by a login that takes long, and giving the
+// watch up or closing the session ends that login.
+func TestCommandsGoOnWhileIdleLogsIn(t *testing.T) {
+	hanging := make(chan struct{})
+	defer close(hanging)
+	session, fixture := idleRefusingFixture(t, func(int) (goimap.StatusResponseType, goimap.ResponseCode, string) {
+		<-hanging
+		return goimap.StatusResponseTypeNo, "", ""
+	})
+	start := func() chan error {
+		before := fixture.attempts()
+		failed := make(chan error, 1)
+		go func() { failed <- session.StartIdle("INBOX", nil) }()
+		fixture.waitForAttempts(t, before+1)
+		return failed
+	}
+	ends := func(failed chan error) {
+		t.Helper()
+		select {
+		case err := <-failed:
+			requireCode(t, err, CodeCanceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the login of the watch went on")
+		}
+	}
+
+	first := start()
+	asked := time.Now()
+	if _, err := session.ListFoldersJSON(); err != nil {
+		t.Fatalf("a command beside the watch's login: %v", err)
+	}
+	if took := time.Since(asked); took > 2*time.Second {
+		t.Fatalf("the command waited %v for the watch's login", took)
+	}
+	requireCode(t, session.StartIdle("INBOX", nil), CodeInvalidArgument)
+	if err := session.StopIdle(); err != nil {
+		t.Fatal(err)
+	}
+	ends(first)
+
+	second := start()
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ends(second)
+}
+
+// 163 and 126 have no IDLE. The command connection knows that; a second login to find out would be one for nothing.
+func TestAServerWithoutIdleCostsNoSecondLogin(t *testing.T) {
+	config, server := startNeteaseIMAPServer(t, true, false)
+	session, err := Dial(config, "authorization-code", nil)
+	if err != nil {
+		t.Fatalf("Dial failed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	err = session.StartIdle("INBOX", nil)
+	requireCode(t, err, CodeProtocol)
+	if !strings.Contains(err.Error(), "does not advertise IDLE") {
+		t.Fatalf("err = %v", err)
+	}
+	logins := 0
+	commands, _ := server.seen()
+	for _, command := range commands {
+		if command == "LOGIN" {
+			logins++
+		}
+	}
+	if logins != 1 {
+		t.Fatalf("%d logins, want 1: %v", logins, commands)
+	}
+	if _, err := session.SelectFolderJSON("INBOX"); err != nil {
+		t.Fatalf("the session after asking: %v", err)
 	}
 }

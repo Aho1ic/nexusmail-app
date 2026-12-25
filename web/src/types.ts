@@ -157,3 +157,26 @@ export type DNSRecord = {
 export type DomainDNSInfo = {
   dns_records: DNSRecord[]; cf_worker_snippet?: string;
 }
+
+// Where notifications of new inbox mail go (Settings › 推送到手机). The address and the token are never returned:
+// url_hint names the host, has_token says a token is stored. account_ids is empty for every account. enabled is
+// false both when the owner turned the target off and when five failures in a row paused it; last_error is then
+// the latest failure's reason code.
+export type PushFormat = 'bark' | 'ntfy' | 'gotify' | 'json'
+export type PushTarget = {
+  id: string; name: string; format: PushFormat; url_hint: string; has_token: boolean; account_ids: number[];
+  include_sender: boolean; include_subject: boolean; include_code: boolean; include_link: boolean;
+  enabled: boolean; failures: number; last_error: string; last_delivered_at: number; created_at: number; updated_at: number;
+}
+export type PushTargetInput = Partial<{
+  name: string; format: PushFormat; url: string; token: string; account_ids: number[];
+  include_sender: boolean; include_subject: boolean; include_code: boolean; include_link: boolean; enabled: boolean;
+}>
+export type PushTargetList = { items: PushTarget[]; limit: number; allow_private: boolean; link_available: boolean }
+
+// A personal API token as the settings page sees it; the token itself is returned once, by createAPIToken.
+export type APITokenScope = 'mail.read' | 'mail.attachments' | 'mail.organize' | 'mail.drafts' | 'temp.read'
+export type APIToken = {
+  id: string; name: string; scopes: APITokenScope[]; created_at: number; expires_at: number; last_used_at: number; expired: boolean;
+}
+export type APITokenList = { items: APIToken[]; scopes: APITokenScope[]; expiry_days: number[] }
