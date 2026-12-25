@@ -35,6 +35,11 @@ public enum PlatformErrorReason {
     public static let mailboxEpochChanged = "mailbox_epoch_changed"
     /// The official watcher refused a mailbox's own server because it is not on the public internet.
     public static let serverForbidden = "server_forbidden"
+    /// This device holds no official account session, or the control plane has ended the one it held. Asking again
+    /// changes nothing until someone signs in, so whatever repeats a request stops on it.
+    public static let signedOut = "signed_out"
+    /// The official service makes no new temporary mailboxes at the moment; the message is the published sentence.
+    public static let temporaryMailClosed = "temporary_mail_closed"
 }
 
 /// A structured platform error conforming to Error, Sendable, and OpenAPI schema.
@@ -63,6 +68,17 @@ public struct PlatformError: Error, Hashable, Sendable, Codable, CustomStringCon
 
     public var description: String {
         "[\(code.rawValue)] \(message) (HTTP \(httpStatus))"
+    }
+
+    /// The official account is signed out on this device (`PlatformErrorReason.signedOut`). Being offline, a 5xx or an
+    /// unreadable Keychain is never this.
+    public var isSignedOut: Bool { reason == PlatformErrorReason.signedOut }
+
+    public static func signedOut(_ message: String, requestId: String? = nil) -> PlatformError {
+        PlatformError(
+            code: .authenticationRequired, message: message, requestId: requestId, httpStatus: 401,
+            reason: PlatformErrorReason.signedOut
+        )
     }
 
     /// Determines if this error is transient and safe for automatic retry with backoff.

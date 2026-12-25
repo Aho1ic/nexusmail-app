@@ -290,6 +290,7 @@ func TestRelayPinsTheCheckedAddressThroughTheProxy(t *testing.T) {
 func TestRelayTargetPolicy(t *testing.T) {
 	cases := map[string]bool{
 		"imap.gmail.com:993": true, "smtp.gmail.com:465": true, "smtp.gmail.com:587": true, "imap.qq.com:143": true,
+		"pop.example.com:995": true, "pop.example.com:110": true, "pop.example.com:109": false,
 		"oauth2.googleapis.com:443": true, "login.microsoftonline.com:443": true, "OAUTH2.GOOGLEAPIS.COM.:443": true,
 		"graph.microsoft.com:443": true, "outlook.office.com:443": true, "graph.microsoft.com:80": false,
 		"accounts.google.com:443": false, "imap.gmail.com:443": false, "imap.gmail.com:25": false,
@@ -669,5 +670,156 @@ func TestRouteStatusSaysWhyTheRelayFailed(t *testing.T) {
 	_ = conn.Close()
 	if got := GetMailRelayRouteStatus().LastFailure; got != "" {
 		t.Fatalf("last failure after a success = %q", got)
+	}
+}
+
+// shortenRelay sets the limits of opening a tunnel for one test. Called before the relay starts, so that they are put
+// back after it has stopped.
+func shortenRelay(t *testing.T, handshake, connect, tunnel time.Duration) {
+	t.Helper()
+	oldHandshake, oldConnect, oldTunnel := relayHandshakeTimeout, relayConnectTimeout, relayTunnelTimeout
+	relayHandshakeTimeout, relayConnectTimeout, relayTunnelTimeout = handshake, connect, tunnel
+	t.Cleanup(func() {
+		relayHandshakeTimeout, relayConnectTimeout, relayTunnelTimeout = oldHandshake, oldConnect, oldTunnel
+	})
+}
+
+// The Mac may need its own proxy to reach a mail server far away, which takes longer than two devices on one network
+// need to shake hands. The phone waits for that, and says which of the two it was when it runs out.
+func TestThePhoneWaitsForTheMacsOwnConnection(t *testing.T) {
+	shortenRelay(t, 300*time.Millisecond, 1500*time.Millisecond, 5*time.Second)
+	relay := startTestRelay(t, map[string][]string{
+		"slow.example.com": {"93.184.216.34"}, "stuck.example.com": {"142.250.0.95"},
+	}, startGreetingServer(t))
+	reach := relay.server.dial
+	relay.server.dial = func(ctx context.Context, address string) (net.Conn, error) {
+		if strings.HasPrefix(address, "142.250.0.95") {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		time.Sleep(700 * time.Millisecond)
+		return reach(ctx, address)
+	}
+	route := relay.route(relay.key)
+	conn, err := route.dial(context.Background(), "slow.example.com:993")
+	if err != nil {
+		t.Fatalf("a server the Mac needs longer for than the handshake may take: %v", err)
+	}
+	readGreeting(t, conn)
+	_ = conn.Close()
+	if got := GetMailRelayRouteStatus().LastFailure; got != "" {
+		t.Fatalf("last failure after a success = %q", got)
+	}
+
+	started := time.Now()
+	if _, err := route.dial(context.Background(), "stuck.example.com:993"); err == nil {
+		t.Fatal("a server nobody reaches connected")
+	}
+	if took := time.Since(started); took < relayConnectTimeout-100*time.Millisecond || took > relayConnectTimeout+time.Second {
+		t.Fatalf("given up after %v", took)
+	}
+	// Either end may see its limit first; the Mac's answer has no more to say than that it did not get there.
+	got := GetMailRelayRouteStatus().LastFailure
+	if got != "the Mac could not reach the mail server in time" && got != errRelayUnreachable.Error() {
+		t.Fatalf("last failure = %q", got)
+	}
+}
+
+// startSilentRelay is something at the Mac's address that goes silent: at once (a Mac that went to sleep), or once it has
+// the request (an older app, whose answer came too late to be sent).
+func startSilentRelay(t *testing.T, key []byte, answersHandshake bool) (*relayRoute, *atomic.Int32) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	var asked atomic.Int32
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			asked.Add(1)
+			go func() {
+				defer conn.Close()
+				hello := make([]byte, len(relayMagic)+relayNonceSize)
+				if _, err := io.ReadFull(conn, hello); err != nil {
+					return
+				}
+				if answersHandshake {
+					nonce := make([]byte, relayNonceSize)
+					_, _ = conn.Write(append(nonce, relayProof(key, relayServerLabel, hello[len(relayMagic):], nonce)...))
+				}
+				_, _ = io.Copy(io.Discard, conn)
+			}()
+		}
+	}()
+	return &relayRoute{addresses: []string{listener.Addr().String()}, key: key, preferred: map[string]time.Time{}}, &asked
+}
+
+func TestTheRouteStatusTellsASleepingMacFromASlowServer(t *testing.T) {
+	shortenRelay(t, 200*time.Millisecond, 400*time.Millisecond, 5*time.Second)
+	key := []byte(strings.Repeat("k", relayKeySize))
+	for answersHandshake, want := range map[bool]string{
+		false: "the Mac did not answer in time",
+		true:  "the Mac could not reach the mail server in time",
+	} {
+		route, _ := startSilentRelay(t, key, answersHandshake)
+		if _, err := route.dial(context.Background(), "imap.example.com:993"); err == nil {
+			t.Fatal("a silent Mac opened a tunnel")
+		}
+		if got := GetMailRelayRouteStatus().LastFailure; got != want {
+			t.Errorf("handshake answered: %v: last failure = %q, want %q", answersHandshake, got, want)
+		}
+	}
+	// The tunnel's own limit, met while the Mac was at work, is the slow server as well.
+	relayConnectTimeout, relayTunnelTimeout = 5*time.Second, 300*time.Millisecond
+	route, _ := startSilentRelay(t, key, true)
+	_, err := route.dial(context.Background(), "imap.example.com:993")
+	if got := GetMailRelayRouteStatus().LastFailure; err == nil || got != "the Mac could not reach the mail server in time" {
+		t.Errorf("%v: last failure = %q", err, got)
+	}
+	// A check-in reaches nobody's server.
+	listener := route.addresses[0]
+	err = PingMailRelay(listener, base64.StdEncoding.EncodeToString(key), "iPhone")
+	requireCode(t, err, CodeTimeout)
+}
+
+// A server that once failed on the phone's own path goes through the Mac first. When the Mac does not get there either,
+// the phone's path still has its share of the login's time, and the Mac is not asked a second time.
+func TestARelayThatFailsLeavesTimeForThePhonesOwnPath(t *testing.T) {
+	if left := dialTimeout - relayTunnelTimeout; left < 8*time.Second {
+		t.Errorf("a login has %v left after the relay", left)
+	}
+	if relayTunnelTimeout < relayConnectTimeout {
+		t.Error("the Mac has less than its time to reach the server")
+	}
+	shortenRelay(t, 200*time.Millisecond, 400*time.Millisecond, 500*time.Millisecond)
+	server := startGreetingServer(t)
+	original := directDial
+	directDial = func(ctx context.Context, _ string, _ time.Duration) (net.Conn, error) {
+		// Longer than the relay's head start, so a second try of the relay would have begun beside it.
+		select {
+		case <-time.After(relayHeadStart + 300*time.Millisecond):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return (&net.Dialer{}).DialContext(ctx, "tcp", server)
+	}
+	t.Cleanup(func() { directDial = original })
+	route, asked := startSilentRelay(t, []byte(strings.Repeat("k", relayKeySize)), true)
+	route.prefer("imap.gmail.com")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := route.mailDial(ctx, "imap.gmail.com:993", tcpConnectTimeout)
+	if err != nil {
+		t.Fatalf("mailDial: %v", err)
+	}
+	readGreeting(t, conn)
+	_ = conn.Close()
+	if got := asked.Load(); got != 1 {
+		t.Fatalf("the Mac was asked %d times", got)
 	}
 }

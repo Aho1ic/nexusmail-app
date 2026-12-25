@@ -167,9 +167,16 @@ final class FakeGraph: GraphHTTP, @unchecked Sendable {
                 let limit = try! Date(String(filter[range.upperBound...]), strategy: .iso8601)
                 list = list.filter { Double($0.ms) / 1000 <= limit.timeIntervalSince1970 }
             }
+            let byMessageID = query["$filter"]?.hasPrefix("internetMessageId eq ") == true
+            if byMessageID { list = list.filter { query["$filter"] == "internetMessageId eq '<\($0.id)@example.test>'" } }
             let top = Int(query["$top"] ?? "10") ?? 10
             let skip = Int(query["$skip"] ?? "0") ?? 0
-            var page: [String: Any] = ["value": list.dropFirst(skip).prefix(top).map(json)]
+            let values = list.dropFirst(skip).prefix(top).map { message -> [String: Any] in
+                var value = json(message)
+                if byMessageID { value["internetMessageId"] = "<\(message.id)@example.test>" }
+                return value
+            }
+            var page: [String: Any] = ["value": values]
             if skip + top < list.count {
                 var next = URLComponents(url: url, resolvingAgainstBaseURL: false)!
                 next.queryItems = (next.queryItems ?? []).filter { $0.name != "$skip" } + [URLQueryItem(name: "$skip", value: String(skip + top))]
@@ -289,6 +296,25 @@ struct GraphMailSessionTests {
         }
     }
 
+    /// Archived mail is found in Archive by its Message-ID, though 60 newer messages are there.
+    @Test func aMovedMessageIsFoundByItsMessageID() async throws {
+        let (db, profile, account) = try fixture()
+        let graph = FakeGraph()
+        graph.add("old", minutes: 1, subject: "Plan")
+        for minute in 2...61 { graph.add("a\(minute)", minutes: Int64(minute), folder: "F-archive") }
+        let mail = session(db, account, graph)
+        let uid = try #require(try await mail.latestHeaders(folder: "INBOX", limit: 10).first?.uid)
+        let inbox = try await mail.folderState(name: "INBOX")
+        try await mail.archiveMessage(folder: "INBOX", uidvalidity: inbox.uidvalidity, uid: uid)
+        let coordinator = SyncCoordinator(db: db, profileId: profile, accountId: account, session: mail)
+        try await coordinator.cacheMessage(folderName: "Archive", messageID: "<old@example.test>")
+        let cached = try db.query(sql: "SELECT subject FROM messages WHERE header_message_id = '<old@example.test>';")
+        #expect(cached.count == 1 && cached.first?["subject"] as? String == "Plan")
+        let archive = try await mail.folderState(name: "Archive")
+        #expect(try await mail.find(folder: "Archive", uidvalidity: archive.uidvalidity, messageID: "<it's@example.test>").isEmpty)
+        #expect(graph.urls.last?.removingPercentEncoding?.contains("eq '<it''s@example.test>'") == true)
+    }
+
     @Test func changesGoToTheMessagesGraphNames() async throws {
         let (db, _, account) = try fixture()
         let graph = FakeGraph()
@@ -402,6 +428,8 @@ struct GraphMailSessionTests {
         let folders = try await session(db, account, graph).listFolders()
         #expect(folders.map(\.name).sorted() == ["Archive", "Deleted Items", "INBOX", "Sent Items"])
         #expect(folders.first { $0.name == "Archive" }?.attributes == [])
+        // The list says that folders may be missing from it.
+        #expect(folders.first { $0.name == "INBOX" }?.attributes == [FolderDTO.partialList])
     }
 
     private func uid(_ db: SQLiteDatabase, _ id: String) throws -> Int64? {

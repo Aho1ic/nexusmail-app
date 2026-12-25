@@ -11,7 +11,7 @@ class FakeSocket {
   closed = false
   constructor(public url: string) { FakeSocket.instances.push(this) }
   close() { this.closed = true }
-  emit(type: string) { this.onmessage?.({ data: JSON.stringify({ type, sequence: 1, occurred_at: Date.now(), data: {} }) }) }
+  emit(type: string, data: Record<string, unknown> = {}) { this.onmessage?.({ data: JSON.stringify({ type, sequence: 1, occurred_at: Date.now(), data }) }) }
 }
 
 function json(payload: unknown, status = 200) {
@@ -145,6 +145,30 @@ describe('realtime mail delivery', () => {
     status = 'connected'
     await act(async () => { FakeSocket.instances[0].onopen?.() })
     await waitFor(() => expect(dotClass()).toContain('bg-emerald-300'))
+  })
+
+  it('takes a folder deleted at the provider out of the sidebar and off the screen', async () => {
+    const box = (id: number, role: string, name: string) => ({ id, account_id: 1, remote_name: name, display_name: name, role, sync_mode: 'periodic' })
+    let folders = [box(1, 'inbox', 'INBOX'), box(2, '', 'Projects')]
+    const lists: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.startsWith('/api/v1/accounts') && !url.includes('/mailboxes')) return json({ items: [account] })
+      if (url.includes('/mailboxes')) return json({ items: folders })
+      if (url.startsWith('/api/v1/messages')) { lists.push(url); return json({ items: [] }) }
+      return json({})
+    }))
+    render(<App />)
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1))
+    const sidebar = within(screen.getByRole('complementary'))
+    await act(async () => { (await sidebar.findByRole('button', { name: 'Mail' })).click() })
+    await act(async () => { (await sidebar.findByRole('button', { name: /Projects/ })).click() })
+    await waitFor(() => expect(lists.at(-1)).toContain('mailbox_id=2'))
+
+    folders = folders.slice(0, 1)
+    await act(async () => { FakeSocket.instances[0].emit('MESSAGE_UPDATED', { bulk: true, account_id: 1, mailbox_id: 2, mailbox_removed: true }) })
+    await waitFor(() => expect(sidebar.queryByRole('button', { name: /Projects/ })).not.toBeInTheDocument())
+    await waitFor(() => expect(lists.at(-1)).not.toContain('mailbox_id=2'))
   })
 
   // The other half of the same contract: once the gateway does report the account

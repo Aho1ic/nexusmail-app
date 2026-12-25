@@ -91,6 +91,12 @@ func observe(phase string, accountID int64, attrs ...any) func() {
 // the life of the process, taking the command connection each time.
 const maxBodyAttempts = 3
 
+// maxFetchAttempts is how many passes ask for a message the server does not hand
+// over before the mailbox moves on without it. Moving on is final, no later pass asks
+// for that UID again, so one odd answer must not decide it; and mail behind it is
+// stored meanwhile, so there is no hurry.
+const maxFetchAttempts = 3
+
 // rollbackGrace bounds a body_state write that undoes a fetch after the caller's
 // context is already done. It is the only write here allowed to outlive its
 // parent, so it is sized for one uncontended UPDATE on the write mutex rather

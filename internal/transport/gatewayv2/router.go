@@ -13,6 +13,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"nexusmail/internal/control/calllog"
+	"nexusmail/internal/control/config"
+	"nexusmail/internal/controltoken"
 	"nexusmail/internal/domain"
 	"nexusmail/internal/ports"
 	"nexusmail/internal/realtime"
@@ -94,6 +97,11 @@ type RouterDeps struct {
 	// means this node follows no published configuration — the self-hosted shape, where there is
 	// no control plane to publish one — and the gate then does nothing.
 	Config ConfigGate
+	// TemporaryMail reports the temporary_mail section of the routes document this node applied, and false while the
+	// document has none (ConfigClient.TemporaryMail). Nil means this node follows no published configuration.
+	TemporaryMail func() (config.TemporaryMail, bool)
+	// ReservedLocalPart is the name no mailbox may have, on any domain: the inbound self-test's. Empty reserves none.
+	ReservedLocalPart string
 	// QuotaExemptOwners are the accounts whose free daily allowance is tempmail.ExemptFreeDailyLimit
 	// (NEXUSMAIL_GATEWAY_QUOTA_EXEMPT_OWNERS). Nil exempts nobody.
 	QuotaExemptOwners map[string]bool
@@ -133,7 +141,10 @@ type Router struct {
 // meaningful afterwards. Splitting it that way means the hosted and embedded
 // deployments can use different credential systems without either of them being able
 // to skip the principal resolution that follows.
+//
+// The ping is the exception: it is on the group itself, so a probe needs no account.
 func Register(group *gin.RouterGroup, deps RouterDeps) *Router {
+	group.GET(pingPath, ping)
 	scoped := group.Group("")
 	scoped.Use(requirePrincipal(deps.Principal))
 	rt := &Router{router: scoped, deps: deps}
@@ -193,6 +204,7 @@ func requirePrincipal(source PrincipalSource) gin.HandlerFunc {
 		}
 		ownerID, err := source.PrincipalForRequest(c)
 		if err != nil || ownerID == "" {
+			calllog.MarkReason(c, refusalReason(err))
 			fail(c, http.StatusUnauthorized, "authentication_required", "authentication required")
 			return
 		}
@@ -210,6 +222,32 @@ func requirePrincipal(source PrincipalSource) gin.HandlerFunc {
 		c.Set(principalKey, principal)
 		c.Next()
 	}
+}
+
+// refusalReason is the request log's word for why a credential was refused, or "" for an error that says nothing
+// about the credential. The answer to the caller is the same for all of them.
+func refusalReason(err error) string {
+	switch {
+	case errors.Is(err, ErrNoCredential):
+		return calllog.ReasonNoCredential
+	case errors.Is(err, controltoken.ErrExpired):
+		return calllog.ReasonCredentialExpired
+	case errors.Is(err, ErrSessionEnded):
+		return calllog.ReasonSessionEnded
+	case errors.Is(err, controltoken.ErrMalformed), errors.Is(err, controltoken.ErrBadSignature),
+		errors.Is(err, controltoken.ErrMissingSubject):
+		return calllog.ReasonCredentialInvalid
+	default:
+		return ""
+	}
+}
+
+// ping answers a probe that asks whether this entry reaches the gateway. It reads nothing, so it stays up while a
+// dependency is down; /readyz is what checks those.
+func ping(c *gin.Context) {
+	// An answer kept by something in between would hide an outage.
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
 // principalOf returns the principal the middleware resolved. The boolean is false

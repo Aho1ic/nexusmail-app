@@ -42,6 +42,17 @@ type Receiver struct {
 	// the transport key must not change the dedup key of a delivery already in the
 	// spool, and a leaked dedup key must not yield the ability to sign deliveries.
 	dedupSecret []byte
+	// probeAddress is the inbound self-test's recipient, "" when there is none, and probe keeps when its last
+	// message arrived.
+	probeAddress string
+	probe        InboundProbeStore
+}
+
+// InboundProbeStore keeps when the last inbound self-test message arrived: one time, across restarts.
+type InboundProbeStore interface {
+	RecordInboundProbe(ctx context.Context, atMs int64) error
+	// InboundProbeAt returns the last arrival in Unix milliseconds, or 0 when none has arrived.
+	InboundProbeAt(ctx context.Context) (int64, error)
 }
 
 // ReceiverConfig carries the receiving limits.
@@ -61,6 +72,10 @@ type ReceiverConfig struct {
 	Outbox ports.OutboxMark
 	// LiveActivities, when set, is told of every committed delivery so the mailbox's Live Activity follows it.
 	LiveActivities *LiveActivities
+	// ProbeAddress is the inbound self-test's recipient: mail to exactly this address proves the way in works and is
+	// not kept. Empty turns the self-test off. Probe is required with it.
+	ProbeAddress string
+	Probe        InboundProbeStore
 }
 
 // NewReceiver builds a receiver. The tenant store is required: an ingress with
@@ -81,6 +96,9 @@ func NewReceiver(
 	if tenants == nil {
 		return nil, errors.New("gateway tenant store is required")
 	}
+	if cfg.ProbeAddress != "" && cfg.Probe == nil {
+		return nil, errors.New("the inbound self-test requires a store for its arrival time")
+	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = 10 << 20
 	}
@@ -93,6 +111,8 @@ func NewReceiver(
 		liveActivities: cfg.LiveActivities,
 		maxBodySize:    cfg.MaxBodyBytes,
 		dedupSecret:    cfg.DedupSecret,
+		probeAddress:   cfg.ProbeAddress,
+		probe:          cfg.Probe,
 	}, nil
 }
 
@@ -123,6 +143,16 @@ func (r *Receiver) Deliver(ctx context.Context, headers Headers, body []byte, no
 	req, err := r.verifier.Verify(headers, body)
 	if err != nil {
 		return DeliverResult{}, err
+	}
+
+	// The self-test ends here, verified like any delivery. It has no mailbox, so nothing of it reaches a quota, a
+	// receipt, a blob or the counts, and only its arrival time is kept. An arrival that cannot be written down is an
+	// error, so the sender tries again rather than the self-test failing in silence.
+	if r.probeAddress != "" && strings.EqualFold(req.Recipient, r.probeAddress) {
+		if err := r.probe.RecordInboundProbe(ctx, nowMs); err != nil {
+			return DeliverResult{}, fmt.Errorf("record the inbound self-test: %w", err)
+		}
+		return DeliverResult{DeliveryID: req.DeliveryID, Accepted: true}, nil
 	}
 
 	mailbox, err := r.tenants.ResolveRecipient(ctx, req.Recipient)

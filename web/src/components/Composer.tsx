@@ -174,6 +174,21 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     return () => { live = false }
   }, [initialDraft, putFiles])
 
+  // What keepAsNew had to say, until a send has stopped for it: an autosave may have found the draft gone long before.
+  const replaced = useRef<string | null>(null)
+
+  // keepAsNew stores the text of a draft that is gone as a draft of its own: it was sent or deleted on another device
+  // while it was open here. It throws all the same, so that a send stops: the mail may have gone out already. The old
+  // draft's files went with it; those this page still has can be uploaded again.
+  const keepAsNew = useCallback(async () => {
+    remember(await api.createDraft(latest.current!))
+    const lost = filesRef.current.filter(item => item.state === 'added' && !item.file && !item.source)
+    putFiles(filesRef.current.filter(item => !lost.includes(item)).map(item => item.state === 'added' ? { ...item, state: 'failed', id: undefined } : item))
+    const again = lost.length ? `，附件需要重新添加：${lost.map(item => item.name).join('、')}` : ''
+    replaced.current = `这封草稿已在别处发出或删除，内容已另存为新草稿${again}。仍要发送，请再点一次`
+    throw new Error(replaced.current)
+  }, [remember, putFiles])
+
   // persist writes the newest input and returns the stored draft. Callers never
   // pass the draft in: whether this is a create or an update is decided at the
   // moment the turn actually runs, after any earlier save has settled.
@@ -190,6 +205,7 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       }
       try { return remember(await api.updateDraft(current.id, current.revision, payload)) }
       catch (err) {
+        if (err instanceof APIError && err.status === 404) return keepAsNew()
         // A 409 means the revision we hold is not the server's. Replaying it can only
         // fail the same way, so every later autosave and the send itself failed
         // identically with no way out of the composer. This is reachable in normal
@@ -209,7 +225,7 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     // every later one, while still surfacing the error to this caller.
     saving.current = run.catch(() => undefined)
     return run
-  }, [remember, copyForwarded])
+  }, [remember, copyForwarded, keepAsNew])
 
   useEffect(() => {
     if (!accountID) return
@@ -231,7 +247,7 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       try {
         setStatus('保存中…')
         const saved = await persist()
-        setStatus(saved.remote_sync_state === 'synced' ? '已同步到远端' : '已保存，等待远端同步')
+        setStatus(replaced.current ?? (saved.remote_sync_state === 'synced' ? '已同步到远端' : '已保存，等待远端同步'))
       } catch (err) { setStatus(messageOf(err)) }
     }, 2000)
     return () => clearTimeout(timer.current)
@@ -256,6 +272,12 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     setMissing(null)
     // A pending autosave would otherwise land after the send and revive the draft.
     window.clearTimeout(timer.current)
+    if (replaced.current) {
+      setStatus(replaced.current)
+      replaced.current = null
+      setBusy(false)
+      return
+    }
     unsaved.current = false
     try {
       // Every file chosen so far is on the server before the send is queued (R13).
@@ -266,6 +288,8 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       const unsent = failedChosen(filesRef.current)
       if (unsent.length) throw new Error(`先重试或移除${unsent.join('、')}`)
       const saved = await persist()
+      // An autosave ahead of this one in the queue may have been the one to find the draft gone.
+      if (replaced.current) throw new Error(replaced.current)
       // A forward sent before its first save copies its files just now; one that could not be copied is not left
       // out without the person saying so (2026-12-18 R06).
       const lost = filesRef.current.filter(item => item.origin === 'forward' && item.state === 'failed').map(item => item.name)
@@ -275,7 +299,11 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
         return
       }
       await api.sendDraft(saved.id); onSent()
-    } catch (err) { setStatus(messageOf(err)); setBusy(false) }
+    } catch (err) {
+      // Said now, so the next click sends.
+      if (messageOf(err) === replaced.current) replaced.current = null
+      setStatus(messageOf(err)); setBusy(false)
+    }
   }
   // track counts a file operation as running, so send waits for it and the button shows it.
   async function track(work: Promise<unknown>) {

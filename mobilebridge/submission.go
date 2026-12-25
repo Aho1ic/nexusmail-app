@@ -12,6 +12,7 @@ import (
 	stdmail "net/mail"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -59,6 +60,9 @@ type outgoingSubmission struct {
 	// Attachments are files the app wrote into its own container; Submit reads
 	// them once while composing and never writes or deletes them.
 	Attachments []outgoingAttachment `json:"attachments,omitempty"`
+	// CalendarReply is the app's answer to a meeting invitation, an iCalendar object with METHOD:REPLY, sent beside
+	// the text as text/calendar (iMIP). Empty for every other message.
+	CalendarReply string `json:"calendarReply,omitempty"`
 }
 
 type outgoingAttachment struct {
@@ -88,11 +92,56 @@ func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectCon
 	if err := validateSubmissionConfig(smtpConfig, smtpSecret); err != nil {
 		return "", err
 	}
+	var keep func(context.Context, []byte) string
 	if !serverSavesSent {
 		if err := validateSubmissionConfig(imapConfig, imapSecret); err != nil {
 			return "", err
 		}
+		// Validate both trust anchors before crossing SMTP's commit point.
+		if _, err := submissionRoots(imapConfig.RootCAPEM); err != nil {
+			return "", err
+		}
+		keep = func(ctx context.Context, mime []byte) string {
+			if appendSubmissionSent(ctx, *imapConfig, imapSecret, mime) != nil {
+				return "sent-archive"
+			}
+			return ""
+		}
 	}
+	return submit(smtpConfig, smtpSecret, messageJSON, "", keep, handle)
+}
+
+// SubmitSavingCopy sends as Submit does, for a mailbox whose server keeps no Sent mailbox (one read over POP3): in
+// place of an IMAP APPEND, the exact accepted MIME document is written to copyPath (mode 0600), for the device's own
+// Sent folder. bccSelf, when not empty, is one more envelope recipient that no header names: the account's own
+// address, so that its other devices receive the message too. A copy that could not be written reports
+// sentArchiveFailed with the stage "sent-copy"; the message itself was sent.
+func SubmitSavingCopy(smtpConfig *ConnectConfig, smtpSecret string, messageJSON string, bccSelf string, copyPath string, handle *CancelHandle) (string, error) {
+	if err := validateSubmissionConfig(smtpConfig, smtpSecret); err != nil {
+		return "", err
+	}
+	if copyPath == "" || !filepath.IsAbs(copyPath) {
+		return "", newError(CodeInvalidArgument, "copy path must be absolute")
+	}
+	if bccSelf != "" {
+		address, err := stdmail.ParseAddress(bccSelf)
+		if err != nil || !strings.Contains(address.Address, "@") || len(address.Address) > 254 {
+			return "", newError(CodeInvalidArgument, "invalid own address")
+		}
+		bccSelf = address.Address
+	}
+	keep := func(_ context.Context, mime []byte) string {
+		if writePrivateFile(copyPath, mime) != nil {
+			return "sent-copy"
+		}
+		return ""
+	}
+	return submit(smtpConfig, smtpSecret, messageJSON, bccSelf, keep, handle)
+}
+
+// submit composes and sends one message. extraRecipient is added to the envelope (once) and to no header; keep, when
+// set, files the accepted document and names the stage that failed, or "".
+func submit(smtpConfig *ConnectConfig, smtpSecret string, messageJSON string, extraRecipient string, keep func(context.Context, []byte) string, handle *CancelHandle) (string, error) {
 	if len(messageJSON) > maxSubmissionJSONBytes {
 		return "", newError(CodeTooLarge, "message is too large")
 	}
@@ -113,15 +162,12 @@ func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectCon
 	if err != nil {
 		return "", err
 	}
+	if extraRecipient != "" && !slices.ContainsFunc(recipients, func(r string) bool { return strings.EqualFold(r, extraRecipient) }) {
+		recipients = append(recipients, extraRecipient)
+	}
 	roots, err := submissionRoots(smtpConfig.RootCAPEM)
 	if err != nil {
 		return "", err
-	}
-	// Validate both trust anchors before crossing SMTP's commit point.
-	if !serverSavesSent {
-		if _, err := submissionRoots(imapConfig.RootCAPEM); err != nil {
-			return "", err
-		}
 	}
 	base := context.Background()
 	if handle != nil {
@@ -155,14 +201,40 @@ func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectCon
 				result.Outcome = "permanent"
 			}
 		}
-	} else if !serverSavesSent {
-		result.SentArchiveFailed = appendSubmissionSent(ctx, *imapConfig, imapSecret, mime) != nil
-		if result.SentArchiveFailed {
-			result.Stage = "sent-archive"
+	} else if keep != nil {
+		if stage := keep(ctx, mime); stage != "" {
+			result.SentArchiveFailed = true
+			result.Stage = stage
 		}
 	}
 	encoded, _ := json.Marshal(result)
 	return string(encoded), nil
+}
+
+// writePrivateFile writes data to path whole or not at all, readable by this user only.
+func writePrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(dir, ".part-*")
+	if err != nil {
+		return err
+	}
+	temp := file.Name()
+	defer os.Remove(temp) // a no-op once renamed
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Chmod(0o600); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp, path)
 }
 
 // submissionCredential carries the secret as an access token for an OAuth account and as a password otherwise.
@@ -221,6 +293,9 @@ func composeSubmission(sender string, input outgoingSubmission, writeBCC bool) (
 	if input.InReplyTo != "" && !validSubmissionMessageID(input.InReplyTo) {
 		return bad()
 	}
+	if input.CalendarReply != "" && !validCalendarReply(input.CalendarReply) {
+		return bad()
+	}
 	for _, id := range input.References {
 		if !validSubmissionMessageID(id) {
 			return bad()
@@ -269,7 +344,7 @@ func composeSubmission(sender string, input outgoingSubmission, writeBCC bool) (
 	mime, err := mail.Compose(mail.Outgoing{
 		MessageID: input.MessageID, From: *from, To: parsed[0], CC: parsed[1], BCC: parsed[2],
 		Subject: input.Subject, BodyText: input.Text, BodyHTML: input.HTML, InReplyTo: input.InReplyTo, References: input.References,
-		Attachments: attachments, WriteBCC: writeBCC,
+		Attachments: attachments, WriteBCC: writeBCC, CalendarReply: input.CalendarReply,
 	})
 	if err != nil {
 		return bad()
@@ -422,4 +497,27 @@ func appendSubmissionSent(ctx context.Context, config ConnectConfig, secret stri
 	}
 	_, err = command.Wait()
 	return err
+}
+
+// maxCalendarReplyBytes bounds a meeting reply, which carries one event and one attendee: a few hundred bytes in
+// practice.
+const maxCalendarReplyBytes = 64 << 10
+
+// validCalendarReply accepts only what the app writes for a meeting reply: one VCALENDAR with METHOD:REPLY, in UTF-8
+// with CRLF line ends and no other control character, so the part cannot carry anything but a calendar reply.
+func validCalendarReply(ics string) bool {
+	if len(ics) > maxCalendarReplyBytes || !utf8.ValidString(ics) ||
+		!strings.HasPrefix(ics, "BEGIN:VCALENDAR\r\n") || !strings.HasSuffix(ics, "\r\nEND:VCALENDAR\r\n") ||
+		strings.Count(ics, "BEGIN:VCALENDAR") != 1 || !strings.Contains(ics, "\r\nMETHOD:REPLY\r\n") {
+		return false
+	}
+	for i, r := range ics {
+		if r == '\n' && (i == 0 || ics[i-1] != '\r') {
+			return false
+		}
+		if unicode.IsControl(r) && r != '\r' && r != '\n' && r != '\t' {
+			return false
+		}
+	}
+	return !strings.Contains(strings.ReplaceAll(ics, "\r\n", ""), "\r")
 }

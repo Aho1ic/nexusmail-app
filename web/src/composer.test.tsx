@@ -36,6 +36,9 @@ describe('the composer persists exactly one draft', () => {
   // flight while it types again — which is what produced two drafts.
   let releaseCreate: (() => void) | null
   let accounts: typeof account[]
+  // The draft another device has sent or deleted.
+  let gone: number
+  let failCreate: boolean
 
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -46,6 +49,8 @@ describe('the composer persists exactly one draft', () => {
     updates = []
     sent = []
     releaseCreate = null
+    gone = 0
+    failCreate = false
     accounts = [account]
     vi.stubGlobal('WebSocket', FakeSocket as unknown as typeof WebSocket)
     sessionStorage.setItem('nexusmail.csrf', 'csrf-value')
@@ -54,6 +59,7 @@ describe('the composer persists exactly one draft', () => {
       const method = (init?.method ?? 'GET').toUpperCase()
       if (url === '/api/v1/accounts') return json({ items: accounts })
       if (url.includes('/mailboxes')) return json({ items: [] })
+      if (url === '/api/v1/drafts' && method === 'POST' && failCreate) return json({ error: { code: 'internal', message: 'down' } }, 500)
       if (url === '/api/v1/drafts' && method === 'POST') {
         created++
         createdBodies.push(JSON.parse(String(init?.body)))
@@ -64,6 +70,7 @@ describe('the composer persists exactly one draft', () => {
         return json(draft(id, 1), 201)
       }
       const patch = url.match(/^\/api\/v1\/drafts\/(\d+)$/)
+      if (patch && method === 'PATCH' && Number(patch[1]) === gone) return json({ error: { code: 'not_found', message: 'not found' } }, 404)
       if (patch && method === 'PATCH') {
         const revision = Number(new Headers(init?.headers).get('If-Match')?.replace(/"/g, '') ?? '0')
         updates.push(`${patch[1]}@${revision}`)
@@ -185,6 +192,88 @@ describe('the composer persists exactly one draft', () => {
 
     await waitFor(() => expect(updates).toEqual(['101@1']))
     expect(created).toBe(1)
+  })
+
+  // Sending the same mail twice is worse than one more click: the send stops, with the text kept.
+  it('keeps the text and stops the send when the draft was sent or deleted elsewhere', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+
+    gone = 101
+    fireEvent.change(to, { target: { value: 'b@example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(await screen.findByText(/已在别处发出或删除，内容已另存为新草稿/)).toBeInTheDocument()
+    expect(createdBodies[1].to).toEqual(['b@example.com'])
+    expect(sent).toEqual([])
+
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(sent).toEqual([102]))
+    expect(created).toBe(2)
+  })
+
+  it('stops the send even when an autosave found the draft gone, and says so until then', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+
+    gone = 101
+    fireEvent.change(to, { target: { value: 'b@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(2))
+    fireEvent.change(to, { target: { value: 'c@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(updates).toEqual(['102@1']))
+    expect(screen.getByText(/已在别处发出或删除/)).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(sent).toEqual([])
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(sent).toEqual([102]))
+  })
+
+  it('stops a send that waited behind the autosave finding the draft gone', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+
+    gone = 101
+    releaseCreate = () => undefined
+    fireEvent.change(to, { target: { value: 'b@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(2))
+    // The new draft is on its way when the person clicks.
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await vi.advanceTimersByTimeAsync(50)
+    const release = releaseCreate as () => void
+    releaseCreate = null
+    release()
+    expect(await screen.findByText(/已在别处发出或删除/)).toBeInTheDocument()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(sent).toEqual([])
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(sent).toEqual([102]))
+  })
+
+  it('does not take the new draft for made when it could not be stored', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+
+    gone = 101
+    failCreate = true
+    fireEvent.change(to, { target: { value: 'b@example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(await screen.findByText('down')).toBeInTheDocument()
+    failCreate = false
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(await screen.findByText(/已在别处发出或删除，内容已另存为新草稿/)).toBeInTheDocument()
+    expect(sent).toEqual([])
   })
 
   it('does not save on close when nothing changed since the last save', async () => {

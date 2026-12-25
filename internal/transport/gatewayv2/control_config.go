@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nexusmail/internal/control/config"
@@ -80,6 +81,50 @@ type ConfigClient struct {
 	// standingMu guards the last version this node saw, which the allocation gate reads.
 	standingMu sync.Mutex
 	stoodAt    int64
+	// temporaryMail is the temporary_mail section of the document this node applied, nil while it has none. Creates
+	// and /capabilities ask for it, so it is kept parsed rather than read from the store each time.
+	temporaryMail atomic.Pointer[config.TemporaryMail]
+}
+
+// TemporaryMail reports the temporary_mail section of the document this node applied, and false when it has none.
+func (c *ConfigClient) TemporaryMail() (config.TemporaryMail, bool) {
+	section := c.temporaryMail.Load()
+	if section == nil {
+		return config.TemporaryMail{}, false
+	}
+	return *section, true
+}
+
+// Restore takes up the version this node applied before it restarted. It runs before the node serves: until the
+// first sync succeeds the stored version is all the node knows, and a restart while the control plane is down must
+// not open temporary mail that was closed.
+func (c *ConfigClient) Restore(ctx context.Context) error {
+	applied, err := c.applier.AppliedConfig(ctx, c.kind)
+	if errors.Is(err, ports.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the applied configuration: %w", err)
+	}
+	if !c.verify(applied.Version, applied.Body, applied.Signature) {
+		// Nothing in it is acted on. The allocation gate refuses creates on such a version by itself.
+		return nil
+	}
+	c.adopt(applied.Body)
+	return nil
+}
+
+// adopt keeps the parts this node acts on, from a document that was verified and applied.
+func (c *ConfigClient) adopt(body []byte) {
+	var document struct {
+		Section json.RawMessage `json:"temporary_mail"`
+	}
+	if c.kind != string(config.KindRoutes) || json.Unmarshal(body, &document) != nil || document.Section == nil {
+		c.temporaryMail.Store(nil)
+		return
+	}
+	section := config.ParseTemporaryMail(body)
+	c.temporaryMail.Store(&section)
 }
 
 // VersionInForce reports the last version the control plane said was current, and whether it has been observed.
@@ -204,6 +249,7 @@ func (c *ConfigClient) SyncOnce(ctx context.Context) (bool, error) {
 			return false, fmt.Errorf("apply configuration version %d: %w", current.Version, err)
 		}
 	}
+	c.adopt(current.Body)
 
 	// The acknowledgement is recorded locally before it is sent, so a failure to reach the control plane leaves
 	// the obligation in place rather than losing it. This is the step that makes a restart mid-rollout recoverable.

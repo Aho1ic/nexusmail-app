@@ -85,7 +85,7 @@ func NewOfficialPrincipalSource(key ed25519.PublicKey, deployment domain.Gateway
 func (s *OfficialPrincipalSource) PrincipalForRequest(c *gin.Context) (string, error) {
 	presented := bearerToken(c.Request)
 	if presented == "" {
-		return "", errors.New("no bearer credential")
+		return "", ErrNoCredential
 	}
 	claims, err := controltoken.Verify(s.Key, presented, s.now())
 	if err != nil {
@@ -102,6 +102,9 @@ func (s *OfficialPrincipalSource) PrincipalForRequest(c *gin.Context) (string, e
 	c.Set(credentialKey, credential{session: claims.Session, expiresAtMs: claims.ExpiresAt * 1000})
 	return claims.Subject, nil
 }
+
+// ErrNoCredential is a request that presented no bearer credential.
+var ErrNoCredential = errors.New("no bearer credential")
 
 // ErrSessionEnded is a credential whose session Control reported as ended.
 var ErrSessionEnded = errors.New("the credential's session has ended")

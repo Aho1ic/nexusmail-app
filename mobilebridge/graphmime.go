@@ -15,7 +15,7 @@ import (
 // HTTPS requests, and the documents they carry are read and written here, by the same code an IMAP mailbox uses.
 
 // ParseReaderMIMEJSON is FetchReaderJSON for a message whose bytes came from elsewhere (Graph's
-// /messages/{id}/$value): the parsed message with the domain whose DKIM signature vouches for a code it carries. The
+// /messages/{id}/$value): the parsed message, with the check of its DKIM signature begun when it carries a code. The
 // UID is uid, which Swift gave the message; the document has none.
 func ParseReaderMIMEJSON(raw []byte, uid int64) (string, error) {
 	if uid <= 0 || uid > 1<<32-1 {
@@ -37,7 +37,8 @@ func ParseReaderMIMEJSON(raw []byte, uid int64) (string, error) {
 	}
 	parsed.UID = uid
 	if parsed.HasOTP {
-		parsed.SignedBy = signedByDomain(raw)
+		// The bytes are the caller's and gone when this returns; the check goes on after that.
+		parsed.SignatureCheck = beginSignatureCheck(bytes.Clone(raw))
 	}
 	spliced, err := json.Marshal(parsed)
 	if err != nil {
@@ -58,7 +59,8 @@ func SaveAttachmentFromMIME(raw []byte, index int64, destPath string) (string, e
 	if destPath == "" || !filepath.IsAbs(destPath) || filepath.Clean(destPath) != destPath {
 		return "", newError(CodeInvalidArgument, "destination must be a clean absolute path")
 	}
-	header, data, err := mail.OpenAttachment(bytes.NewReader(raw), int(index))
+	content, _ := mail.OpenSecured(raw)
+	header, data, err := mail.OpenAttachment(bytes.NewReader(content), int(index))
 	if err != nil {
 		return "", newError(CodeProtocol, "attachment not found")
 	}

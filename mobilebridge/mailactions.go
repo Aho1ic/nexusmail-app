@@ -127,9 +127,9 @@ func (s *Session) selectActionMailbox(ctx context.Context, mailbox string, valid
 	if mailbox == "" || validity <= 0 || validity > math.MaxUint32 {
 		return newError(CodeInvalidArgument, "mailbox and positive uidvalidity are required")
 	}
-	selected, err := s.client.Select(mailbox, nil).Wait()
+	selected, err := s.selectMailbox(ctx, mailbox)
 	if err != nil {
-		return classify(err, ctx)
+		return err
 	}
 	if selected.UIDValidity != uint32(validity) {
 		return newError(CodeProtocol, "mailbox uidvalidity changed; sync before retrying")

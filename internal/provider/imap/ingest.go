@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/mail"
 	"strconv"
@@ -35,11 +34,14 @@ type pendingMessage struct {
 // buildFetchedMessage turns an IMAP FetchMessageBuffer into the shape the
 // repository ingests. It does no I/O: the supervisor collects a chunk and
 // flushes it under one transaction.
-func (s *Supervisor) buildFetchedMessage(mailbox domain.Mailbox, fetched *imapclient.FetchMessageBuffer) (ports.MessageInput, []domain.Attachment, error) {
-	if fetched.Envelope == nil {
-		return ports.MessageInput{}, nil, errors.New("fetched message has no envelope")
-	}
+//
+// A message without an Envelope is one whose header the server never handed over
+// (see fetchSingleMessage). It is stored with what is known, its date and size.
+func (s *Supervisor) buildFetchedMessage(mailbox domain.Mailbox, fetched *imapclient.FetchMessageBuffer) (ports.MessageInput, []domain.Attachment) {
 	envelope := fetched.Envelope
+	if envelope == nil {
+		envelope = &goimap.Envelope{}
+	}
 	rfcID := strings.TrimSpace(envelope.MessageID)
 	dedupeSource := rfcID + "\x00" + strconv.FormatInt(fetched.RFC822Size, 10)
 	if rfcID == "" {
@@ -125,7 +127,7 @@ func (s *Supervisor) buildFetchedMessage(mailbox domain.Mailbox, fetched *imapcl
 		UID:          uint32(fetched.UID),
 		Flags:        flagValues,
 		InternalDate: fetched.InternalDate,
-	}, attachments, nil
+	}, attachments
 }
 
 // flushPending commits a chunk of built messages under a single writeMu and

@@ -4,7 +4,6 @@ package imap
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -184,24 +183,24 @@ func TestDrainPendingIgnoresAnotherAccountsMailbox(t *testing.T) {
 	}
 }
 
-// TestDrainPendingReportsAnUnknownMailbox covers the lookup error. A request naming a
-// row that no longer exists has to stop the drain rather than be skipped, because the
-// same error from a failing database would otherwise be silently swallowed on a path
-// that is supposed to surface it and trigger a reconnect.
-func TestDrainPendingReportsAnUnknownMailbox(t *testing.T) {
+// A web client asks for the folder it shows, and that folder can be removed before the
+// request is served. The rest of the queue is served all the same: an error here ends
+// the pass and puts the account in backoff.
+func TestDrainPendingPassesByAMailboxThatIsGone(t *testing.T) {
 	h := newHarness(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	h.deliver(t, "behind the missing folder")
 
 	rt, client := h.drainSetup(t, ctx)
 
 	rt.syncReq <- 999999
-	err := h.supervisor.drainPending(ctx, rt, client)
-	if err == nil {
-		t.Fatal("drainPending accepted a mailbox id that does not exist")
+	rt.syncReq <- 0
+	if err := h.supervisor.drainPending(ctx, rt, client); err != nil {
+		t.Fatalf("drainPending: %v", err)
 	}
-	if !errors.Is(err, ports.ErrNotFound) {
-		t.Errorf("error is %v, want it to wrap ErrNotFound", err)
+	if !h.hasMessage(t, "behind the missing folder") {
+		t.Error("the request behind it was not served")
 	}
 }
 

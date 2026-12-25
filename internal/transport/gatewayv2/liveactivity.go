@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"nexusmail/internal/control/calllog"
 	"nexusmail/internal/domain"
 )
 
@@ -520,7 +521,13 @@ func (rt *Router) registerLiveActivity(c *gin.Context) {
 		MessageCount: body.MessageCount, LatestSender: truncateRunes(body.LatestSender, 60), Code: body.Code,
 	}); err != nil {
 		// The client refreshes at Control and retries once: a live session gets a credential minted after this
-		// gateway started, and an ended one is refused there.
+		// gateway started, and an ended one is refused there. The log tells the two apart: a credential from before the
+		// start is, for its holder, one to renew.
+		reason := calllog.ReasonSessionEnded
+		if errors.Is(err, ErrCredentialPredatesGateway) {
+			reason = calllog.ReasonCredentialExpired
+		}
+		calllog.MarkReason(c, reason)
 		fail(c, http.StatusUnauthorized, "authentication_required", "authentication required")
 		return
 	}

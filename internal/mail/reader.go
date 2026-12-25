@@ -117,7 +117,7 @@ func mayBeInlineImage(declared string) bool {
 func ReaderInlineImages(reader io.Reader) ([]ReaderInlineImage, error) {
 	capped := &cappedReader{reader: reader, remaining: maxParsedMessageBytes + 1}
 	root, err := readEntity(capped)
-	if err != nil && !message.IsUnknownCharset(err) {
+	if err != nil && !isAdvisory(err) {
 		return nil, err
 	}
 	images := []ReaderInlineImage{}
@@ -154,7 +154,7 @@ func ReaderInlineImages(reader io.Reader) ([]ReaderInlineImage, error) {
 				readers = readers[:len(readers)-1]
 				continue
 			}
-			if partErr != nil && !message.IsUnknownCharset(partErr) {
+			if partErr != nil && !isAdvisory(partErr) {
 				return images, partErr
 			}
 			if nested := multipartParts(part); nested != nil {

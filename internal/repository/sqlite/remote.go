@@ -37,27 +37,8 @@ func (s *Store) ResetMailbox(ctx context.Context, id int64, uidValidity uint32) 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// The mapped message ids are read before the mappings are dropped, for the
-		// same reason as in DeleteMailboxUIDs: afterwards there is nothing left to
-		// name them by, and they are what bounds the orphan sweep.
-		//
-		// The sweep used to be `id NOT IN (SELECT message_id FROM mailbox_messages)`
-		// over the whole messages table — the anti-pattern already removed from the
-		// sibling path. It scanned every message on a UIDVALIDITY reset and reached
-		// orphans belonging to other accounts, so one account's reset could delete
-		// another's rows.
-		var affected []int64
-		if err := tx.Raw("SELECT message_id FROM mailbox_messages WHERE mailbox_id = ?", id).Scan(&affected).Error; err != nil {
+		if err := emptyMailbox(tx, id); err != nil {
 			return err
-		}
-		if err := tx.Exec("DELETE FROM mailbox_messages WHERE mailbox_id = ?", id).Error; err != nil {
-			return err
-		}
-		for start := 0; start < len(affected); start += sqliteParameterChunk {
-			end := min(start+sqliteParameterChunk, len(affected))
-			if err := tx.Exec(orphanSweepSQL, affected[start:end]).Error; err != nil {
-				return err
-			}
 		}
 		// last_sync_at goes back to NULL and stays there until a pass completes,
 		// which is how syncMailbox recognises a rebuild that failed part-way and
@@ -71,6 +52,56 @@ func (s *Store) ResetMailbox(ctx context.Context, id int64, uidValidity uint32) 
 	if err == nil {
 		// A reset removes every message this mailbox held, so any memoised unread
 		// total that covered it is now wrong.
+		s.invalidateUnreadCache()
+	}
+	return err
+}
+
+// emptyMailbox drops a mailbox's mappings and the messages left in no mailbox.
+//
+// The mapped message ids are read before the mappings are dropped, for the same
+// reason as in DeleteMailboxUIDs: afterwards there is nothing left to name them by,
+// and they are what bounds the orphan sweep.
+//
+// The sweep used to be `id NOT IN (SELECT message_id FROM mailbox_messages)` over the
+// whole messages table — the anti-pattern already removed from the sibling path. It
+// scanned every message on a UIDVALIDITY reset and reached orphans belonging to other
+// accounts, so one account's reset could delete another's rows.
+func emptyMailbox(tx *gorm.DB, id int64) error {
+	var affected []int64
+	if err := tx.Raw("SELECT message_id FROM mailbox_messages WHERE mailbox_id = ?", id).Scan(&affected).Error; err != nil {
+		return err
+	}
+	if err := tx.Exec("DELETE FROM mailbox_messages WHERE mailbox_id = ?", id).Error; err != nil {
+		return err
+	}
+	for start := 0; start < len(affected); start += sqliteParameterChunk {
+		end := min(start+sqliteParameterChunk, len(affected))
+		if err := tx.Exec(orphanSweepSQL, affected[start:end]).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) DeleteMailbox(ctx context.Context, id int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := emptyMailbox(tx, id); err != nil {
+			return err
+		}
+		// The foreign key only clears the mailbox. A UID and UIDVALIDITY left without
+		// one name nothing. The sync state stays: the copy may come back under a
+		// renamed folder, and a draft marked dirty would meet it as a conflict.
+		if err := tx.Model(&domain.Draft{}).Where("remote_mailbox_id = ?", id).UpdateColumns(map[string]any{
+			"remote_mailbox_id": nil, "remote_uid_validity": nil, "remote_uid": nil,
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&domain.Mailbox{}, id).Error
+	})
+	if err == nil {
 		s.invalidateUnreadCache()
 	}
 	return err

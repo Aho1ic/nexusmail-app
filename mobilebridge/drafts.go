@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"nexusmail/internal/mail"
 
@@ -506,6 +507,27 @@ func composeDraft(sender string, input outgoingDraft) ([]byte, error) {
 	return raw, nil
 }
 
+// draftText is the text as the author left it, blank lines around it included. A server that stores the draft in a form
+// of its own may end the text with one more line. The formatting record tells: it has the text's length in UTF-16 units,
+// and fits no other text. Without one a last line end is dropped, or it would come back once more from every device.
+func draftText(parsed mail.Parsed, rich string) string {
+	if strings.TrimSpace(parsed.RawText) != parsed.Text {
+		return parsed.Text
+	}
+	trimmed := strings.TrimSuffix(parsed.RawText, "\n")
+	var record struct {
+		Length int `json:"length"`
+	}
+	if rich != "" && json.Unmarshal([]byte(rich), &record) == nil {
+		for _, text := range []string{parsed.RawText, trimmed, parsed.Text} {
+			if len(utf16.Encode([]rune(text))) == record.Length {
+				return text
+			}
+		}
+	}
+	return trimmed
+}
+
 // readDraft parses one of the app's drafts and writes its attachments into dir as "1", "2"….
 func readDraft(raw []byte, dir string) (fetchedDraft, error) {
 	parsed, err := mail.Parse(bytes.NewReader(raw))
@@ -516,7 +538,7 @@ func readDraft(raw []byte, dir string) (fetchedDraft, error) {
 		MessageID: "<" + strings.Trim(parsed.MessageID, "<>") + ">",
 		From:      draftSender(parsed.From),
 		To:        draftAddresses(parsed.To), CC: draftAddresses(parsed.CC), BCC: draftAddresses(parsed.BCC),
-		Subject: parsed.Subject, Text: parsed.Text, HTML: parsed.HTML, InReplyTo: parsed.InReplyTo,
+		Subject: parsed.Subject, HTML: parsed.HTML, InReplyTo: parsed.InReplyTo,
 		References: parsed.References, Attachments: []fetchedDraftAttachment{},
 	}
 	if draft.References == nil {
@@ -531,6 +553,7 @@ func readDraft(raw []byte, dir string) (fetchedDraft, error) {
 			draft.Rich = string(decoded)
 		}
 	}
+	draft.Text = draftText(parsed, draft.Rich)
 	headers, err := mail.ListAttachments(bytes.NewReader(raw))
 	if err != nil {
 		return fetchedDraft{}, newError(CodeProtocol, "draft attachments cannot be read")

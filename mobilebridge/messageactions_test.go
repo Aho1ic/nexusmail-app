@@ -20,6 +20,15 @@ import (
 type roleStubSession struct {
 	imapserver.Session
 	declared []*goimap.ListData
+	// noHeaderSearch answers every SEARCH HEADER with nothing, as some providers do.
+	noHeaderSearch bool
+}
+
+func (s *roleStubSession) Search(kind imapserver.NumKind, criteria *goimap.SearchCriteria, options *goimap.SearchOptions) (*goimap.SearchData, error) {
+	if s.noHeaderSearch && len(criteria.Header) > 0 {
+		return &goimap.SearchData{All: goimap.UIDSet{}}, nil
+	}
+	return s.Session.Search(kind, criteria, options)
 }
 
 func (s *roleStubSession) List(w *imapserver.ListWriter, ref string, patterns []string, options *goimap.ListOptions) error {

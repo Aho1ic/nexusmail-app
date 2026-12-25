@@ -18,6 +18,7 @@ import (
 	mailbuilder "nexusmail/internal/mail"
 	"nexusmail/internal/ports"
 	"nexusmail/internal/provider"
+	providerauth "nexusmail/internal/provider/auth"
 	smtpprovider "nexusmail/internal/provider/smtp"
 	accountservice "nexusmail/internal/service/account"
 )
@@ -162,7 +163,10 @@ func (w *Worker) deliver(ctx context.Context, id int64) {
 	if account.AuthType == "oauth2" {
 		smtpCredential.AccessToken, err = w.tokens.AccessToken(ctx, account, credential.RefreshToken)
 		if err != nil {
-			w.fail(ctx, draft, err, false, 0)
+			// Only a refused credential or a missing OAuth client is final. A timeout or
+			// a 5xx at the token endpoint passes, and nothing has been sent yet.
+			final := errors.Is(err, providerauth.ErrCredentialRejected) || errors.Is(err, ports.ErrInvalidInput)
+			w.fail(ctx, draft, err, !final, 0)
 			return
 		}
 	}

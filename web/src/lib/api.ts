@@ -2,7 +2,7 @@ import type {
   Account, Attachment, Draft, DraftAttachment, DraftInput, Mailbox, MarkReadResult, Message, MessageDetails,
   MessagePage, OAuthClientStatus, TempDomain, TempMailbox, TempMailboxesResponse,
   TempMessage, TempMessagePage, GatewayConfig, MailPolicy, PublicShare, PublicShareView, GatewayLog, DomainDNSInfo,
-  TranslateDisclosure,
+  TranslateDisclosure, PushTarget, PushTargetInput, PushTargetList, APIToken, APITokenList, APITokenScope,
 } from '../types'
 const csrfKey = 'nexusmail.csrf'
 const expiryKey = 'nexusmail.session-expires'
@@ -74,7 +74,9 @@ export function onSessionInvalidated(listener: () => void) {
 }
 
 export class APIError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message) }
+  // details is the error envelope's own details field, when the server sent one (push_delivery_failed carries the
+  // reason there).
+  constructor(public status: number, public code: string, message: string, public details?: unknown) { super(message) }
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -96,7 +98,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (signedOut && !isLogin && csrf === csrfToken()) clearSession()
   if (!response.ok && response.status !== 202) {
     const error = payload?.error
-    throw new APIError(response.status, error?.code ?? 'request_failed', error?.message ?? `HTTP ${response.status}`)
+    throw new APIError(response.status, error?.code ?? 'request_failed', error?.message ?? `HTTP ${response.status}`, error?.details)
   }
   return payload as T
 }
@@ -176,6 +178,16 @@ export const api = {
   saveOAuthClient: (provider: string, clientID: string, clientSecret: string) =>
     request<OAuthClientStatus>(`/api/v1/oauth/clients/${provider}`, { method: 'PUT', body: JSON.stringify({ client_id: clientID, client_secret: clientSecret }) }),
   clearOAuthClient: (provider: string) => request(`/api/v1/oauth/clients/${provider}`, { method: 'DELETE' }),
+  pushTargets: () => request<PushTargetList>('/api/v1/push-targets'),
+  createPushTarget: (input: PushTargetInput) => request<PushTarget>('/api/v1/push-targets', { method: 'POST', body: JSON.stringify(input) }),
+  updatePushTarget: (id: string, input: PushTargetInput) => request<PushTarget>(`/api/v1/push-targets/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
+  deletePushTarget: (id: string) => request(`/api/v1/push-targets/${id}`, { method: 'DELETE' }),
+  testPushTarget: (id: string) => request<{ delivered: boolean }>(`/api/v1/push-targets/${id}/test`, { method: 'POST' }),
+  apiTokens: () => request<APITokenList>('/api/v1/api-tokens'),
+  // The answer is the only place the token ever appears.
+  createAPIToken: (name: string, scopes: APITokenScope[], expiresInDays: number) =>
+    request<{ token: string; item: APIToken }>('/api/v1/api-tokens', { method: 'POST', body: JSON.stringify({ name, scopes, expires_in_days: expiresInDays }) }),
+  deleteAPIToken: (id: string) => request(`/api/v1/api-tokens/${id}`, { method: 'DELETE' }),
   // The manual channel: `startOAuth` hands back the same consent URL the popup flow
   // navigates to, plus the state the server will only accept once, and `completeOAuth`
   // trades a pasted code for the account. Both exist because a deployment behind a

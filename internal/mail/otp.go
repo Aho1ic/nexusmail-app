@@ -496,7 +496,7 @@ func truncateUTF8(input string, limit int) string {
 // from neighbouring cells or paragraphs never merge into one run.
 var htmlBlockTags = map[string]bool{
 	"address": true, "article": true, "aside": true, "blockquote": true, "br": true,
-	"caption": true, "dd": true, "div": true, "dl": true, "dt": true, "fieldset": true,
+	"caption": true, "center": true, "dd": true, "div": true, "dl": true, "dt": true, "fieldset": true,
 	"figure": true, "footer": true, "form": true, "h1": true, "h2": true, "h3": true,
 	"h4": true, "h5": true, "h6": true, "header": true, "hr": true, "li": true,
 	"main": true, "nav": true, "ol": true, "p": true, "pre": true, "section": true,

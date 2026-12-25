@@ -52,6 +52,14 @@ extension DraftRepository {
                             attachment.sizeBytes, hash, attachment.filePath, attachment.contentType, attachment.contentId])
     }
 
+    /// Turns images shown in the body into ordinary attachments; ids of anything else are left alone.
+    public func detachInlineImages(ids: [String], draftId: DraftID) throws {
+        for id in ids {
+            try db.executeStatement(sql: "UPDATE attachments SET content_id = '' WHERE id = ? AND draft_id = ? AND profile_id = ?;",
+                                    bindings: [id, draftId.rawValue, profileId.rawValue])
+        }
+    }
+
     /// Returns the removed row so the caller can delete its file.
     @discardableResult
     public func removeAttachment(id: String, draftId: DraftID) throws -> DraftAttachment? {

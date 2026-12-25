@@ -96,6 +96,9 @@ type MailboxRepo interface {
 	GetMailboxByRole(context.Context, int64, string) (domain.Mailbox, error)
 	UpdateMailboxCursor(context.Context, int64, uint32, uint32, *uint32, *uint64) error
 	ResetMailbox(context.Context, int64, uint32) error
+	// DeleteMailbox removes a mailbox the provider no longer has, and the messages
+	// that were in no other. Drafts whose copy was there stay, without a remote copy.
+	DeleteMailbox(context.Context, int64) error
 	// ListMailboxUIDs returns the UIDs stored locally for one mailbox, ascending.
 	// Reconciliation is driven from this list so its cost scales with what the app
 	// actually holds rather than with the size of the remote mailbox.
@@ -144,6 +147,10 @@ type DraftRepo interface {
 	// updated_at); otherwise it stays dirty for the next push.
 	RecordDraftPush(ctx context.Context, id, readUpdatedAt, mailboxID int64, uidValidity, uid uint32, remoteUpdatedAt int64) error
 	DeleteDraft(context.Context, int64) error
+	// DeleteSyncedDraft removes a draft whose remote copy is gone, and reports
+	// whether it did: only while the draft is unsent, unchanged since its last push
+	// and still recorded at that mailbox, UIDVALIDITY and UID.
+	DeleteSyncedDraft(ctx context.Context, id, mailboxID int64, uidValidity, uid uint32) (bool, error)
 	AddDraftAttachment(context.Context, *domain.DraftAttachment) error
 	DeleteDraftAttachment(context.Context, int64, int64) error
 }

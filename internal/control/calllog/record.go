@@ -17,6 +17,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"time"
 )
 
@@ -52,7 +53,29 @@ type Record struct {
 	LatencyMs     int    `json:"latency_ms"`
 	NodeID        string `json:"node_id"`
 	RuleHit       string `json:"rule_hit"`
+	// Reason is why a credential was refused, one of the Reason* words, or "". A control plane older than the field
+	// ignores it, so a gateway may report it first.
+	Reason string `json:"reason,omitempty"`
 }
+
+// Why a credential was refused. The answer to the caller stays one code (telling "expired" from "forged" would tell a
+// guesser which half was right); the log keeps the difference, because a signed-out app that keeps asking, a token on
+// its way to be renewed and a forged one ask for different actions.
+const (
+	// ReasonNoCredential is a request that carried none: an app nobody is signed in to, or a stranger.
+	ReasonNoCredential = "no_credential"
+	// ReasonCredentialExpired is an access token past its time, which an app renews by itself.
+	ReasonCredentialExpired = "credential_expired"
+	// ReasonCredentialInvalid is one that does not verify.
+	ReasonCredentialInvalid = "credential_invalid"
+	// ReasonSessionEnded is a valid token of a session that was signed out, revoked or replaced.
+	ReasonSessionEnded = "session_ended"
+	// ReasonSessionReplayed is a refresh token presented a second time, which ends its session.
+	ReasonSessionReplayed = "session_replayed"
+)
+
+// Reasons is the closed set a record may carry.
+var Reasons = []string{ReasonNoCredential, ReasonCredentialExpired, ReasonCredentialInvalid, ReasonSessionEnded, ReasonSessionReplayed}
 
 // quotaCodes are the error codes that mean a budget was spent. They are classified as quota rather than as a
 // rate limit even though the status is 429, because §16.2 counts "out of quota" separately from "too fast".
@@ -62,6 +85,9 @@ var quotaCodes = map[string]bool{
 	"quota_exceeded":       true,
 	"capacity_unavailable": true,
 }
+
+// closedByOperator is the code a create gets while temporary mail is closed from the console.
+const closedByOperator = "temporary_mail_closed"
 
 // Outcome classifies a request for §16.2's success-rate metric.
 //
@@ -73,6 +99,9 @@ func Outcome(status int, errorCode string) string {
 		return OutcomeQuotaExceeded
 	case status == http.StatusTooManyRequests:
 		return OutcomeRateLimited
+	case errorCode == closedByOperator:
+		// The service works; its operator closed it. Counted as a failure it would read as an outage.
+		return OutcomeClientRefusal
 	case status >= 500:
 		return OutcomeServerFailure
 	case status >= 400:
@@ -167,6 +196,8 @@ func (r Record) Validate(now time.Time) error {
 		return fmt.Errorf("%w: error_code is not a machine code", ErrInvalidRecord)
 	case r.RuleHit != "" && !codePattern.MatchString(r.RuleHit):
 		return fmt.Errorf("%w: rule_hit is not a machine code", ErrInvalidRecord)
+	case r.Reason != "" && !slices.Contains(Reasons, r.Reason):
+		return fmt.Errorf("%w: reason is not a known word", ErrInvalidRecord)
 	case !identifierPattern.MatchString(r.RequestID):
 		return fmt.Errorf("%w: request_id is not an identifier", ErrInvalidRecord)
 	case r.NodeID == "" || !identifierPattern.MatchString(r.NodeID):

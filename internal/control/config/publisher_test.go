@@ -170,20 +170,54 @@ func TestARouteNodeOriginIsChecked(t *testing.T) {
 	}
 }
 
-// TestALiteralSecretIsRefused: §14.7 requires a secret reference, so a literal cannot reach the document or its
-// audit trail.
+// TestALiteralSecretIsRefused: every installed app reads an apps document without signing in, so it holds the fields it
+// is made of and nothing else. A secret, an address or any other key somebody adds is refused, not published.
 func TestALiteralSecretIsRefused(t *testing.T) {
-	withLiteral := map[string]any{
-		"apps": []any{map[string]any{"bundle_id": "com.example", "secret": "sk-live-abcdef"}},
+	document := func() map[string]any {
+		return map[string]any{"schema": 1, "platforms": map[string]any{}, "switches": []any{}, "notices": []any{}}
 	}
-	if err := ValidateDocument(Document{Kind: KindApps, Body: withLiteral}); !errors.Is(err, ErrSchemaInvalid) {
-		t.Fatalf("a literal secret gave %v, want ErrSchemaInvalid", err)
+	if err := ValidateDocument(Document{Kind: KindApps, Body: document()}); err != nil {
+		t.Fatalf("a document that says nothing was refused: %v", err)
 	}
-	withRef := map[string]any{
-		"apps": []any{map[string]any{"bundle_id": "com.example", "secret": "secretref:apns-key-1"}},
+	for key, value := range map[string]any{
+		"secret":      "sk-live-abcdef",
+		"api_key":     "secretref:apns-key-1",
+		"endpoint":    "https://api.example.com",
+		"apps":        []any{map[string]any{"bundle_id": "com.example"}},
+		"description": "a note to nobody",
+	} {
+		body := document()
+		body[key] = value
+		if err := ValidateDocument(Document{Kind: KindApps, Body: body}); !errors.Is(err, ErrSchemaInvalid) {
+			t.Errorf("%s at the top gave %v, want ErrSchemaInvalid", key, err)
+		}
+		body = document()
+		body["switches"] = []any{map[string]any{"name": "temporary_mail", "enabled": true, "percentage": 100, key: value}}
+		if err := ValidateDocument(Document{Kind: KindApps, Body: body}); !errors.Is(err, ErrSchemaInvalid) {
+			t.Errorf("%s inside a switch gave %v, want ErrSchemaInvalid", key, err)
+		}
 	}
-	if err := ValidateDocument(Document{Kind: KindApps, Body: withRef}); err != nil {
-		t.Fatalf("a secret reference was refused: %v", err)
+}
+
+// TestAKeyIsRefusedByItsWordsNotItsLetters: "description" contains the letters of "script" and names nothing to run.
+func TestAKeyIsRefusedByItsWordsNotItsLetters(t *testing.T) {
+	validate := func(key string) error {
+		return ValidateDocument(Document{Kind: KindFeatures, Body: map[string]any{
+			"flags": []any{map[string]any{"name": "a_flag", "value": true, key: "text"}},
+		}})
+	}
+	for _, key := range []string{"description", "subscription_note", "manuscript", "barcode", "medieval", "contemplate"} {
+		if err := validate(key); err != nil {
+			t.Errorf("%q was refused: %v", key, err)
+		}
+	}
+	for _, key := range []string{
+		"script", "scripts", "Script", "post_script", "post-script", "script.body", "script2", "postScript", "PostScript",
+		"evalExpression", "javascript", "JavaScript", "SQLQuery", "runSQL", "error_code", "ERROR_CODE", "onEventHandler",
+	} {
+		if err := validate(key); !errors.Is(err, ErrScriptNotAllowed) {
+			t.Errorf("%q gave %v, want ErrScriptNotAllowed", key, err)
+		}
 	}
 }
 

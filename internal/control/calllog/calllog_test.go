@@ -67,6 +67,8 @@ func TestOutcomeSeparatesRefusalsFromFailures(t *testing.T) {
 		{429, "quota_exhausted", OutcomeQuotaExceeded},
 		// The platform's configured ceiling is a budget, not an outage.
 		{503, "capacity_unavailable", OutcomeQuotaExceeded},
+		// Closed by its operator is a decision, not an outage.
+		{503, "temporary_mail_closed", OutcomeClientRefusal},
 		{500, "internal_error", OutcomeServerFailure},
 		{502, "", OutcomeServerFailure},
 		{0, "", ""},
@@ -349,5 +351,42 @@ func TestValidateRefusesWhatIsNotARecord(t *testing.T) {
 		if err := record.Validate(now); !errors.Is(err, ErrInvalidRecord) {
 			t.Errorf("%s: Validate = %v, want ErrInvalidRecord", name, err)
 		}
+	}
+}
+
+// TestAReasonIsOneOfAFixedSetOfWords: the reason is grouped by and shown, so free text must reach the log neither from a
+// handler here nor from a gateway's report.
+func TestAReasonIsOneOfAFixedSetOfWords(t *testing.T) {
+	recorder, _ := NewRecorder(&memorySink{}, Config{})
+	router := routerWith(recorder)
+	for _, reason := range append([]string{"someone@example.com", "SESSION_ENDED"}, Reasons...) {
+		path := "/api/refused/" + strings.ReplaceAll(reason, "@", "-at-")
+		router.GET(path, func(c *gin.Context) {
+			MarkReason(c, reason)
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": gin.H{"code": "authentication_required"}})
+		})
+		serve(router, http.MethodGet, path)
+	}
+	records := queued(recorder)
+	if len(records) != 2+len(Reasons) {
+		t.Fatalf("%d records", len(records))
+	}
+	now := time.UnixMilli(records[0].OccurredAtMs)
+	for i, record := range records {
+		want := ""
+		if i >= 2 {
+			want = Reasons[i-2]
+		}
+		if record.Reason != want {
+			t.Errorf("record %d has reason %q, want %q", i, record.Reason, want)
+		}
+		if err := record.Validate(now); err != nil {
+			t.Errorf("a record with reason %q was refused: %v", record.Reason, err)
+		}
+	}
+	reported := records[0]
+	reported.Reason = "because"
+	if err := reported.Validate(now); !errors.Is(err, ErrInvalidRecord) {
+		t.Errorf("a reported reason outside the set gave %v, want ErrInvalidRecord", err)
 	}
 }

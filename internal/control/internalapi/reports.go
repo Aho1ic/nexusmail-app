@@ -25,6 +25,12 @@ type UsageReport struct {
 	// NodeID names the reporting node, for the control plane's log line.
 	NodeID string     `json:"node_id"`
 	Days   []UsageDay `json:"days"`
+	// MailboxAccounts is how many accounts ever created a mailbox, as the gateway's ledger still holds them: one
+	// number, never which accounts. nil when the reporter does not count them.
+	MailboxAccounts *int64 `json:"mailbox_accounts,omitempty"`
+	// InboundProbeAtMs is when the last self-test message reached the gateway, or 0 when none has. nil when the node
+	// has no probe address.
+	InboundProbeAtMs *int64 `json:"inbound_probe_at_ms,omitempty"`
 }
 
 // UsageDay is one UTC day's committed counts, read from the gateway's own ledger.

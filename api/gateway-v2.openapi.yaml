@@ -16,6 +16,26 @@ servers:
 security:
   - bearerAuth: []
 paths:
+  /ping:
+    get:
+      summary: Tell a probe that this entry reaches the gateway
+      description: >-
+        No sign-in on the standalone gateway, and it is not in the request log. It checks nothing behind the process.
+      security: []
+      responses:
+        '200':
+          description: The gateway answered
+          headers:
+            Cache-Control:
+              schema: { type: string, example: 'no-store' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [ok] }
+
   /capabilities:
     get:
       summary: Retrieve runtime gateway capabilities and deployment bounds
@@ -136,7 +156,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorPayload'
         '429': { $ref: '#/components/responses/Error' }
-        '503': { $ref: '#/components/responses/Error' }
+        '503':
+          description: >-
+            `temporary_mail_closed`: the official service makes no new mailboxes for now. `message` is the notice as
+            published, a sentence to show as it is; `maintenance` in /capabilities carries the same. Nothing is spent,
+            mailboxes that exist go on receiving, and an `Idempotency-Key` that already made a mailbox is still
+            answered with it. The client does not retry by itself. Also `entitlement_unavailable` (with `Retry-After`)
+            and `capacity_unavailable`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorPayload'
 
   /operations/{key}:
     get:
@@ -467,6 +497,8 @@ paths:
       description: >-
         Authenticates via HMAC-SHA256 signature v2 headers over canonical string.
         Envelope From/To must be RFC 3986 encoded.
+        A verified delivery to the configured self-test address (NEXUSMAIL_GATEWAY_PROBE_ADDRESS) is answered like an
+        accepted one and not stored; only the time it arrived is kept.
       parameters:
         - name: X-Nexus-Key-Id
           in: header
@@ -616,6 +648,16 @@ components:
         limits_version: { type: integer }
         server_time_ms: { type: integer, format: int64 }
         purchase_enabled: { type: boolean }
+        maintenance:
+          type: object
+          description: >-
+            Whether the official service makes new mailboxes, as last published. Absent when nothing is published
+            about it and on a self-hosted node, which both mean it does. `capabilities.receive` stays true while
+            `accept_new` is false, because the mailboxes that exist go on receiving.
+          required: [accept_new, notice]
+          properties:
+            accept_new: { type: boolean }
+            notice: { type: string, maxLength: 120, description: The sentence to show; it may be empty while accept_new is true. }
 
     EntitlementLedger:
       type: object
@@ -629,7 +671,11 @@ components:
           properties:
             day: { type: string, example: '2026-10-10' }
             free_used: { type: integer }
-            free_limit: { type: integer }
+            free_limit:
+              type: integer
+              description: >-
+                How many `free_daily` creates the account has per UTC day. 0 on a self-hosted node means the node does
+                not meter them: `free_used` still counts, and no create is refused for quota.
             reset_at: { type: integer, format: int64 }
         subscription:
           type: object
@@ -639,6 +685,11 @@ components:
             expires_at: { type: integer, format: int64 }
         manual_grants:
           type: array
+          description: >-
+            The gifts a create with entitlement_source manual_grant can spend now, in the order they are spent
+            (earliest expires_at first). A gift that has not started, has expired, was revoked or is used up is
+            absent; an account with none gets an empty array. expires_at is the largest int64 for a gift without
+            an expiry. An older gateway omits the field: treat that as no gifts.
           items:
             type: object
             required: [grant_id, remaining, expires_at]
@@ -705,7 +756,7 @@ components:
           properties:
             day: { type: string }
             free_used: { type: integer }
-            free_limit: { type: integer }
+            free_limit: { type: integer, description: 'As in EntitlementLedger; 0 on a self-hosted node is unmetered.' }
             reset_at: { type: integer, format: int64 }
         server_time_ms: { type: integer, format: int64 }
 

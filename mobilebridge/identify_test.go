@@ -17,6 +17,23 @@ type neteaseIMAPServer struct {
 	mu       sync.Mutex
 	commands []string
 	idLine   string
+	// refusesLogin answers LOGIN as NetEase does for a wrong code, and for a mailbox whose IMAP is switched off.
+	refusesLogin bool
+}
+
+func (s *neteaseIMAPServer) refuseLogin() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refusesLogin = true
+}
+
+func (s *neteaseIMAPServer) loginReply() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refusesLogin {
+		return " NO LOGIN Login error or password error"
+	}
+	return " OK LOGIN completed"
 }
 
 func (s *neteaseIMAPServer) record(command, line string) {
@@ -81,7 +98,7 @@ func startNeteaseIMAPServer(t *testing.T, advertisesID, refusesID bool) (*Connec
 						write("* CAPABILITY " + caps)
 						write(tag + " OK CAPABILITY completed")
 					case "LOGIN":
-						write(tag + " OK LOGIN completed")
+						write(tag + server.loginReply())
 					case "ID":
 						if refusesID {
 							write(tag + " NO ID not allowed")
@@ -162,4 +179,24 @@ func TestDialSignsInWithoutIDWhereItIsNotOffered(t *testing.T) {
 		t.Fatalf("a refused ID failed the sign-in: %v", err)
 	}
 	session.Close()
+}
+
+// NetEase refuses a login without a response code; it is still a refused password, unlike the "Unsafe Login" it
+// answers SELECT with, which no other password would change.
+func TestNeteaseRefusalsAreToldApart(t *testing.T) {
+	config, server := startNeteaseIMAPServer(t, true, true)
+	session, err := Dial(config, "authorization-code", nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer session.Close()
+	_, err = session.SelectFolderJSON("INBOX")
+	requireCode(t, err, CodeProtocol)
+
+	server.refuseLogin()
+	_, err = Dial(config, "authorization-code", nil)
+	requireCode(t, err, CodeAuthFailed)
+	if !strings.Contains(err.Error(), ": login: ") {
+		t.Errorf("err = %v, want the login named", err)
+	}
 }

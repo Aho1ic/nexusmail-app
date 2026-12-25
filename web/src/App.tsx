@@ -312,6 +312,11 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     // one event that exists to report a status change unable to show one. Kept off
     // the NEW_EMAIL hot path by keying on this type alone.
     if (payload.type === 'ACCOUNT_STATUS') void loadAccounts()
+    // A folder deleted or renamed at the provider: out of the sidebar, and off the screen if it is the open one.
+    if (payload.type === 'MESSAGE_UPDATED' && payload.data?.mailbox_removed === true) {
+      setSelectedMailbox(current => current === payload.data.mailbox_id ? null : current)
+      void loadMailboxes(selectedAccount)
+    }
     const code = typeof payload.data?.otp_code === 'string' ? payload.data.otp_code : ''
     // The code notification replaces the generic notice rather than adding to it,
     // so switching only the code notification off has to fall back to the generic
@@ -325,7 +330,7 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
       return
     }
     if (payload.type === 'NEW_EMAIL') notify()
-  }, [loadAccounts, preferences.desktopNotifications, preferences.verificationCodeNotifications, refreshOpenMessage])
+  }, [loadAccounts, loadMailboxes, preferences.desktopNotifications, preferences.verificationCodeNotifications, refreshOpenMessage, selectedAccount])
   // The body-ready event of a message opened before the socket dropped may have been
   // missed, and nothing else reaches the reading pane (2026-12-01 R29).
   const openBodyReady = details?.message.body_state === 'ready'

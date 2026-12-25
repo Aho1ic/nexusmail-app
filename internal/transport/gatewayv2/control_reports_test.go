@@ -109,7 +109,11 @@ type countedWindow struct{ fromMs, toMs int64 }
 type fakeCounter struct {
 	windows []countedWindow
 	fail    error
+	// failAccounts fails only the count of accounts, after the days were counted.
+	failAccounts error
 }
+
+func (f *fakeCounter) CountMailboxAccounts(context.Context) (int64, error) { return 34, f.failAccounts }
 
 func (f *fakeCounter) CountUsage(_ context.Context, fromMs, toMs int64) (int64, int64, error) {
 	if f.fail != nil {
@@ -156,12 +160,48 @@ func TestTheUsageReporterSendsYesterdayAndTodayAsUTCDays(t *testing.T) {
 
 func TestAFailedCountSendsNothing(t *testing.T) {
 	client, server := reportClientFor(t)
-	reporter, _ := NewUsageReporter(&fakeCounter{fail: errors.New("database is down")}, client, "official", nil)
-	if err := reporter.ReportOnce(context.Background()); err == nil {
-		t.Fatal("a failed count was reported as sent")
+	down := errors.New("database is down")
+	for name, counter := range map[string]*fakeCounter{"the days": {fail: down}, "the accounts": {failAccounts: down}, "the self-test": {}} {
+		reporter, _ := NewUsageReporter(counter, client, "official", nil)
+		if name == "the self-test" {
+			reporter.WithInboundProbe(&fakeProbe{fail: down})
+		}
+		if err := reporter.ReportOnce(context.Background()); err == nil {
+			t.Fatalf("a failed count of %s was reported as sent", name)
+		}
 	}
 	if len(server.usage) != 0 {
 		t.Fatal("a partial report was sent")
+	}
+}
+
+// A node without a self-test says nothing about one; a node with one says 0 until the first message arrives, which the
+// control plane must not read as "not measured".
+func TestTheUsageReportCarriesTheAccountsAndTheSelfTest(t *testing.T) {
+	client, server := reportClientFor(t)
+	reporter, _ := NewUsageReporter(&fakeCounter{}, client, "official", nil)
+	probe := &fakeProbe{}
+	send := func() internalapi.UsageReport {
+		t.Helper()
+		if err := reporter.ReportOnce(context.Background()); err != nil {
+			t.Fatalf("ReportOnce: %v", err)
+		}
+		return server.usage[len(server.usage)-1]
+	}
+	report := send()
+	if report.MailboxAccounts == nil || *report.MailboxAccounts != 34 {
+		t.Errorf("mailbox accounts = %v, want 34", report.MailboxAccounts)
+	}
+	if report.InboundProbeAtMs != nil {
+		t.Errorf("a node without a self-test reports %d", *report.InboundProbeAtMs)
+	}
+	reporter.WithInboundProbe(probe)
+	if report := send(); report.InboundProbeAtMs == nil || *report.InboundProbeAtMs != 0 {
+		t.Errorf("before the first arrival = %v, want 0", report.InboundProbeAtMs)
+	}
+	probe.arrivals = []int64{1_800_000_000_000}
+	if report := send(); report.InboundProbeAtMs == nil || *report.InboundProbeAtMs != 1_800_000_000_000 {
+		t.Errorf("after an arrival = %v", report.InboundProbeAtMs)
 	}
 }
 

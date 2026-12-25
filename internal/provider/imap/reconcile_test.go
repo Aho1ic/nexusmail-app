@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"nexusmail/internal/domain"
@@ -339,5 +340,59 @@ func TestSyncMailboxSkipReconcile(t *testing.T) {
 	}
 	if _, ok := h.supervisor.lastReconcile.Load(inbox.ID); !ok {
 		t.Fatalf("lastReconcile was not written by periodic-path sync")
+	}
+}
+
+// dropFirstFlags leaves the flags answer for one UID out, once.
+func dropFirstFlags(h *harness, uid string) *atomic.Bool {
+	var dropped atomic.Bool
+	filterResponses(h, func() func(string) (string, bool) {
+		return func(line string) (string, bool) {
+			if strings.Contains(line, " FETCH (") && strings.Contains(line, "FLAGS (") && !strings.Contains(line, "BODY") &&
+				strings.Contains(line, "UID "+uid+" ") && dropped.CompareAndSwap(false, true) {
+				return "", true
+			}
+			return line, true
+		}
+	})
+	return &dropped
+}
+
+// A FETCH can end in OK and still leave messages out. Removing one of those is for
+// good, because the cursor is already past it.
+func TestReconcileKeepsMailLeftOutOfOneAnswer(t *testing.T) {
+	var refuse atomic.Bool
+	h := newHarness(t, withScript(&script{search: func(*goimap.SearchCriteria) error {
+		if refuse.Load() {
+			return refusal("SEARCH failed")
+		}
+		return nil
+	}}))
+	for index := range 4 {
+		h.deliver(t, fmt.Sprintf("kept-%d", index))
+	}
+	if err := syncOnce(t, h, "INBOX"); err != nil {
+		t.Fatal(err)
+	}
+	inbox := storedMailbox(t, h, "INBOX")
+
+	for _, refused := range []bool{false, true} {
+		refuse.Store(refused)
+		h.supervisor.lastReconcile.Clear()
+		dial := h.supervisor.dial
+		dropped := dropFirstFlags(h, "2")
+		if err := syncOnce(t, h, "INBOX"); err != nil {
+			t.Fatal(err)
+		}
+		h.supervisor.dial = dial
+		if !dropped.Load() {
+			t.Fatal("no answer was cut short")
+		}
+		if count := localCount(t, h, inbox.ID); count != 4 {
+			t.Fatalf("%d of 4 messages are left (second question refused: %v)", count, refused)
+		}
+		if _, stamped := h.supervisor.lastReconcile.Load(inbox.ID); stamped == refused {
+			t.Errorf("reconciliation recorded as done = %v when the second question was refused = %v", stamped, refused)
+		}
 	}
 }

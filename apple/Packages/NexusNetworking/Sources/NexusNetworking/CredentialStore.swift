@@ -125,14 +125,31 @@ public final class InMemoryCredentialStore: CredentialStoreProtocol, @unchecked 
 /// Items are `AfterFirstUnlockThisDeviceOnly` and not synchronizable: a gateway credential (and above all a
 /// legacy instance master key) stays on the device that entered it. The default access group is used, which
 /// is the app's private one; the shared OTP group must never hold these.
+///
+/// A saved credential replaces the stored one in place. Deleting it first and adding the new one left nothing stored
+/// when the app was ended, or the write refused, between the two: for a session just rotated, a sign-out.
 public final class KeychainCredentialStore: CredentialStoreProtocol, @unchecked Sendable {
+    /// The Keychain calls that write, so a test can refuse one.
+    struct Writing: Sendable {
+        var update: @Sendable (_ query: [String: Any], _ changes: [String: Any]) -> OSStatus = {
+            SecItemUpdate($0 as CFDictionary, $1 as CFDictionary)
+        }
+        var add: @Sendable (_ item: [String: Any]) -> OSStatus = { SecItemAdd($0 as CFDictionary, nil) }
+    }
+
     private let servicePrefix: String
     private let accessGroup: String?
+    private let writing: Writing
     private static let account = "gateway-credential"
 
-    public init(servicePrefix: String = "com.nexusmail.credentials", accessGroup: String? = nil) {
+    public convenience init(servicePrefix: String = "com.nexusmail.credentials", accessGroup: String? = nil) {
+        self.init(servicePrefix: servicePrefix, accessGroup: accessGroup, writing: Writing())
+    }
+
+    init(servicePrefix: String, accessGroup: String?, writing: Writing) {
         self.servicePrefix = servicePrefix
         self.accessGroup = accessGroup
+        self.writing = writing
     }
 
     private func query(for profileId: ProfileID) -> [String: Any] {
@@ -148,12 +165,14 @@ public final class KeychainCredentialStore: CredentialStoreProtocol, @unchecked 
     }
 
     public func saveCredential(_ credential: StoredGatewayCredential, for profileId: ProfileID) throws {
-        let data = try Self.encode(credential)
-        try deleteCredential(for: profileId)
-        var item = query(for: profileId)
-        item[kSecValueData as String] = data
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(item as CFDictionary, nil)
+        // Only the value changes; what the item may be read with was settled when it was added.
+        let value = [kSecValueData as String: try Self.encode(credential)]
+        var status = writing.update(query(for: profileId), value)
+        if status == errSecItemNotFound {
+            var item = query(for: profileId).merging(value) { $1 }
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = writing.add(item)
+        }
         guard status == errSecSuccess else {
             throw PlatformError(code: .unknown, message: "Keychain write failed: \(status)")
         }

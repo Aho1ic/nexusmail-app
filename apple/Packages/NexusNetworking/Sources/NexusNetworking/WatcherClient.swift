@@ -16,19 +16,24 @@ public struct WatchedMailbox: Sendable, Equatable, Decodable {
     }
 }
 
-/// The IMAP server of a mailbox that is not a preset, which the watcher cannot look up itself. The watcher only
-/// accepts port 993 with TLS or 143 with STARTTLS on a public address.
+/// The IMAP or POP3 server of a mailbox that is not a preset, which the watcher cannot look up itself. The watcher only
+/// accepts a public address, on port 993 (IMAP) or 995 (POP3) with TLS, or 143 or 110 with STARTTLS.
 public struct WatchedServer: Sendable, Equatable, Encodable {
     public let host: String
     public let port: Int
     /// "tls" (implicit) or "starttls".
     public let tls: String
+    /// "pop3" for a mailbox read over POP3; nil (left out of the JSON) for IMAP, so an IMAP request is unchanged.
+    public let `protocol`: String?
 
-    public init(host: String, port: Int, tls: String) {
+    public init(host: String, port: Int, tls: String, protocol: String? = nil) {
         self.host = host
         self.port = port
         self.tls = tls
+        self.protocol = `protocol`
     }
+
+    public var isPOP3: Bool { `protocol` == "pop3" }
 }
 
 /// The official watchers, served on the control plane's origin: the one in Tokyo (`/api/watcher/v1`) for most
@@ -36,8 +41,8 @@ public struct WatchedServer: Sendable, Equatable, Encodable {
 ///
 /// `watch` is the one call in the app that sends a personal (A) mailbox's login to an official service, and it is
 /// only made after the user turned the per-account switch on and accepted the explanation. The watcher seals the
-/// login under a KMS key, keeps an IMAP IDLE on INBOX, and never reads a header or a body; the wake push it causes
-/// carries only `accountRef`. Every call presents the control plane's access token.
+/// login under a KMS key, keeps an IMAP IDLE on INBOX (a POP3 mailbox it logs in to every few minutes, for the list of
+/// message ids), and never reads a header or a body; the wake push it causes carries only `accountRef`. Every call presents the control plane's access token.
 public actor WatcherClient {
     /// Providers watched from Shanghai. QQ leaves logins from Tokyo unanswered (2026-12-13), and its users' codes
     /// then stay in mainland China. Every other provider, and every mailbox opted in before, is watched in Tokyo.

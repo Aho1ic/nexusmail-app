@@ -35,6 +35,10 @@ type GatewayTenantStore interface {
 	// SetGrantBalance sets an owner's manual-grant balance. Used by the grants
 	// service (T34) and by tests to seed a balance.
 	SetGrantBalance(ctx context.Context, ownerID string, remaining int, nowMs int64) error
+	// SpendableGrants lists the owner's grants a manual_grant create could spend at nowMs, in the order they
+	// would be spent (earliest expiry first). A grant that has not started, expired, was revoked or is used up
+	// is absent, so the list never offers a unit the create path would refuse.
+	SpendableGrants(ctx context.Context, ownerID string, nowMs int64) ([]domain.SpendableGrant, error)
 	// LookupIdempotentMailbox returns the mailbox a create recorded under an idempotency
 	// key, so a client that lost the response to a create can ask what happened to its key
 	// instead of replaying it blindly. An unknown key is ErrNotFound, and the lookup is

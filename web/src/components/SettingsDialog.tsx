@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { AtSign, Bell, Image, Keyboard, KeyRound, LogOut, Plus, Trash2, X } from 'lucide-react'
 import { Dialog } from './shared'
 import { OAuthClientForm } from './OAuthClientForm'
+import { APITokensSection, PushTargetsSection } from './IntegrationSettings'
 import { providerLabel } from './providers'
 import { accountStatusLabel, formatFullDate, messageOf } from '../lib/format'
 import { accountPalette, defaultAccountColor, normalizeHexColor } from '../lib/accountColors'
@@ -107,6 +108,8 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
           <button onClick={onAddAccount} className="button-secondary w-full justify-center"><Plus size={15} />连接邮箱</button>
         </SettingsSection>
 
+        <PushTargetsSection accounts={accounts} />
+        <APITokensSection />
         <OAuthClientSection />
       </div>
       <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-black/5 px-7 py-5"><button onClick={onLogout} className="flex items-center gap-2 text-xs font-semibold text-red-600 hover:text-red-700"><LogOut size={15} />退出登录</button><button onClick={onClose} className="button-primary">完成</button></footer>

@@ -23,7 +23,14 @@ type Unsubscribe struct {
 	// OneClick is true when List-Unsubscribe-Post is exactly "List-Unsubscribe=One-Click" and there is an HTTPS
 	// address: a POST with that body unsubscribes without opening a page.
 	OneClick bool
+	// ListID is the list's identifier from List-Id (RFC 2919), lower case, empty when the header is missing or not
+	// a valid identifier. The app remembers an unsubscribe by it, so the next issue of the same list is recognised
+	// even when it comes from another address.
+	ListID string
 }
+
+// maxListID bounds List-Id's identifier (RFC 2919 §2: at most 255 octets).
+const maxListID = 255
 
 // Empty reports whether the message offers no way to unsubscribe.
 func (u Unsubscribe) Empty() bool { return u.HTTPS == "" && u.Mailto == "" }
@@ -35,7 +42,29 @@ func UnsubscribeFromMessage(raw []byte) Unsubscribe {
 	if err != nil && fields.Len() == 0 {
 		return Unsubscribe{}
 	}
-	return ParseUnsubscribe(fields.Get("List-Unsubscribe"), fields.Get("List-Unsubscribe-Post"))
+	result := ParseUnsubscribe(fields.Get("List-Unsubscribe"), fields.Get("List-Unsubscribe-Post"))
+	result.ListID = ParseListID(fields.Get("List-Id"))
+	return result
+}
+
+// ParseListID reads List-Id's value: an optional phrase, then the identifier in angle brackets (RFC 2919 §3). Only
+// a dot-separated identifier of letters, digits, '-' and '_' is kept; anything else gives "".
+func ParseListID(value string) string {
+	ids := bracketed(value)
+	if len(ids) == 0 {
+		return ""
+	}
+	id := strings.ToLower(ids[len(ids)-1])
+	if len(id) > maxListID || !strings.Contains(id, ".") || strings.HasPrefix(id, ".") || strings.HasSuffix(id, ".") ||
+		strings.Contains(id, "..") {
+		return ""
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_') {
+			return ""
+		}
+	}
+	return id
 }
 
 // ParseUnsubscribe reads the two header values. List-Unsubscribe is a comma-separated list of <URI>; anything outside

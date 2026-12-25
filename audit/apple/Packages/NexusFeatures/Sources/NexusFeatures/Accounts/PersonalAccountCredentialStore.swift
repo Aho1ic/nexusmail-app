@@ -6,10 +6,14 @@ import NexusCore
 public struct PersonalAccountCredential: Codable, Sendable, CustomStringConvertible {
     public let username: String
     public let secret: String
+    /// When the person signed in with the provider, for an OAuth credential: the provider replaces the refresh token by
+    /// itself, and account sync hands on only what a sign-in brought. Nil for a password, and from before this was kept.
+    public let signedInAtMs: Int64?
 
-    public init(username: String, secret: String) {
+    public init(username: String, secret: String, signedInAtMs: Int64? = nil) {
         self.username = username
         self.secret = secret
+        self.signedInAtMs = signedInAtMs
     }
 
     public var description: String { "PersonalAccountCredential(<redacted>)" }
@@ -24,9 +28,10 @@ public struct PersonalAccountCredential: Codable, Sendable, CustomStringConverti
     /// The refresh token of an OAuth credential, without the prefix.
     public var refreshToken: String { isOAuthGrant ? String(secret.dropFirst(Self.oauthGrantPrefix.count)) : secret }
 
-    /// The same credential with another refresh token, marked as this one is.
-    public func withRefreshToken(_ token: String) -> PersonalAccountCredential {
-        PersonalAccountCredential(username: username, secret: isOAuthGrant ? Self.oauthGrantPrefix + token : token)
+    /// The same credential with another refresh token, marked as this one is; `signedInAtMs` when it is from a new sign-in.
+    public func withRefreshToken(_ token: String, signedInAtMs: Int64? = nil) -> PersonalAccountCredential {
+        PersonalAccountCredential(username: username, secret: isOAuthGrant ? Self.oauthGrantPrefix + token : token,
+                                  signedInAtMs: signedInAtMs ?? self.signedInAtMs)
     }
 }
 

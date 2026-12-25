@@ -2,10 +2,11 @@ import Foundation
 import UserNotifications
 import NexusFeatures
 
-/// Turns a wake push ("有新邮件", no mail data) into the newest message's sender and subject, read straight from the
+/// Turns a wake push ("有新邮件", no mail data) into the new message's sender and subject, read straight from the
 /// provider with the credential already on this phone, and stores a verification code it carries so the notification
-/// can copy it and the keyboard can offer it. Runs even when the app was swiped away. Anything that fails or runs out
-/// of time leaves the neutral text.
+/// can copy it and the keyboard can offer it. Runs even when the app was swiped away. A wake without new mail makes no
+/// sound and announces nothing (`PersonalPushContent.nothingNew`). Anything that fails or runs out of time leaves the
+/// neutral text. Whatever goes out carries the unread number for the app's icon (`PushedMailCounter`).
 final class NotificationService: UNNotificationServiceExtension {
     private let delivery = Delivery()
 
@@ -19,63 +20,88 @@ final class NotificationService: UNNotificationServiceExtension {
         if let mailbox = PersonalPushContent.mailboxLabel(accountID: accountID) { content.subtitle = mailbox }
         delivery.start(content: content, handler: contentHandler)
         let delivery = delivery
+        let identifier = request.identifier
         delivery.work = Task { @MainActor in
+            // An unreadable preference counts as on, the default.
+            let preferences = (try? PersonalKeychainPushPreferences().load()) ?? PersonalPushPreferences()
+            // Before anything can run out of time: with "新邮件通知" off every way out is neutral and silent.
+            if !preferences.mailNotifications { delivery.prepare(nil, quiet: true) }
+            let isElsewhere = PersonalPushContent.isElsewhere(accountID: accountID)
+            let rules = (try? PersonalKeychainMailRules().load()) ?? PersonalMailRules()
+            // A mailbox this phone does not have is not one that could not be read.
+            let counter = PushedMailCounter(accountID: isElsewhere ? nil : accountID, rules: rules)
+            if preferences.iconNumber { delivery.count { counter.number() } }
+            if isElsewhere {
+                PersonalMailDiagnostics.note("push.elsewhere")
+                let line = PersonalPushContent.elsewhere
+                delivery.finish(with: line.text, userInfo: line.userInfo, quiet: true); return
+            }
             let settings = await UNUserNotificationCenter.current().notificationSettings()
             let unlockedOnly = settings.showPreviewsSetting == .whenAuthenticated
             let started = ContinuousClock.now
             let announcements = PersonalPushAnnouncements()
-            // The first display does not wait for the body (D03). The header is kept as soon as it is read; if the
-            // whole arrival (header and body, for the code) is not in within the budget, the known header goes out
-            // without the code, and the app or the next sync fills in the rest. Nothing at all within the budget
-            // leaves the neutral text, which already names the mailbox.
-            let known = KnownHeader()
-            // Raced against the budget without waiting for the read to wind down: a task group returns only once
-            // every child has, so a token renewal or body read that did not stop at once held the first display past
-            // its budget (2026-12-01 R82).
-            let fetch = Task {
+            let marks = announcements.marks()
+            // The first display does not wait for the body (D03). When the whole arrival (header and body, for the code) is
+            // not in within the budget, the header goes out without the code, and the app or the next sync fills in the
+            // rest. Nothing at all within the budget leaves the neutral text, which already names the mailbox.
+            let finding = await PushFirstDisplay.finding { tell in
                 await PersonalPushContent.newestArrival(
-                    accountID: accountID, announced: announcements.marks(), onHeader: { known.set($0) }
+                    accountID: accountID, announced: marks, onWindow: { counter.saw($0) }, onFound: tell
                 )
             }
-            let full = await Self.value(of: fetch, within: Self.firstDisplayBudget)
-            let arrival = full ?? known.get()?.headerOnly
             let elapsed = ContinuousClock.now - started
             PersonalMailDiagnostics.note(
-                "push.first-display", "ms=\(Int(elapsed / .milliseconds(1))) body=\(full?.detail != nil) header=\(arrival != nil)"
+                "push.first-display",
+                "ms=\(Int(elapsed / .milliseconds(1))) body=\(finding?.arrival?.detail != nil) header=\(finding?.arrival != nil)"
             )
-            guard let arrival, !Task.isCancelled else {
+            guard let finding, !Task.isCancelled else {
                 PersonalMailDiagnostics.note("push.unresolved", "cancelled=\(Task.isCancelled)")
-                delivery.finish(with: nil); return
+                delivery.finish(with: nil, quiet: !preferences.mailNotifications); return
+            }
+            guard let arrival = finding.arrival else {
+                PersonalMailDiagnostics.note("push.wake", "new=false known=empty-inbox")
+                let line = PersonalPushContent.nothingNew(nil, displayed: nil)
+                delivery.finish(with: line.text, userInfo: line.userInfo, quiet: true); return
+            }
+            PersonalMailDiagnostics.note(
+                "push.wake.\(arrival.entry.provider)", arrival.diagnostics(mark: marks[arrival.entry.accountID]),
+                accountID: arrival.entry.accountID
+            )
+            // The app's catch-up skips what was announced here, so the same mail is not announced twice, silenced or not; and
+            // what a wake passed by is no news to a later one.
+            announcements.record(accountID: arrival.entry.accountID, arrival.mark)
+            let ruled = rules.delivery(accountID: arrival.entry.accountID, sender: arrival.header.from, subject: arrival.header.subject)
+            guard arrival.isNew else {
+                let displayed = preferences.mailNotifications ? await Self.displayed(identifier) : nil
+                let line = PersonalPushContent.nothingNew(arrival, displayed: displayed)
+                delivery.prepare(line.text, userInfo: line.userInfo, quiet: true)
+                // Mail that was read as it came in makes no alert, but AutoFill still gets its code.
+                if arrival.detail != nil, ruled != .silent { _ = await PushCodeIngest.store(arrival) }
+                delivery.finish(with: line.text, userInfo: line.userInfo, quiet: true); return
             }
             // The user's rules apply here too. Without the filtering entitlement a push cannot be withheld, so a
             // muted or blocked mail shows only the neutral text, silently, and quiet hours drop the sound.
-            let rules = (try? PersonalKeychainMailRules().load()) ?? PersonalMailRules()
-            let decision = rules.delivery(accountID: arrival.entry.accountID, sender: arrival.header.from, subject: arrival.header.subject)
-            // The app's catch-up skips what was handled here, so the same mail is not announced twice, silenced or not.
-            announcements.record(
-                accountID: arrival.entry.accountID, .init(uidValidity: arrival.uidValidity, uid: arrival.header.uid)
-            )
+            let decision = preferences.delivery(ruled)
+            // The app takes this notification back once the mail is read on any device: the neutral line of a silenced
+            // one too.
+            let messageKey = arrival.userInfo
             if decision == .silent {
-                delivery.finish(with: nil, quiet: true); return
+                delivery.prepare(nil, userInfo: messageKey, quiet: true)
+                // "新邮件通知" is about alerts: AutoFill still gets the code.
+                if ruled != .silent { _ = await PushCodeIngest.store(arrival) }
+                delivery.finish(with: nil, userInfo: messageKey, quiet: true); return
             }
             // The mail's own notification, without the code, is ready now: should the system end the extension while
             // the code is being stored, that goes out instead of the neutral text (2026-12-01 R82).
-            let messageKey = PersonalMailNotificationKey.make(
-                accountID: arrival.entry.accountID, uidValidity: arrival.uidValidity, uid: arrival.header.uid
-            )
             delivery.prepare(
                 PersonalPushContent.text(for: arrival, previewsOnlyWhenUnlocked: unlockedOnly, copyable: false),
-                userInfo: [PersonalMailNotificationKey.userInfoKey: messageKey], quiet: decision == .quiet
+                userInfo: messageKey, quiet: decision == .quiet
             )
             // The code is stored for AutoFill whatever the notification preferences say; the notification carries its
-            // copy action only while "验证码通知" is on, as the app's own notifications do (2026-12-01 R75). An
-            // unreadable preference counts as on, the default.
+            // copy action only while "验证码通知" is on, as the app's own notifications do (2026-12-01 R75).
             let stored = await PushCodeIngest.store(arrival)
-            let codeNotifications = (try? PersonalKeychainPushPreferences().load())?.codeNotifications ?? true
-            let reference = codeNotifications ? stored : nil
-            // The message's key, so the app takes this notification back once the mail is read on any device.
-            var info = reference ?? [:]
-            info[PersonalMailNotificationKey.userInfoKey] = messageKey
+            let reference = preferences.codeNotifications ? stored : nil
+            let info = (reference ?? [:]).merging(messageKey) { _, key in key }
             delivery.finish(
                 with: PersonalPushContent.text(for: arrival, previewsOnlyWhenUnlocked: unlockedOnly, copyable: reference != nil),
                 userInfo: info, quiet: decision == .quiet
@@ -83,48 +109,17 @@ final class NotificationService: UNNotificationServiceExtension {
         }
     }
 
-    /// How long the first display may wait for the mail, header and body together. Far inside the extension's ~30 s:
-    /// a slow provider costs the code in the notification, not the notification's timeliness.
-    static let firstDisplayBudget: Duration = .seconds(6)
+    /// This mailbox's last alert, when Notification Center still shows it. The pushes of a mailbox share a collapse id,
+    /// which is their identifier, so this push is about to take its place.
+    @MainActor private static func displayed(_ identifier: String) async -> PersonalPushContent.Displayed? {
+        await UNUserNotificationCenter.current().deliveredNotifications()
+            .first { $0.request.identifier == identifier }.map { PersonalPushContent.Displayed($0.request.content) }
+    }
 
     override func serviceExtensionTimeWillExpire() {
         delivery.work?.cancel()
         delivery.finishPrepared()
     }
-
-    /// The task's value, or nil once `budget` has passed, whichever comes first. It returns at the budget even when
-    /// the task does not stop at once on cancellation.
-    static func value<Value: Sendable>(of task: Task<Value?, Never>, within budget: Duration) async -> Value? {
-        let settled = Settled()
-        return await withCheckedContinuation { continuation in
-            Task {
-                let value = await task.value
-                if settled.claim() { continuation.resume(returning: value) }
-            }
-            Task {
-                try? await Task.sleep(for: budget)
-                if settled.claim() {
-                    task.cancel()
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
-    }
-}
-
-/// Lets exactly one of two racers resume a continuation.
-private final class Settled: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-    func claim() -> Bool { lock.withLock { defer { done = true }; return !done } }
-}
-
-/// The header the extension has read so far, set from the engine's task and read when the budget runs out.
-private final class KnownHeader: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: PersonalPushContent.Arrival?
-    func set(_ arrival: PersonalPushContent.Arrival) { lock.withLock { value = arrival } }
-    func get() -> PersonalPushContent.Arrival? { lock.withLock { value } }
 }
 
 /// The handler must be called exactly once, from whichever of the work and the expiry callback comes first.
@@ -133,15 +128,21 @@ private final class Delivery: @unchecked Sendable {
     private var content: UNMutableNotificationContent?
     private var handler: ((UNNotificationContent) -> Void)?
     var work: Task<Void, Never>?
-    private var prepared: (text: PersonalPushContent.Text, userInfo: [String: String], quiet: Bool)?
+    private var prepared: (text: PersonalPushContent.Text?, userInfo: [String: String]?, quiet: Bool)?
+    private var number: (@Sendable () -> Int?)?
 
     func start(content: UNMutableNotificationContent, handler: @escaping (UNNotificationContent) -> Void) {
         lock.withLock { self.content = content; self.handler = handler }
     }
 
-    /// What the expiry delivers instead of the neutral text, once the mail's own notification is known.
-    func prepare(_ text: PersonalPushContent.Text, userInfo: [String: String], quiet: Bool) {
+    /// What the expiry delivers instead of the neutral text with its sound, once that is known.
+    func prepare(_ text: PersonalPushContent.Text?, userInfo: [String: String]? = nil, quiet: Bool) {
         lock.withLock { prepared = (text, userInfo, quiet) }
+    }
+
+    /// Where the icon's number comes from. It is asked on the way out, whichever that is: the app may be counting meanwhile.
+    func count(_ number: @escaping @Sendable () -> Int?) {
+        lock.withLock { self.number = number }
     }
 
     /// The expiry: the prepared notification if there is one, the neutral text otherwise.
@@ -160,6 +161,8 @@ private final class Delivery: @unchecked Sendable {
             return (self.content, self.handler)
         }
         guard let content, let handler else { return }
+        // Without one the icon keeps what it has.
+        if let number = lock.withLock({ self.number })?() { content.badge = NSNumber(value: number) }
         if quiet {
             content.sound = nil
             content.interruptionLevel = .passive

@@ -20,11 +20,21 @@ public struct MailDNSRecords: Sendable, Equatable, Decodable {
     /// `_submission._tcp`: submission with STARTTLS.
     public let submission: [Service]
     public let mx: [String]
+    /// `_pop3s._tcp`: POP3 over implicit TLS.
+    public let pop3s: [Service]
+    /// `_pop3._tcp`: POP3 with STARTTLS.
+    public let pop3: [Service]
+    /// The domains the SPF record includes, and where `autodiscover.<domain>` points: hints at the mail service
+    /// when the MX is a filtering gateway.
+    public let spf: [String]
+    public let autodiscover: String?
 
     public static let empty = MailDNSRecords(imaps: [], imap: [], submissions: [], submission: [], mx: [])
 
-    public init(imaps: [Service], imap: [Service], submissions: [Service], submission: [Service], mx: [String]) {
+    public init(imaps: [Service], imap: [Service], submissions: [Service], submission: [Service], mx: [String],
+                pop3s: [Service] = [], pop3: [Service] = [], spf: [String] = [], autodiscover: String? = nil) {
         self.imaps = imaps; self.imap = imap; self.submissions = submissions; self.submission = submission; self.mx = mx
+        self.pop3s = pop3s; self.pop3 = pop3; self.spf = spf; self.autodiscover = autodiscover
     }
 
     public init(from decoder: any Decoder) throws {
@@ -35,9 +45,13 @@ public struct MailDNSRecords: Sendable, Equatable, Decodable {
         submissions = try container.decodeIfPresent([Service].self, forKey: .submissions) ?? []
         submission = try container.decodeIfPresent([Service].self, forKey: .submission) ?? []
         mx = try container.decodeIfPresent([String].self, forKey: .mx) ?? []
+        pop3s = try container.decodeIfPresent([Service].self, forKey: .pop3s) ?? []
+        pop3 = try container.decodeIfPresent([Service].self, forKey: .pop3) ?? []
+        spf = try container.decodeIfPresent([String].self, forKey: .spf) ?? []
+        autodiscover = try container.decodeIfPresent(String.self, forKey: .autodiscover)
     }
 
-    private enum CodingKeys: String, CodingKey { case imaps, imap, submissions, submission, mx }
+    private enum CodingKeys: String, CodingKey { case imaps, imap, submissions, submission, mx, pop3s, pop3, spf, autodiscover }
 }
 
 extension MailEngineProtocol {
@@ -156,6 +170,82 @@ extension GoMailEngine {
             guard error == nil, let data = raw.data(using: .utf8),
                   let records = try? JSONDecoder().decode(MailDNSRecords.self, from: data) else { return MailDNSRecords.empty }
             return records
+        }.value
+    }
+}
+
+/// One mail server discovery wants checked (`GoMailEngine.probeMailServers`), and what the check found.
+public struct MailServerProbe: Sendable, Hashable, Codable {
+    public enum Service: String, Sendable, Codable { case imap, smtp, pop3 }
+    public enum Security: String, Sendable, Codable { case tls, starttls }
+    public enum Status: String, Sendable, Codable {
+        /// Greets as the protocol over TLS 1.2 or later, with a certificate valid for its name.
+        case verified
+        /// TLS works, but the certificate is not valid for this name (`names` says which, when that is why) or not trusted.
+        case certificate
+        /// Verified, but only over TLS older than 1.2, which a real connection refuses.
+        case outdated
+        /// Something else answered, or it would not start TLS.
+        case wrongProtocol = "wrong_protocol"
+        /// No connection, or no answer in time.
+        case unreachable
+    }
+
+    public let host: String
+    public let port: Int
+    public let service: Service
+    public let security: Security
+    public var status: Status
+    /// The names a certificate for another host is for.
+    public var names: [String]
+    /// The greeting named Coremail.
+    public var coremail: Bool
+
+    public init(host: String, port: Int, service: Service, security: Security, status: Status = .unreachable,
+                names: [String] = [], coremail: Bool = false) {
+        self.host = host; self.port = port; self.service = service; self.security = security
+        self.status = status; self.names = names; self.coremail = coremail
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        host = try container.decode(String.self, forKey: .host)
+        port = try container.decode(Int.self, forKey: .port)
+        service = try container.decode(Service.self, forKey: .service)
+        security = try container.decode(Security.self, forKey: .security)
+        status = (try? container.decode(Status.self, forKey: .status)) ?? .unreachable
+        names = try container.decodeIfPresent([String].self, forKey: .names) ?? []
+        coremail = try container.decodeIfPresent(Bool.self, forKey: .coremail) ?? false
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(host, forKey: .host)
+        try container.encode(port, forKey: .port)
+        try container.encode(service, forKey: .service)
+        try container.encode(security, forKey: .security)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case host, port, security, status, names, coremail
+        case service = "protocol"
+    }
+}
+
+extension GoMailEngine {
+    /// Checks candidate servers all at once (connect, TLS, certificate, greeting; never a login), through the app's
+    /// proxy. Each comes back with its status; all come back unreachable when the bridge refused the list.
+    public static func probeMailServers(_ servers: [MailServerProbe]) async -> [MailServerProbe] {
+        guard !servers.isEmpty, let request = try? JSONEncoder().encode(servers) else { return servers }
+        let json = String(decoding: request, as: UTF8.self)
+        return await Task.detached(priority: .userInitiated) {
+            var error: NSError?
+            let raw = MobilebridgeProbeMailServersJSON(json, nil, &error)
+            guard error == nil, let data = raw.data(using: .utf8),
+                  let results = try? JSONDecoder().decode([MailServerProbe].self, from: data), results.count == servers.count else {
+                return servers
+            }
+            return results
         }.value
     }
 }

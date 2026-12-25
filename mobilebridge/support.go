@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/mail"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -133,6 +134,20 @@ func (g *stallGuard) Write(payload []byte) (int, error) {
 	return g.Conn.Write(payload)
 }
 
+// loginRefusals are the words, in lower case, that a refused name or password comes in from servers that send no
+// response code with it, as most Chinese providers do: "LOGIN Login error or password error" (NetEase), "Login fail.
+// Account is abnormal, service is not open, password is incorrect…" (QQ), "LOGIN failed." and "AUTHENTICATE failed."
+// (Exchange), "Invalid user name or password." The self-hosted server keeps its list in internal/provider/imap/errors.go.
+//
+// NetEase's "Unsafe Login" is none of them: it answers SELECT, after the password was accepted.
+var loginRefusals = []string{
+	"authentication failed", "authentication failure", "authenticate failed", "authenticationfailed",
+	"authorizationfailed", "auth failed", "auth=failed",
+	"login fail", "login error", "login denied", "invalid login", "invalid credentials",
+	"invalid password", "incorrect password", "wrong password", "password error", "or password",
+	"application-specific password required",
+}
+
 // classify maps a transport error onto the stable bridge code the client
 // switches on. Cancellation and deadline are checked first because a cancelled
 // operation surfaces as a generic network error otherwise.
@@ -189,19 +204,18 @@ func classify(err error, ctx context.Context) error {
 	// TLS is checked BEFORE auth on purpose: "certificate signed by unknown
 	// authority" contains "authority", so a bare "auth" match would tell the
 	// user their password is wrong while the connection may be intercepted.
-	// The bare "auth" substring is gone for the same reason.
+	// The bare "auth" substring is gone for the same reason. So is the mail
+	// proxy: "username/password authentication failed" is then the proxy's
+	// password, not the mailbox's.
 	switch {
 	case strings.Contains(lowered, "tls"),
 		strings.Contains(lowered, "certificate"),
 		strings.Contains(lowered, "x509"),
 		strings.Contains(lowered, "unknown authority"),
-		strings.Contains(lowered, "handshake"):
+		strings.Contains(lowered, "handshake"),
+		strings.HasPrefix(lowered, "mail proxy connection"):
 		return newError(CodeNetwork, message)
-	case strings.Contains(lowered, "authentication failed"),
-		strings.Contains(lowered, "invalid credentials"),
-		strings.Contains(lowered, "login failed"),
-		strings.Contains(lowered, "authenticationfailed"),
-		strings.Contains(lowered, "auth=failed"):
+	case slices.ContainsFunc(loginRefusals, func(words string) bool { return strings.Contains(lowered, words) }):
 		return newError(CodeAuthFailed, message)
 	case strings.Contains(lowered, "connection"),
 		strings.Contains(lowered, "network"),
