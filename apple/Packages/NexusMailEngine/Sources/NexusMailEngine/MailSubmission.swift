@@ -73,13 +73,21 @@ public struct MailSubmissionConfig: Sendable, Hashable {
     public let sentCopy: URL?
     /// With `sentCopy`: the account's own address, sent a copy no header names ("Bcc yourself"), or empty.
     public let bccSelf: String
+    /// A Gmail account signed in with Google: when its SMTP connection cannot open at all (465/587 blocked), the
+    /// bridge sends the same message through the Gmail API over HTTPS, straight to Google. The bridge also checks the
+    /// OAuth login and Google's SMTP host, so another provider's token never goes to Google.
+    public let gmailAPIFallback: Bool
 
-    public init(smtp: MailAccountConfig, imap: MailAccountConfig, serverSavesSent: Bool, sentCopy: URL? = nil, bccSelf: String = "") {
+    public init(
+        smtp: MailAccountConfig, imap: MailAccountConfig, serverSavesSent: Bool, sentCopy: URL? = nil, bccSelf: String = "",
+        gmailAPIFallback: Bool = false
+    ) {
         self.smtp = smtp
         self.imap = imap
         self.serverSavesSent = serverSavesSent
         self.sentCopy = sentCopy
         self.bccSelf = bccSelf
+        self.gmailAPIFallback = gmailAPIFallback
     }
 }
 
@@ -92,13 +100,18 @@ public struct MailSubmissionResult: Sendable, Hashable, Codable {
     public let messageId: String
     public let sentArchiveFailed: Bool
     public let stage: String
+    /// The SMTP reply code; for the `gmail-api` stages, the HTTP status.
     public let smtpCode: Int
     /// How long the server asked to be left alone before a retry (Graph's Retry-After on 429 and 503), in seconds.
     public let retryAfterSeconds: Int?
+    /// `gmail-api` when the message went, or was tried, through the Gmail API instead of SMTP; empty for SMTP.
+    public let via: String
+
+    public static let viaGmailAPI = "gmail-api"
 
     public init(
         outcome: MailSubmissionOutcome, messageId: String, sentArchiveFailed: Bool = false,
-        stage: String = "", smtpCode: Int = 0, retryAfterSeconds: Int? = nil
+        stage: String = "", smtpCode: Int = 0, retryAfterSeconds: Int? = nil, via: String = ""
     ) {
         self.retryAfterSeconds = retryAfterSeconds
         self.outcome = outcome
@@ -106,6 +119,22 @@ public struct MailSubmissionResult: Sendable, Hashable, Codable {
         self.sentArchiveFailed = sentArchiveFailed
         self.stage = stage
         self.smtpCode = smtpCode
+        self.via = via
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case outcome, messageId, sentArchiveFailed, stage, smtpCode, retryAfterSeconds, via
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        outcome = try container.decode(MailSubmissionOutcome.self, forKey: .outcome)
+        messageId = try container.decode(String.self, forKey: .messageId)
+        sentArchiveFailed = try container.decode(Bool.self, forKey: .sentArchiveFailed)
+        stage = try container.decode(String.self, forKey: .stage)
+        smtpCode = try container.decode(Int.self, forKey: .smtpCode)
+        retryAfterSeconds = try container.decodeIfPresent(Int.self, forKey: .retryAfterSeconds)
+        via = try container.decodeIfPresent(String.self, forKey: .via) ?? ""
     }
 }
 
@@ -142,7 +171,7 @@ public struct GoMailSubmissionTransport: MailSubmissionTransport {
                 } else {
                     value = MobilebridgeSubmit(
                         arguments.smtp, config.smtp.secret, arguments.imap, config.imap.secret,
-                        config.serverSavesSent, json, arguments.handle, &error
+                        config.serverSavesSent, config.gmailAPIFallback, json, arguments.handle, &error
                     )
                 }
                 return SubmissionBridgeReply(value: value, error: error)

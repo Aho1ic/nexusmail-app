@@ -24,6 +24,8 @@ public actor EWSMailSession: MailEngineSession {
     static let catchUpLimit = 1000
     /// How many messages a page further back may read past ones already here before it stops.
     static let scanLimit = 2000
+    /// How many of the newest messages are gone through for mail that is missing here.
+    static let missingScanLimit = 5000
     /// The most items one FindItem page asks for.
     static let pageLimit = 250
     /// The most ids one GetItem, UpdateItem or MoveItem names.
@@ -260,6 +262,26 @@ public actor EWSMailSession: MailEngineSession {
             guard picked.count < limit, offset < Self.scanLimit, !page.items.isEmpty, !page.last else { break }
         }
         return Array(try headers(picked, folder: folder.id, placement: .older).filter { $0.uid < uid }.prefix(limit))
+    }
+
+    /// Mail moved in from another folder keeps its date, so it stands in the middle of the folder (`GraphMailSession`).
+    public func missingHeaders(folder name: String, uidvalidity: UInt32, sinceMs: Int64, cached: Set<UInt32>) async throws -> [MessageHeaderDTO]? {
+        let folder = try await checked(name, uidvalidity)
+        let restriction = """
+            <m:Restriction><t:IsGreaterThanOrEqualTo>\(EWSSOAP.field("item:DateTimeReceived"))\
+            <t:FieldURIOrConstant><t:Constant Value="\(EWSSOAP.date(sinceMs / 1000 * 1000))"/></t:FieldURIOrConstant>\
+            </t:IsGreaterThanOrEqualTo></m:Restriction>
+            """
+        var missing: [EWSItem] = []
+        var offset = 0
+        while offset < Self.missingScanLimit {
+            let page = try await findItems(in: folder.id, offset: offset, max: Self.pageLimit, restriction: restriction)
+            offset += page.items.count
+            let known = try mapped(ids: page.items.map(\.id), folder: folder.id)
+            missing += page.items.filter { known[$0.id].map { !cached.contains($0) } ?? true }
+            guard !page.items.isEmpty, !page.last else { break }
+        }
+        return try headers(missing, folder: folder.id, placement: .found)
     }
 
     private func anchorTime(_ uid: UInt32, folder: String) throws -> Int64? {

@@ -17,6 +17,15 @@ func gmailTrace(results string) string {
 		results
 }
 
+// icloudTrace is the top of a message iCloud received: one Authentication-Results field per check.
+func icloudTrace(results ...string) string {
+	trace := "Received: from relay.test by mx.icloud.com; now\r\n"
+	for _, result := range results {
+		trace += "Authentication-Results: " + result + "\r\n"
+	}
+	return trace
+}
+
 const paypalBody = "From: PayPal <service@paypal.com>\r\nTo: me@gmail.com\r\nSubject: Receipt\r\n\r\nThanks\r\n"
 
 func TestReceiverSenderAuth(t *testing.T) {
@@ -76,6 +85,34 @@ func TestReceiverSenderAuth(t *testing.T) {
 				"Received: from relay by mx.paypal.com; now\r\n" + paypalBody, trusted: icloudIDs, verified: "paypal.com"},
 		{name: "iCloud's names do not cover a look-alike", raw: "Received: from x by y; now\r\n" +
 			"Authentication-Results: evil-icloud.com; dmarc=pass header.from=paypal.com\r\n" + paypalBody, trusted: icloudIDs},
+		// The sender's own first line sits directly below the provider's field, so it lands in the same group.
+		{name: "a pass forged directly below Gmail's own dmarc=none",
+			raw: gmailTrace("Authentication-Results: mx.google.com; spf=softfail smtp.mailfrom=x@evil.test; dmarc=none header.from=paypal.com\r\n"+
+				"Authentication-Results: mx.google.com; dmarc=pass header.from=paypal.com\r\n") + paypalBody, trusted: gmailIDs},
+		{name: "a pass forged below a Gmail field that does not mention the check",
+			raw: gmailTrace("Authentication-Results: mx.google.com; spf=softfail smtp.mailfrom=x@evil.test\r\n"+
+				"Authentication-Results: mx.google.com; dkim=pass header.d=paypal.com; dmarc=pass header.from=paypal.com\r\n") + paypalBody, trusted: gmailIDs},
+		{name: "a failure forged below Gmail's pass changes nothing",
+			raw:     gmailTrace(gmailPass+"Authentication-Results: mx.google.com; dmarc=fail header.from=paypal.com\r\n") + paypalBody,
+			trusted: gmailIDs, verified: "paypal.com"},
+		{name: "a malformed field below Gmail's DMARC fail does not hide it",
+			raw: gmailTrace("Authentication-Results: mx.google.com; dmarc=fail header.from=paypal.com\r\n"+
+				"Authentication-Results: mx.google.com; dmarc=pass (unclosed\r\n") + paypalBody, trusted: gmailIDs, failed: true},
+		{name: "two DKIM signatures in Gmail's one field",
+			raw:     gmailTrace("Authentication-Results: mx.google.com; dkim=pass header.i=@sendgrid.net; dkim=pass header.i=@paypal.com\r\n") + paypalBody,
+			trusted: gmailIDs, verified: "paypal.com"},
+		{name: "passes forged below iCloud's own dmarc=none and failed DKIM",
+			raw: icloudTrace("dmarc.icloud.com; dmarc=none header.from=paypal.com", "dkim-verifier.icloud.com; dkim=fail header.d=paypal.com",
+				"dmarc.icloud.com; dmarc=pass header.from=paypal.com", "dkim-verifier.icloud.com; dkim=pass header.d=paypal.com") + paypalBody,
+			trusted: icloudIDs},
+		{name: "a pass forged under a new iCloud name",
+			raw:     icloudTrace("dmarc.icloud.com; dmarc=none header.from=paypal.com", "extra.icloud.com; dmarc=pass header.from=paypal.com") + paypalBody,
+			trusted: icloudIDs},
+		{name: "a malformed field below iCloud's DMARC fail does not hide it",
+			raw:     icloudTrace("dmarc.icloud.com; dmarc=fail header.from=paypal.com", "dkim-verifier.icloud.com; dkim=pass (unclosed") + paypalBody,
+			trusted: icloudIDs, failed: true},
+		{name: "a foreign field among iCloud's leaves the sender unverified",
+			raw: icloudTrace("dmarc.icloud.com; dmarc=pass header.from=paypal.com", "mx.elsewhere.test; spf=pass") + paypalBody, trusted: icloudIDs},
 		{name: "a quoted, upper-case, root-dotted From domain in the result",
 			raw: gmailTrace("Authentication-Results: mx.google.com; dmarc=pass header.from=\"PayPal.com.\"\r\n") + paypalBody, trusted: gmailIDs, verified: "paypal.com"},
 	}

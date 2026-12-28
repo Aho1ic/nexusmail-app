@@ -167,6 +167,10 @@ final class FakeGraph: GraphHTTP, @unchecked Sendable {
                 let limit = try! Date(String(filter[range.upperBound...]), strategy: .iso8601)
                 list = list.filter { Double($0.ms) / 1000 <= limit.timeIntervalSince1970 }
             }
+            if let filter = query["$filter"], let range = filter.range(of: "ge ") {
+                let limit = try! Date(String(filter[range.upperBound...]), strategy: .iso8601)
+                list = list.filter { Double($0.ms) / 1000 >= limit.timeIntervalSince1970 }
+            }
             let byMessageID = query["$filter"]?.hasPrefix("internetMessageId eq ") == true
             if byMessageID { list = list.filter { query["$filter"] == "internetMessageId eq '<\($0.id)@example.test>'" } }
             let top = Int(query["$top"] ?? "10") ?? 10
@@ -562,6 +566,41 @@ struct GraphMailSessionTests {
         let lowest = try db.query(sql: "SELECT MIN(uid) AS uid FROM graph_messages WHERE graph_id != 'm1';").first?["uid"] as? Int64
         let m1 = try #require(try uid(db, "m1"))
         #expect(m1 < lowest!)
+    }
+
+    /// F-01: an older message moved in stands behind the newest page, where neither that page nor the one before the oldest read
+    /// shows it. The folder then has more mail than numbers were given, and it is looked for; once.
+    @Test(arguments: [false, true]) func olderMailMovedInIsFound(byHand: Bool) async throws {
+        let (db, profile, account) = try fixture()
+        let graph = FakeGraph()
+        for minute in 1...160 { graph.add("m\(minute)", minutes: Int64(minute)) }
+        graph.add("back", minutes: 90, folder: "F-trash")
+        graph.add("ancient", minutes: -50, folder: "F-trash")
+        let mail = session(db, account, graph)
+        let coordinator = SyncCoordinator(db: db, profileId: profile, accountId: account, session: mail)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(try await coordinator.syncOlder(folderName: "INBOX") == 50)
+        if byHand { try db.execute(sql: "UPDATE folders SET seen_messages = 1000;") }
+        for id in ["back", "ancient"] { graph.move(id, to: "F-inbox") }
+        let before = graph.urls.count
+        if byHand {
+            _ = try await coordinator.checkCachedMail(folderName: "INBOX")
+        } else {
+            let summary = try await coordinator.syncFolder(folderName: "INBOX")
+            // Not among what is new.
+            #expect(summary.headers.count == 50 && summary.messagesAdded == 0)
+        }
+        let row = try #require(try db.query(sql: """
+            SELECT m.backfilled AS old FROM messages m JOIN graph_messages g ON g.uid = m.uid WHERE g.graph_id = 'back';
+            """).first)
+        #expect(row["old"] as? Int64 == 1)
+        // What is older than all that was read comes with its page, as before.
+        #expect(try uid(db, "ancient") == nil && cached(db).count == 101)
+        #expect(graph.urls[before...].contains { $0.contains("ge%20") })
+        let asked = graph.urls.count
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(!graph.urls[asked...].contains { $0.contains("ge%20") })
+        #expect(try cached(db).count == 101)
     }
 
     /// R10: a page further back goes on past mail received in the same second, and past an anchor that left.

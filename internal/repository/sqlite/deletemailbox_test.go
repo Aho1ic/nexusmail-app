@@ -113,6 +113,70 @@ func TestDraftFindsItsCopyInTheRenamedFolder(t *testing.T) {
 	}
 }
 
+// Drafts written here are stored with the brackets of their Message-ID, imported ones used to be without. The two never
+// matched, so a draft that had lost its place in the folder came back a second time (2026-12-28 B-01).
+func TestACopyOfOurDraftMatchesItHoweverItsIDIsSpelled(t *testing.T) {
+	ctx := context.Background()
+	remoteCopy := func(accountID, mailboxID int64, rfcID string, uid uint32, at int64) *domain.Draft {
+		validity := uint32(7)
+		return &domain.Draft{
+			AccountID: accountID, RFCMessageID: rfcID, Revision: 1, ToJSON: "[]", CCJSON: "[]", BCCJSON: "[]",
+			Status: "draft", RemoteSyncState: "synced", RemoteMailboxID: &mailboxID, RemoteUIDValidity: &validity, RemoteUID: &uid,
+			RemoteUpdatedAt: &at, CreatedAt: at, UpdatedAt: at,
+		}
+	}
+	for _, spelled := range []struct{ local, remote string }{
+		{"<mine@nexusmail.local>", "<mine@nexusmail.local>"},
+		{"mine@nexusmail.local", "<mine@nexusmail.local>"}, // imported before the ids were stored alike
+	} {
+		store := openTestStore(t)
+		account, _ := seedAccountMailbox(t, store)
+		folder := mailboxNamed(t, store, account.ID, "Drafts", "drafts")
+		draft := domain.Draft{
+			AccountID: account.ID, RFCMessageID: spelled.local, Revision: 1, ToJSON: "[]", CCJSON: "[]", BCCJSON: "[]",
+			Status: "draft", RemoteSyncState: "synced", CreatedAt: 1_000_000, UpdatedAt: 1_000_000,
+		}
+		if err := store.CreateDraft(ctx, &draft); err != nil {
+			t.Fatal(err)
+		}
+		matched, changed, err := store.ReconcileRemoteDraft(ctx, remoteCopy(account.ID, folder, spelled.remote, 5, 2_000_000))
+		if err != nil || changed || matched.ID != draft.ID || matched.RemoteUID == nil || *matched.RemoteUID != 5 {
+			t.Errorf("%s: matched %+v, changed %v, %v", spelled.local, matched, changed, err)
+		}
+		if drafts, err := store.ListDrafts(ctx, ""); err != nil || len(drafts) != 1 {
+			t.Errorf("%s: %d drafts, %v, want one", spelled.local, len(drafts), err)
+		}
+	}
+}
+
+// Whoever has such a pair already keeps syncing: the copy belongs to the row that holds it, and giving its place to the
+// other one breaks the unique index on every round.
+func TestADuplicateDraftFromBeforeKeepsItsOwnCopy(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	account, _ := seedAccountMailbox(t, store)
+	folder, validity, uid, at := mailboxNamed(t, store, account.ID, "Drafts", "drafts"), uint32(7), uint32(5), int64(1_000_000)
+	row := func(rfcID string) domain.Draft {
+		return domain.Draft{
+			AccountID: account.ID, RFCMessageID: rfcID, Revision: 1, ToJSON: "[]", CCJSON: "[]", BCCJSON: "[]",
+			Status: "draft", RemoteSyncState: "synced", CreatedAt: at, UpdatedAt: at,
+		}
+	}
+	ours, imported := row("<mine@nexusmail.local>"), row("mine@nexusmail.local")
+	imported.RemoteMailboxID, imported.RemoteUIDValidity, imported.RemoteUID, imported.RemoteUpdatedAt = &folder, &validity, &uid, &at
+	for _, draft := range []*domain.Draft{&ours, &imported} {
+		if err := store.CreateDraft(ctx, draft); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remote := row("<mine@nexusmail.local>")
+	remote.RemoteMailboxID, remote.RemoteUIDValidity, remote.RemoteUID, remote.RemoteUpdatedAt = &folder, &validity, &uid, &at
+	matched, changed, err := store.ReconcileRemoteDraft(ctx, &remote)
+	if err != nil || changed || matched.ID != imported.ID {
+		t.Fatalf("matched %d (ours %d, imported %d), changed %v, %v", matched.ID, ours.ID, imported.ID, changed, err)
+	}
+}
+
 func TestDraftIsStoredWithoutASourceThatIsGone(t *testing.T) {
 	store := openTestStore(t)
 	account, inbox := seedAccountMailbox(t, store)

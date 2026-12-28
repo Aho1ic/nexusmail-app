@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -541,6 +542,33 @@ func TestRetryDraftQueues(t *testing.T) {
 	}
 	if queued := h.sender.queuedIDs(); len(queued) != 1 {
 		t.Fatalf("queued = %v", queued)
+	}
+}
+
+// The revision the user saw goes to the outbox with the draft; without one it is 0, and one that cannot be read is refused.
+func TestSendDraftPassesTheRevisionTheUserSaw(t *testing.T) {
+	h := newHarness(t)
+	account := h.seedAccount()
+	draft := h.createDraft(map[string]any{"account_id": account.ID, "to": []string{"a@example.com"}})
+	send := func(revision string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/drafts/%d/send", draft.ID), nil)
+		if revision != "" {
+			request.Header.Set("If-Match", revision)
+		}
+		return h.doRaw(request)
+	}
+	for _, bad := range []string{"x", `"0"`, "-1"} {
+		h.expectError(send(bad), 400, "invalid_request")
+	}
+	for _, revision := range []string{"", `"7"`, "8"} {
+		if response := send(revision); response.Code != http.StatusAccepted {
+			t.Fatalf("send %q = %d: %s", revision, response.Code, response.Body.String())
+		}
+	}
+	h.sender.mu.Lock()
+	defer h.sender.mu.Unlock()
+	if want := []int64{0, 7, 8}; !slices.Equal(h.sender.revisions, want) {
+		t.Fatalf("revisions = %v, want %v", h.sender.revisions, want)
 	}
 }
 

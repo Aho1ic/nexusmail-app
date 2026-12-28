@@ -183,7 +183,16 @@ func (s *Server) sendDraft(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := s.sender.Queue(c.Request.Context(), id); err != nil {
+	// Optional, so a caller that has just written the draft need not say; one that shows it to somebody first does.
+	var revision int64
+	if header := strings.Trim(c.GetHeader("If-Match"), `"`); header != "" {
+		var err error
+		if revision, err = strconv.ParseInt(header, 10, 64); err != nil || revision < 1 {
+			fail(c, 400, "invalid_request", "If-Match must be a revision", nil)
+			return
+		}
+	}
+	if err := s.sender.Queue(c.Request.Context(), id, revision); err != nil {
 		writeError(c, err)
 		return
 	}

@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"nexusmail/internal/domain"
 	"nexusmail/internal/ports"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func (s *Store) CreateDraft(ctx context.Context, draft *domain.Draft) error {
@@ -81,7 +83,12 @@ func (s *Store) ReconcileRemoteDraft(ctx context.Context, remote *domain.Draft) 
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var local domain.Draft
-		err := tx.Where("account_id = ? AND rfc_message_id = ?", remote.AccountID, remote.RFCMessageID).First(&local).Error
+		// A row imported before 2026-12-28 has the bare id. Where such a duplicate of our own draft exists already,
+		// the row that holds this very copy is the one meant: the other cannot take its place in the folder.
+		err := tx.Where("account_id = ? AND rfc_message_id IN (?, ?)", remote.AccountID, remote.RFCMessageID, strings.Trim(remote.RFCMessageID, "<>")).
+			Order(clause.OrderBy{Expression: clause.Expr{SQL: "remote_mailbox_id IS ? AND remote_uid_validity IS ? AND remote_uid IS ? DESC, rfc_message_id = ? DESC, id",
+				Vars: []any{remote.RemoteMailboxID, remote.RemoteUIDValidity, remote.RemoteUID, remote.RFCMessageID}}}).
+			Take(&local).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) && remote.RemoteMailboxID != nil && remote.RemoteUID != nil && remote.RemoteUIDValidity != nil {
 			// Some providers drop or rewrite Message-Id on APPEND, so a draft we
 			// uploaded comes back under a different RFC id and looks new. The
@@ -447,12 +454,15 @@ func (s *Store) DeleteUnreferencedBlob(ctx context.Context, id int64) (bool, err
 // so attachments of a queued or retrying draft stay as the user sent them
 // (2026-12-18 R03). The change also makes the draft dirty with a newer
 // updated_at, so the provider's copy is pushed again and a push already under
-// way is not taken for this version (R15).
+// way is not taken for this version (R15). The files are part of what is sent, so
+// the revision moves with them: whoever looked at the draft before this did not
+// see what it has now.
 func touchEditableDraft(tx *gorm.DB, draftID int64) error {
 	result := tx.Model(&domain.Draft{}).
 		Where("id = ? AND status IN ('draft', 'failed', 'unknown')", draftID).
 		Updates(map[string]any{
 			"remote_sync_state": "dirty",
+			"revision":          gorm.Expr("revision + 1"),
 			"updated_at":        gorm.Expr("MAX(?, updated_at + 1)", time.Now().UnixMilli()),
 		})
 	if result.Error != nil {
@@ -665,7 +675,11 @@ func (s *Store) SetDraftDelivery(ctx context.Context, id int64, status string, a
 // constant written under the same status predicate, so it cannot regress a retry
 // the worker is running: a row the worker owns ('queued', 'sending',
 // 'retry_wait') does not match.
-func (s *Store) QueueDraftDelivery(ctx context.Context, id int64) error {
+//
+// expectedRevision is the draft the user looked at when they asked, and only that
+// one is queued: another window can have changed the text or added a file since.
+// Zero is a caller that does not say.
+func (s *Store) QueueDraftDelivery(ctx context.Context, id, expectedRevision int64) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	var found []domain.Draft
@@ -681,7 +695,7 @@ func (s *Store) QueueDraftDelivery(ctx context.Context, id int64) error {
 		return ports.Conflictf("%w: this draft has content the web client cannot send; send it from the mail client it came from", ports.ErrDraftIncomplete)
 	}
 	result := s.db.WithContext(ctx).Model(&domain.Draft{}).
-		Where("id = ? AND status IN ('draft', 'failed', 'unknown') AND remote_incomplete = 0", id).
+		Where("id = ? AND status IN ('draft', 'failed', 'unknown') AND remote_incomplete = 0 AND ? IN (0, revision)", id, expectedRevision).
 		Updates(map[string]any{"status": "queued", "attempt_count": 0, "next_attempt_at": nil, "updated_at": time.Now().UnixMilli()})
 	if result.Error != nil {
 		return result.Error

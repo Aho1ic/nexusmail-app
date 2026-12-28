@@ -123,6 +123,7 @@ type Options struct {
 const (
 	maxResponseLine = 4096 // RFC 2449 allows 512 octets; some servers run longer
 	maxContentLine  = 1 << 20
+	maxTopBytes     = 48 << 20 // the largest message this app takes
 	stallWindow     = 60 * time.Second
 	maxUIDLLength   = 70
 	// What a list may hold: far more than any maildrop, and little enough that an endless one is only a failure.
@@ -292,23 +293,30 @@ func (s *Session) readCapabilities(stage string) {
 	s.caps = caps
 }
 
+// login sends the password once. USER/PASS is what every client uses and every provider's help describes, so it goes first
+// wherever the server lists USER, or lists nothing. AUTH PLAIN is for a server that offers it instead: NetEase announces it
+// beside USER and has answered it with a bare "-ERR" for a mailbox that had been read until then. Either way the connection
+// is encrypted. A refusal before the password went out leaves the other to be tried; one after it does not, since that could
+// count twice against the account.
 func (s *Session) login(username, password string) error {
 	plain := false
 	for _, mechanism := range s.caps.SASL {
 		plain = plain || mechanism == "PLAIN"
 	}
-	if plain {
+	// USER's argument ends at a space for some servers; AUTH PLAIN has no such limit.
+	plainFirst := plain && (s.caps.Known && !s.caps.User || strings.ContainsAny(username, " \t"))
+	if plainFirst {
 		sent, err := s.authPlain(username, password)
-		if err == nil || sent {
-			return err
-		}
-		// The server refused AUTH PLAIN before any credential went out: USER/PASS is a first attempt, not a retry
-		// that could count twice against the account.
-		if KindOf(err) != KindRefused {
+		if err == nil || sent || KindOf(err) != KindRefused {
 			return err
 		}
 	}
 	if _, err := s.command("user", "USER "+username); err != nil {
+		if plain && !plainFirst && KindOf(err) == KindRefused {
+			if _, err := s.authPlain(username, password); KindOf(err) != KindRefused {
+				return err
+			}
+		}
 		return asLogin(err)
 	}
 	if _, err := s.command("pass", "PASS "+password); err != nil {
@@ -448,8 +456,9 @@ func (s *Session) UIDL(n int) (string, error) {
 	return uidl, nil
 }
 
-// Top returns message n's header and the first lines of its body, dot-unstuffed, as CRLF lines. More than limit
-// bytes is KindTooLarge.
+// Top returns message n's header and the first lines of its body, dot-unstuffed, as CRLF lines, and no more than the first
+// limit bytes of it: some servers send the whole message whatever number of lines was asked for. The rest is read and
+// dropped, so the session goes on; past maxTopBytes in all it is KindTooLarge and ends the session.
 func (s *Session) Top(n, lines int, limit int64) ([]byte, error) {
 	if n <= 0 || lines < 0 {
 		return nil, &Error{Stage: "top", Kind: KindRefused}
@@ -457,14 +466,28 @@ func (s *Session) Top(n, lines int, limit int64) ([]byte, error) {
 	if s.caps.Known && !s.caps.TOP {
 		return nil, &Error{Stage: "top", Kind: KindUnsupported}
 	}
-	var buffer bytes.Buffer
-	if _, err := s.stream("top", fmt.Sprintf("TOP %d %d", n, lines), &buffer, limit); err != nil {
+	buffer := firstBytes{limit: limit}
+	if _, err := s.stream("top", fmt.Sprintf("TOP %d %d", n, lines), &buffer, maxTopBytes); err != nil {
 		if KindOf(err) == KindRefused && !s.caps.Known {
 			return nil, &Error{Stage: "top", Kind: KindUnsupported}
 		}
 		return nil, err
 	}
-	return buffer.Bytes(), nil
+	return buffer.kept.Bytes(), nil
+}
+
+// firstBytes keeps the first limit bytes written to it, whole lines only, and drops the rest.
+type firstBytes struct {
+	kept  bytes.Buffer
+	limit int64
+	full  bool
+}
+
+func (f *firstBytes) Write(line []byte) (int, error) {
+	if f.full = f.full || (f.limit > 0 && int64(f.kept.Len()+len(line)) > f.limit); !f.full {
+		f.kept.Write(line)
+	}
+	return len(line), nil
 }
 
 // Retrieve writes message n, dot-unstuffed, to w, after checking that n still names uidl. It stops at limit bytes

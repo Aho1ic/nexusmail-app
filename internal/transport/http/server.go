@@ -49,7 +49,8 @@ type Syncer interface {
 // Sender queues a draft for delivery. Queue only writes the outbox row and wakes
 // the worker, so nothing here reaches SMTP synchronously.
 type Sender interface {
-	Queue(context.Context, int64) error
+	// The second number is the revision of the draft the user saw, 0 when the request does not say.
+	Queue(context.Context, int64, int64) error
 }
 
 type GatewayDeps struct {

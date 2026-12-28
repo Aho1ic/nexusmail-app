@@ -165,7 +165,8 @@ type OutboxRepo interface {
 	// transitions from draft/failed/unknown, and because queueing is the user
 	// asking to send (again), it restarts the retry budget — attempt_count back
 	// to 0, no pending next_attempt_at. A row the worker owns does not match.
-	QueueDraftDelivery(context.Context, int64) error
+	// The second number is the revision the user saw, 0 when the caller does not say.
+	QueueDraftDelivery(context.Context, int64, int64) error
 }
 
 // BlobRepo is the index over content-addressed blobs, including what the LRU

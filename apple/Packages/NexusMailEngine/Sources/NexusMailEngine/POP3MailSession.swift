@@ -64,6 +64,7 @@ public actor POP3MailSession: MailEngineSession {
     private let connector: any POP3Connector
     private let rawDirectory: URL
     private let keepOnServer: Bool
+    private let expires: Bool
     private let now: @Sendable () -> Date
     /// When this session last checked the server. Each session checks afresh: a new sync is a new session.
     private var lastCheck: Date?
@@ -74,16 +75,19 @@ public actor POP3MailSession: MailEngineSession {
     ///   - rawDirectory: where this account's messages are kept, one file per UID. It is not excluded from the
     ///     device backup: the copy here may be the only one.
     ///   - keepOnServer: the account's "keep mail on the server when deleting" setting.
+    ///   - expires: whether what has been in Trash or Junk for 30 days may go now. Not before the account's other devices were
+    ///     heard: one of them may have put it back since.
     ///   - loginDelay: the server's LOGIN-DELAY, in seconds, from its last capabilities.
     public init(
         db: SQLiteDatabase, accountID: String, connector: any POP3Connector, rawDirectory: URL,
-        keepOnServer: Bool = false, loginDelay: Int = 0, now: @escaping @Sendable () -> Date = Date.init
+        keepOnServer: Bool = false, expires: Bool = true, loginDelay: Int = 0, now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.db = db
         self.accountID = accountID
         self.connector = connector
         self.rawDirectory = rawDirectory
         self.keepOnServer = keepOnServer
+        self.expires = expires
         self.pollSeconds = max(120, loginDelay)
         self.now = now
     }
@@ -418,8 +422,8 @@ public actor POP3MailSession: MailEngineSession {
         }
     }
 
-    /// Queues the DELE of a message still on the server, and of the hidden copy of it that came back to the inbox
-    /// when it is one this device sent ("Bcc yourself").
+    /// Queues the DELE of a message still on the server, or, for one this device sent, of its hidden copy that came back to the
+    /// inbox ("Bcc yourself").
     private func queueDelete(uid: Int64) throws {
         try Self.queueDelete(db: db, accountID: accountID, uid: uid, ms: millis())
     }
@@ -428,30 +432,38 @@ public actor POP3MailSession: MailEngineSession {
         try db.executeStatement(sql: """
             INSERT OR IGNORE INTO pop3_pending_deletes (account_id, uidl, requested_ms)
             SELECT account_id, uidl, ? FROM pop3_messages WHERE account_id = ? AND server_gone_ms = 0 AND (uid = ?
-                OR (purged = 1 AND message_id != '' AND message_id = (SELECT message_id FROM pop3_messages WHERE account_id = ? AND uid = ?)));
+                OR (purged = 1 AND message_id != '' AND message_id = (
+                    SELECT message_id FROM pop3_messages WHERE account_id = ? AND uid = ? AND uidl = 'sent ' || message_id)));
             """, bindings: [ms, accountID, uid, accountID, uid])
     }
 
-    /// The UIDL a copy this device filed in Sent goes by: no server gives one with a space.
-    static func sentUIDL(messageID: String) -> String { "sent \(messageID)" }
+    /// The UIDL a copy this device filed in Sent goes by: no server gives one with a space. One that was not also sent to the
+    /// account's own address (`comesBack`) says so: whatever comes in under its Message-ID is mail of its own.
+    static func sentUIDL(messageID: String, comesBack: Bool = true) -> String { (comesBack ? "sent " : sentOnly) + messageID }
+
+    /// What the UIDLs of those begin with.
+    static let sentOnly = "sent only "
 
     /// Hides the copy of a message this device sent that came back to the inbox ("Bcc yourself"): Sent already has
     /// it. Its row stays, so it is neither listed nor downloaded again, and deleting the one in Sent deletes it on the
-    /// server too.
+    /// server too. That is one copy, the first to come: a mailing list sends the message out again under its Message-ID, with
+    /// what it adds, and that one stays.
     static func hideSentTwin(db: SQLiteDatabase, accountID: String, messageID: String) throws {
         guard !messageID.isEmpty else { return }
         try db.executeStatement(sql: """
-            UPDATE pop3_messages SET purged = 1, header_json = '' WHERE account_id = ? AND message_id = ? AND folder = 'INBOX'
-                AND purged = 0 AND uidl != ?
-                AND EXISTS (SELECT 1 FROM pop3_messages WHERE account_id = ? AND uidl = ?);
-            """, bindings: [accountID, messageID, sentUIDL(messageID: messageID), accountID, sentUIDL(messageID: messageID)])
+            UPDATE pop3_messages SET purged = 1, header_json = '' WHERE account_id = ?1 AND purged = 0 AND uid = (
+                    SELECT MIN(uid) FROM pop3_messages WHERE account_id = ?1 AND message_id = ?2 AND folder = 'INBOX' AND purged = 0
+                        AND uidl NOT LIKE 'sent %')
+                AND EXISTS (SELECT 1 FROM pop3_messages WHERE account_id = ?1 AND uidl = ?3)
+                AND NOT EXISTS (SELECT 1 FROM pop3_messages WHERE account_id = ?1 AND message_id = ?2 AND purged = 1 AND uidl NOT LIKE 'sent %');
+            """, bindings: [accountID, messageID, sentUIDL(messageID: messageID)])
     }
 
     /// Files the copy of a message this device just sent in Sent: `copy` (the document the server accepted) moves
-    /// into `rawDirectory` under a new UID above the inbox's. A copy of it already back in the inbox is hidden.
-    /// Nothing is filed twice: a second copy of the same message replaces nothing and is removed.
+    /// into `rawDirectory` under a new UID above the inbox's. A copy of it already back in the inbox is hidden, when one was sent
+    /// there (`comesBack`). Nothing is filed twice: a second copy of the same message replaces nothing and is removed.
     public nonisolated static func fileSent(
-        db: SQLiteDatabase, accountID: String, copy: URL, rawDirectory: URL, now: Date = Date()
+        db: SQLiteDatabase, accountID: String, copy: URL, rawDirectory: URL, comesBack: Bool, now: Date = Date()
     ) throws {
         defer { try? FileManager.default.removeItem(at: copy) }
         let data = try Data(contentsOf: copy)
@@ -462,11 +474,13 @@ public actor POP3MailSession: MailEngineSession {
             throw PlatformError(code: .unknown, message: "The mail bridge returned an unexpected payload")
         }
         let messageID = parsed.messageId ?? "<\(UUID().uuidString.lowercased())@nexusmail.invalid>"
-        let uidl = sentUIDL(messageID: messageID)
+        let uidl = sentUIDL(messageID: messageID, comesBack: comesBack)
         let ms = Int64(now.timeIntervalSince1970 * 1000)
         try FileManager.default.createDirectory(at: rawDirectory, withIntermediateDirectories: true)
         try db.transaction {
-            guard try db.query(sql: "SELECT 1 FROM pop3_messages WHERE account_id = ? AND uidl = ?;", bindings: [accountID, uidl]).isEmpty else { return }
+            guard try db.query(sql: "SELECT 1 FROM pop3_messages WHERE account_id = ? AND uidl IN (?, ?);", bindings: [
+                accountID, sentUIDL(messageID: messageID), sentUIDL(messageID: messageID, comesBack: false),
+            ]).isEmpty else { return }
             let row = try db.query(sql: "SELECT top_uid, bottom_uid, first_sync_done FROM pop3_state WHERE account_id = ?;", bindings: [accountID]).first
             let top = (row?["top_uid"] as? Int64 ?? firstUID - 1) + 1
             guard top < Int64(UInt32.max) else { throw PlatformError(code: .unknown, message: "pop3: the account ran out of UIDs") }
@@ -522,7 +536,7 @@ public actor POP3MailSession: MailEngineSession {
             if let lastCheck, now().timeIntervalSince(lastCheck) < Self.checkReuseSeconds { return false }
             if let lastFailure, now().timeIntervalSince(lastFailure.at) < Self.checkReuseSeconds { throw lastFailure.error }
         }
-        try expireLocally()
+        if expires { try expireLocally() }
         try dateUndated()
         let outcome: (changed: Bool, settled: [String])
         do {
@@ -550,6 +564,7 @@ public actor POP3MailSession: MailEngineSession {
             let byUIDL = Dictionary(listing.map { ($0.uidl, $0) }, uniquingKeysWith: { first, _ in first })
 
             var deletions: [(n: Int, uidl: String)] = []
+            // One the server refuses to delete stays queued, and is asked for again.
             for uidl in try pendingDeletes() {
                 guard let message = byUIDL[uidl] else { settled.append(uidl); continue }
                 if let row = try messageRow(uidl: uidl), !row.rawStored, !row.purged, message.size <= Self.keepBeforeDeleteBytes {
@@ -567,7 +582,7 @@ public actor POP3MailSession: MailEngineSession {
                     guard try messageRow(uidl: message.uidl)?.purged == false else { continue } // a hidden copy of one sent here
                     do {
                         try await store(message, uid: uid, from: connection)
-                    } catch let error as PlatformError where error.code == .revisionConflict {
+                    } catch let error as PlatformError where error.code == .revisionConflict || Self.isRefused(error) {
                         continue // opened later, from the server, while it is there
                     }
                 }
@@ -700,7 +715,11 @@ public actor POP3MailSession: MailEngineSession {
             return POP3HeaderRequest(n: message.n, uidl: uidl, uid: UInt32(clamping: uid), size: message.size)
         }
         for chunk in stride(from: 0, to: requests.count, by: 100).map({ Array(requests[$0..<min($0 + 100, requests.count)]) }) {
-            let headers = try await connection.headers(chunk)
+            var headers: [MessageHeaderDTO] = []
+            for header in try await connection.headers(chunk) {
+                guard header.isBlank, let request = chunk.first(where: { $0.uid == header.uid }) else { headers.append(header); continue }
+                headers.append(try await refusedHeader(request, connection: connection))
+            }
             let encoder = JSONEncoder()
             try db.transaction {
                 for header in headers {
@@ -713,6 +732,30 @@ public actor POP3MailSession: MailEngineSession {
             }
         }
     }
+
+    /// The header of a message whose header the server refuses to give: from the message itself, should it give that, else one
+    /// that says so. Either way it is written down, or every later check would ask for it again.
+    private func refusedHeader(_ request: POP3HeaderRequest, connection: any POP3Connection) async throws -> MessageHeaderDTO {
+        if request.size <= Self.largestDownload {
+            do {
+                try await store(POP3Listing(n: request.n, uidl: request.uidl, size: request.size), uid: Int64(request.uid), from: connection)
+                var error: NSError?
+                let json = MobilebridgeHeaderFromMIMEJSON(try Data(contentsOf: rawURL(uid: Int64(request.uid))), &error)
+                if error == nil, let read = try? JSONDecoder().decode(BridgeMessage.self, from: Data(json.utf8)).dto, !read.isBlank {
+                    return MessageHeaderDTO(
+                        uid: request.uid, messageId: read.messageId, from: read.from, subject: read.subject, dateMs: read.dateMs,
+                        sizeBytes: request.size, hasAttachments: read.hasAttachments, inReplyTo: read.inReplyTo, to: read.to, cc: read.cc,
+                        isBulk: read.isBulk, category: read.category, isAutoReply: read.isAutoReply
+                    )
+                }
+            } catch let error as PlatformError where error.code == .revisionConflict || Self.isRefused(error) {}
+        }
+        return MessageHeaderDTO(uid: request.uid, messageId: nil, from: "", subject: String(localized: "（读不到这封邮件的标题）"),
+                                dateMs: 0, sizeBytes: request.size)
+    }
+
+    /// The server will not give this one message (`mobilebridge.CodeRefused`); the others are not concerned.
+    static func isRefused(_ error: PlatformError) -> Bool { error.message.hasPrefix("refused:") }
 
     /// Records which messages the server still has. A message that left it stays here; only its body, if it was never
     /// downloaded, can no longer be read.
@@ -759,18 +802,20 @@ public actor POP3MailSession: MailEngineSession {
     }
 
     /// Trash keeps a message 30 days; Junk's are deleted after 30 days, on the server too unless the account keeps
-    /// mail there.
+    /// mail there. Its removal is dated when the message was put there, not now: it is that decision which has run its
+    /// course, and the other devices hold what the person said later against it (`POP3SharedState`).
     private func expireLocally() throws {
         let cutoff = Int64((now().timeIntervalSince1970 - Self.keepSeconds) * 1000)
         let expired = try db.query(sql: """
-            SELECT uid, folder FROM pop3_messages WHERE account_id = ? AND purged = 0 AND folder IN (?, ?) AND moved_ms < ?;
+            SELECT uid, folder, MAX(folder_ms, CASE folder_ms WHEN 0 THEN moved_ms ELSE 0 END) AS put_ms FROM pop3_messages
+            WHERE account_id = ? AND purged = 0 AND folder IN (?, ?) AND moved_ms < ?;
             """, bindings: [accountID, Self.trash, Self.junk, cutoff])
         guard !expired.isEmpty else { return }
         try db.transaction {
             for row in expired {
                 guard let uid = row["uid"] as? Int64 else { continue }
                 if row["folder"] as? String == Self.junk, !keepOnServer { try queueDelete(uid: uid) }
-                try purge(uid: uid)
+                try Self.purge(db: db, accountID: accountID, uid: uid, rawDirectory: rawDirectory, ms: row["put_ms"] as? Int64 ?? millis())
             }
         }
     }
@@ -783,6 +828,16 @@ public actor POP3MailSession: MailEngineSession {
             WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ?) AND received_at_ms <= 0 AND EXISTS (SELECT 1 FROM pop3_messages p
                 WHERE p.account_id = messages.account_id AND p.uid = messages.uid);
             """, bindings: [accountID])
+    }
+
+    /// How many messages would be gone with this device's copy: here in full, and not on the server any more. What is in Trash and
+    /// Junk was given up already.
+    public nonisolated static func onlyHere(db: SQLiteDatabase, accountID: String) throws -> Int {
+        let count = try db.query(sql: """
+            SELECT COUNT(*) AS n FROM pop3_messages
+            WHERE account_id = ? AND purged = 0 AND raw_stored != 0 AND server_gone_ms != 0 AND folder NOT IN (?, ?);
+            """, bindings: [accountID, trash, junk]).first?["n"] as? Int64
+        return Int(count ?? 0)
     }
 
     // MARK: Download all old mail
@@ -839,6 +894,11 @@ public actor POP3MailSession: MailEngineSession {
                     try await store(message, uid: uid, from: connection)
                 } catch let error as PlatformError where error.code == .revisionConflict {
                     continue // the maildrop changed under the listing; the next batch lists it again
+                } catch let error as PlatformError where Self.isRefused(error) {
+                    // Not to be had: it does not keep the download from its end.
+                    progress.total -= 1
+                    progress.tooLarge += 1
+                    continue
                 }
                 count += 1
                 bytes += message.size

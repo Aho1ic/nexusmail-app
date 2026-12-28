@@ -1,5 +1,4 @@
-import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
-import { act } from 'react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 
@@ -192,6 +191,117 @@ describe('realtime mail delivery', () => {
     await act(async () => { socket.emit('ACCOUNT_STATUS') })
 
     await waitFor(() => expect(dotClass()).toContain('bg-emerald-300'))
+  })
+})
+
+// 2026-12-28 C1-05: a session that ran out overnight left yesterday's inbox on screen. The refused
+// handshake reads as a server that is down, and nothing else was ever asked.
+describe('a connection that does not come back', () => {
+  const noticeText = /和服务器的连接断开了/
+
+  beforeEach(() => {
+    localStorage.clear()
+    sessionStorage.clear()
+    FakeSocket.instances = []
+    vi.stubGlobal('WebSocket', FakeSocket as unknown as typeof WebSocket)
+    sessionStorage.setItem('nexusmail.csrf', 'csrf-value')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+  })
+  afterEach(() => { cleanup(); vi.useRealTimers() })
+
+  // answer is what the server says to a request; null is a server that cannot be reached.
+  function stub(answer: { status: number | null }) {
+    const reads = { accounts: 0, messages: 0 }
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/v1/accounts') reads.accounts++
+      if (url.startsWith('/api/v1/messages')) reads.messages++
+      if (answer.status === null) throw new TypeError('Failed to fetch')
+      if (answer.status !== 200) return json({ error: { code: 'refused', message: 'refused' } }, answer.status)
+      if (url === '/api/v1/accounts') return json({ items: [account] })
+      if (url.startsWith('/api/v1/messages')) return json({ items: [message(1, 'Yesterday')] })
+      return json({ items: [] })
+    }))
+    return reads
+  }
+  async function open() {
+    render(<App />)
+    await waitFor(() => expect(FakeSocket.instances).toHaveLength(1))
+    await act(async () => { FakeSocket.instances[0].onopen?.() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+    expect(await screen.findByText('Yesterday')).toBeInTheDocument()
+  }
+  // drop closes the newest socket and lets the next attempt start.
+  async function drop(waitMs: number) {
+    await act(async () => { FakeSocket.instances.at(-1)!.onclose?.() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(waitMs) })
+  }
+
+  it('goes to the login screen when the session is what ended', async () => {
+    const answer = { status: 200 as number | null }
+    stub(answer)
+    await open()
+    answer.status = 401
+    await drop(300)
+    // The drop alone may be a redeploy: nobody is signed out for it.
+    expect(screen.getByText('Yesterday')).toBeInTheDocument()
+    await drop(600)
+    expect(await screen.findByLabelText('API Key')).toBeInTheDocument()
+    expect(screen.queryByText('Yesterday')).not.toBeInTheDocument()
+  })
+
+  it('says so after a few seconds and takes it back once connected', async () => {
+    stub({ status: 200 })
+    await open()
+    await drop(300)
+    expect(screen.queryByText(noticeText)).not.toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(screen.getByText(noticeText)).toBeInTheDocument()
+    await act(async () => { FakeSocket.instances.at(-1)!.onopen?.() })
+    expect(screen.queryByText(noticeText)).not.toBeInTheDocument()
+  })
+
+  it('asks until the server answers, and then not again for the same outage', async () => {
+    const answer = { status: 200 as number | null }
+    const reads = stub(answer)
+    await open()
+    const before = reads.accounts
+    answer.status = null
+    await drop(300)
+    await drop(600)
+    await drop(1_100)
+    expect(reads.accounts).toBe(before + 2)
+    answer.status = 502
+    await drop(2_100)
+    expect(reads.accounts).toBe(before + 3)
+    // Reached, and the session stands: only the socket is refused. Asking on would keep the session alive for ever.
+    answer.status = 200
+    await drop(4_100)
+    await drop(8_100)
+    await drop(10_100)
+    expect(reads.accounts).toBe(before + 4)
+    expect(screen.getByText('Yesterday')).toBeInTheDocument()
+  })
+
+  it('asks again and reads the list when the page is looked at after a quiet while', async () => {
+    const reads = stub({ status: 200 })
+    await open()
+    const before = { ...reads }
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await vi.advanceTimersByTimeAsync(200) })
+    expect(reads).toEqual(before)
+    await act(async () => { await vi.advanceTimersByTimeAsync(61_000) })
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); await vi.advanceTimersByTimeAsync(200) })
+    expect(reads).toEqual({ accounts: before.accounts + 1, messages: before.messages + 1 })
+  })
+
+  it('reconnects at once when the network is back', async () => {
+    stub({ status: 200 })
+    await open()
+    for (const wait of [300, 600, 1_100, 2_100, 4_100, 8_100]) await drop(wait)
+    await act(async () => { FakeSocket.instances.at(-1)!.onclose?.() })
+    const sockets = FakeSocket.instances.length
+    await act(async () => { window.dispatchEvent(new Event('online')) })
+    expect(FakeSocket.instances).toHaveLength(sockets + 1)
   })
 })
 

@@ -29,6 +29,23 @@ struct MailSubmissionTests {
         #expect(result.sentArchiveFailed)
     }
 
+    @Test func aGmailAPISendSaysSoAndAnOlderBridgeResultStillDecodes() throws {
+        let viaAPI = try JSONDecoder().decode(MailSubmissionResult.self, from: Data("""
+        {"outcome":"sent","messageId":"<stable@example.test>","sentArchiveFailed":false,"stage":"","smtpCode":0,"via":"gmail-api"}
+        """.utf8))
+        #expect(viaAPI.outcome == .sent)
+        #expect(viaAPI.via == MailSubmissionResult.viaGmailAPI)
+        let refused = try JSONDecoder().decode(MailSubmissionResult.self, from: Data("""
+        {"outcome":"permanent","messageId":"<stable@example.test>","sentArchiveFailed":false,"stage":"gmail-api","smtpCode":401,"via":"gmail-api"}
+        """.utf8))
+        #expect(refused.stage == "gmail-api" && refused.smtpCode == 401)
+        let older = try JSONDecoder().decode(MailSubmissionResult.self, from: Data("""
+        {"outcome":"sent","messageId":"<stable@example.test>","sentArchiveFailed":false,"stage":"","smtpCode":0}
+        """.utf8))
+        #expect(older.via.isEmpty)
+        #expect(try JSONDecoder().decode(MailSubmissionResult.self, from: JSONEncoder().encode(viaAPI)) == viaAPI)
+    }
+
     @Test func unreadableBridgeResultsPreserveDeliveryAmbiguity() throws {
         let id = "<stable@example.test>"
         for value in [nil, "", "invalid JSON", "{\"outcome\":\"sent\",\"messageId\":\"other\"}"] as [String?] {

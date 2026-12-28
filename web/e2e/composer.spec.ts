@@ -56,3 +56,96 @@ test('a reopened draft lists its files, removes one and holds the send for a fai
   await expect(composer.getByText('随信附件 1 个')).toBeVisible()
   expect(deleted).toEqual(['/api/v1/drafts/501/attachments/31'])
 })
+
+// 2026-12-28 C1-01: closing used to lose what could not be stored. The window stays, says why, and asks.
+test('a composer whose text cannot be stored asks before it closes', async ({ page }, info) => {
+  await page.routeWebSocket('**/api/v1/ws', () => undefined)
+  let down = true
+  const stored: { to: string[]; body_text: string }[] = []
+  await page.route('**/api/v1/**', async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const json = (body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
+    if (url.pathname === '/api/v1/auth/session') return json({ csrf_token: 'e2e-csrf', expires_at: Date.now() + 60_000 }, 201)
+    if (url.pathname === '/api/v1/accounts') return json({ items: [account] })
+    if (url.pathname === '/api/v1/drafts' && request.method() === 'POST') {
+      if (down) return json({ error: { code: 'internal', message: '服务器暂时不可用', request_id: 'e2e' } }, 503)
+      stored.push(request.postDataJSON())
+      return json({ ...draft, id: 502, revision: 1 }, 201)
+    }
+    return json({ items: [] })
+  })
+
+  await page.goto('/')
+  await page.getByLabel('API Key').fill('e2e-api-key-123456789012345678901')
+  await page.getByRole('button', { name: '进入 NexusMail' }).click()
+  await page.getByRole('button', { name: '写邮件' }).first().click()
+  const composer = page.getByRole('dialog', { name: '新邮件' })
+  await composer.getByLabel('收件人').fill('张三')
+  await composer.getByPlaceholder('写点什么…').fill('写了很久的正文')
+  await page.keyboard.press('Escape')
+  const question = composer.getByRole('alertdialog', { name: '内容没有保存' })
+  await expect(question).toBeVisible()
+  await page.screenshot({ path: info.outputPath('composer-unsaved.png') })
+  await question.getByRole('button', { name: '继续编辑' }).click()
+  await expect(composer.getByPlaceholder('写点什么…')).toHaveValue('写了很久的正文')
+
+  down = false
+  await page.keyboard.press('Escape')
+  await expect(composer).toBeHidden()
+  expect(stored).toMatchObject([{ to: [], body_text: '写了很久的正文' }])
+})
+
+// Second review of 2026-12-28, N-20/N-21: a file added in another window stops the send until it was seen, and a mail the
+// session ended under is there again after signing in.
+test('a send stops for a file added elsewhere, and a mail outlives the session', async ({ page }, info) => {
+  await page.routeWebSocket('**/api/v1/ws', () => undefined)
+  let signedOut = false
+  let revision = 1
+  let files: typeof stored = []
+  let text = ''
+  const sent: (string | null)[] = []
+  await page.route('**/api/v1/**', async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const json = (body: unknown, status = 200) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
+    const now = () => ({ ...draft, id: 503, revision, subject: '', body_text: text })
+    if (url.pathname === '/api/v1/auth/session') { signedOut = false; return json({ csrf_token: `e2e-csrf-${Date.now()}`, expires_at: Date.now() + 60_000 }, 201) }
+    if (signedOut) return json({ error: { code: 'authentication_required', message: 'authentication required', request_id: 'e2e' } }, 401)
+    if (url.pathname === '/api/v1/accounts') return json({ items: [account] })
+    if (url.pathname === '/api/v1/drafts' && request.method() === 'POST') { text = request.postDataJSON().body_text; return json(now(), 201) }
+    if (url.pathname === '/api/v1/drafts/503' && request.method() === 'PATCH') { revision++; text = request.postDataJSON().body_text; return json(now()) }
+    if (url.pathname === '/api/v1/drafts/503') return json({ draft: now(), attachments: files })
+    if (url.pathname === '/api/v1/drafts/503/send') { sent.push(request.headers()['if-match'] ?? null); return json({ id: 503, status: 'queued' }, 202) }
+    return json({ items: [] })
+  })
+  const signIn = async () => {
+    await page.getByLabel('API Key').fill('e2e-api-key-123456789012345678901')
+    await page.getByRole('button', { name: '进入 NexusMail' }).click()
+  }
+
+  await page.goto('/')
+  await signIn()
+  await page.getByRole('button', { name: '写邮件' }).click()
+  const composer = page.getByRole('dialog', { name: '新邮件' })
+  await composer.getByLabel('收件人').fill('new@example.com')
+  await composer.getByPlaceholder('写点什么…').fill('第一段')
+  await expect(composer.getByText('已同步到远端')).toBeVisible()
+  signedOut = true
+  await composer.getByPlaceholder('写点什么…').fill('第一段\n会话过期时写的第二段')
+  await expect(page.getByLabel('API Key')).toBeVisible()
+  await signIn()
+  await expect(composer.getByPlaceholder('写点什么…')).toHaveValue('第一段\n会话过期时写的第二段')
+  await page.screenshot({ path: info.outputPath('composer-after-sign-in.png') })
+
+  files = [stored[0]]
+  await composer.getByRole('button', { name: '发送' }).click()
+  await expect(composer.getByText('这封草稿还带有附件：报告.pdf。请核对后再点发送')).toBeVisible()
+  await expect(composer.getByText('报告.pdf · 1.2 MB')).toBeVisible()
+  await page.screenshot({ path: info.outputPath('composer-file-from-elsewhere.png') })
+  expect(sent).toEqual([])
+  await composer.getByRole('button', { name: '发送' }).click()
+  await expect(composer).toBeHidden()
+  expect(sent).toEqual([String(revision)])
+  expect(text).toBe('第一段\n会话过期时写的第二段')
+})

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { loadPreferences } from '../lib/preferences'
 import type { EventEnvelope } from '../types'
 
@@ -95,6 +95,32 @@ export function useRealtimeResync(onResync: () => void) {
     return () => { resyncSubscribers.delete(forward) }
   }, [])
 }
+// Whether the socket has been down long enough to say so. Module scope for the same reason
+// as the subscribers above: both faces show it, and only one of them holds the socket.
+let connectionDown = false
+const connectionListeners = new Set<() => void>()
+
+function setConnectionDown(down: boolean) {
+  if (connectionDown === down) return
+  connectionDown = down
+  connectionListeners.forEach(listener => listener())
+}
+
+function subscribeConnection(listener: () => void) {
+  connectionListeners.add(listener)
+  return () => { connectionListeners.delete(listener) }
+}
+
+export function useConnectionDown() {
+  return useSyncExternalStore(subscribeConnection, () => connectionDown)
+}
+
+// How long the socket may be gone before the page says so. A redeploy or a changed network
+// is over sooner, and a notice that comes and goes teaches people to ignore it.
+const noticeAfterMs = 5_000
+// How long without a word from the server before coming back to the page asks it again.
+const quietForMs = 60_000
+
 // The socket handler calls notify() from outside the React tree, so the desktop
 // notification preference is mirrored here rather than read from state.
 export const notificationsEnabled = { current: loadPreferences().desktopNotifications }
@@ -107,7 +133,11 @@ export function notify() {
   catch { /* notifications are best-effort */ }
 }
 
-export function useRealtime(onChange: () => void, onEvent: (payload: EventEnvelope) => void, onResync: () => void) {
+// checkSession makes one light request and answers whether the server replied. A refused
+// handshake looks to the browser like a server that is down, so a session that ran out
+// overnight left yesterday's inbox on screen while the socket went on retrying: only the
+// status of a REST answer says that it is time to sign in again (2026-12-28 C1-05).
+export function useRealtime(onChange: () => void, onEvent: (payload: EventEnvelope) => void, onResync: () => void, checkSession: () => Promise<boolean>) {
   // Events are not persisted server-side, so the socket must outlive filter
   // changes. Holding the callbacks in refs keeps one connection for the
   // session instead of reconnecting whenever the mailbox or query changes.
@@ -120,20 +150,37 @@ export function useRealtime(onChange: () => void, onEvent: (payload: EventEnvelo
   // once per session, so a socket that was down for it never learns the account
   // came back and the dot stays grey until a manual reload.
   const resync = useRef(onResync)
+  const session = useRef(checkSession)
   useEffect(() => { handler.current = onChange }, [onChange])
   useEffect(() => { events.current = onEvent }, [onEvent])
   useEffect(() => { resync.current = onResync }, [onResync])
+  useEffect(() => { session.current = checkSession }, [checkSession])
   useEffect(() => {
     let socket: WebSocket | undefined; let timer = 0; let coalesce = 0; let stopped = false; let delay = 250
+    let notice = 0; let failures = 0; let waiting = false
+    // Once per outage: asking on every retry would count as use and keep an unattended
+    // session from ever running out.
+    let asked = false; let asking = false
+    let heardAt = Date.now()
+    const ask = async () => {
+      if (asked || asking) return
+      asking = true
+      const answered = await session.current()
+      asking = false
+      if (answered) { asked = true; heardAt = Date.now() }
+    }
     // A backlog of body fetches emits a burst of events; coalesce them into one refresh.
     const schedule = () => { window.clearTimeout(coalesce); coalesce = window.setTimeout(() => handler.current(), 80) }
     const connect = () => {
+      waiting = false
       const scheme = location.protocol === 'https:' ? 'wss' : 'ws'; socket = new WebSocket(`${scheme}://${location.host}/api/v1/ws`)
       // Any event missed while reconnecting is unrecoverable, so resync on open.
       // That includes the first open: a page loaded while an account was still
       // syncing would otherwise keep the offline dot it snapshotted at mount.
       socket.onopen = () => {
-        delay = 250
+        delay = 250; failures = 0; asked = false; heardAt = Date.now()
+        window.clearTimeout(notice); notice = 0
+        setConnectionDown(false)
         resync.current()
         schedule()
         resyncSubscribers.forEach(cb => cb())
@@ -146,6 +193,7 @@ export function useRealtime(onChange: () => void, onEvent: (payload: EventEnvelo
       // arrive — but an unhandled throw in this handler drops the schedule() that
       // was about to resync, and a proxy that injects a text frame would do it.
       socket.onmessage = event => {
+        heardAt = Date.now()
         let payload: EventEnvelope
         try { payload = JSON.parse(event.data) as EventEnvelope } catch { return }
         if (!allRealtimeEvents.includes(payload?.type)) return
@@ -158,9 +206,35 @@ export function useRealtime(onChange: () => void, onEvent: (payload: EventEnvelo
         events.current(payload)
         subscribers.forEach(subscriber => subscriber(payload))
       }
-      socket.onclose = () => { if (!stopped) { timer = window.setTimeout(connect, delay); delay = Math.min(delay * 2, 10000) } }
+      socket.onclose = () => {
+        if (stopped) return
+        if (!notice) notice = window.setTimeout(() => setConnectionDown(true), noticeAfterMs)
+        failures += 1
+        // The first is the drop itself; a reconnect that fails as well needs a reason.
+        if (failures > 1) void ask()
+        waiting = true
+        timer = window.setTimeout(connect, delay); delay = Math.min(delay * 2, 10000)
+      }
     }
+    // Back at the page, or back online. A laptop that slept may hold a socket nobody answers
+    // on, so after a quiet minute the server is asked and the list read again even when the
+    // socket still counts as open; one that is waiting to reconnect does it now.
+    const wake = () => {
+      if (stopped || document.visibilityState === 'hidden') return
+      if (waiting) { window.clearTimeout(timer); delay = 250; connect() }
+      if (Date.now() - heardAt < quietForMs) return
+      asked = false
+      void ask()
+      schedule()
+    }
+    document.addEventListener('visibilitychange', wake)
+    window.addEventListener('online', wake)
     connect()
-    return () => { stopped = true; clearTimeout(timer); clearTimeout(coalesce); socket?.close() }
+    return () => {
+      stopped = true; clearTimeout(timer); clearTimeout(coalesce); clearTimeout(notice); socket?.close()
+      document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener('online', wake)
+      setConnectionDown(false)
+    }
   }, [])
 }

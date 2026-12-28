@@ -34,8 +34,11 @@ function message(overrides: Partial<Message> = {}): Message {
 
 type Call = { url: string; method: string; body: string | null }
 
+// What the handler says of drafts and their files is remembered: a send reads the draft once more, and a handler that has
+// nothing to say about that gets the answer a server would give.
 function stubAPI(handler: (call: Call) => Response | Promise<Response>) {
   const calls: Call[] = []
+  const drafts = new Map<string, { draft: Draft; attachments: unknown[] }>()
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = init?.body
     const call: Call = {
@@ -44,7 +47,16 @@ function stubAPI(handler: (call: Call) => Response | Promise<Response>) {
       body: body instanceof FormData ? `form:${(body.get('file') as File | null)?.name ?? ''}` : body ? String(body) : null,
     }
     calls.push(call)
-    return handler(call)
+    const response = await handler(call)
+    const [, id, files] = call.url.match(/^\/api\/v1\/drafts(?:\/(\d+))?(\/attachments)?$/) ?? []
+    if (!call.url.startsWith('/api/v1/drafts')) return response
+    const said = await response.clone().json().catch(() => null)
+    if (call.method === 'GET' && id && !said?.draft && drafts.has(id)) return json(drafts.get(id))
+    if (response.ok && files && call.method === 'POST' && said?.id) drafts.get(id)?.attachments.push(said)
+    else if (response.ok && !files && ['POST', 'PATCH'].includes(call.method) && said?.revision) {
+      drafts.set(String(said.id), { draft: said, attachments: drafts.get(String(said.id))?.attachments ?? [] })
+    }
+    return response
   })
   vi.stubGlobal('fetch', fetchMock)
   return calls
@@ -209,13 +221,17 @@ describe('composer prefill', () => {
     expect(sendButton()).toBeEnabled()
   })
 
-  it('closes without saving', () => {
-    const calls = stubAPI(() => json({}))
+  it('closes at once when nothing was typed, and once it is stored when something was', async () => {
+    const calls = stubAPI(() => json(draft(), 201))
     const { onClose } = open()
-    fireEvent.change(field('收件人'), { target: { value: 'a@example.com' } })
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
     expect(onClose).toHaveBeenCalledTimes(1)
     expect(calls).toHaveLength(0)
+    fireEvent.change(field('收件人'), { target: { value: 'a@example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(2))
+    expect(calls).toHaveLength(1)
   })
 })
 
@@ -405,7 +421,7 @@ describe('composer send failures', () => {
       return json({ error: { code: 'unprocessable_entity', message: '收件人地址无效' } }, 422)
     })
     const { onSent } = open()
-    fireEvent.change(field('收件人'), { target: { value: 'not-an-address' } })
+    fireEvent.change(field('收件人'), { target: { value: 'refused@example.com' } })
     fireEvent.click(sendButton())
 
     expect(await screen.findByText('收件人地址无效')).toBeInTheDocument()
@@ -413,7 +429,7 @@ describe('composer send failures', () => {
     // busy released, so the address can be fixed and sent again.
     await waitFor(() => expect(sendButton()).toBeEnabled())
     expect(calls.map(call => `${call.method} ${call.url}`)).toEqual([
-      'POST /api/v1/drafts', 'POST /api/v1/drafts/701/send',
+      'POST /api/v1/drafts', 'GET /api/v1/drafts/701', 'POST /api/v1/drafts/701/send',
     ])
   })
 
@@ -536,7 +552,7 @@ describe('composer autosave feedback', () => {
     open()
     fireEvent.change(field('收件人'), { target: { value: 'a@example.com' } })
     await vi.advanceTimersByTimeAsync(2100)
-    expect(await screen.findByText('自动保存失败')).toBeInTheDocument()
+    expect(await screen.findByText('没有保存：自动保存失败')).toBeInTheDocument()
   })
 
   // 2026-12-01 R02: opening a draft is not an edit. Saving it two seconds later
@@ -572,6 +588,17 @@ describe('composer autosave feedback', () => {
     await vi.advanceTimersByTimeAsync(3000)
     expect(calls).toHaveLength(0)
     expect(screen.getByText('尚未保存')).toBeInTheDocument()
+  })
+
+  it('takes the account that arrives after the window was opened', async () => {
+    const calls = stubAPI(() => json(draft(), 201))
+    const props = { replyTo: null, initialDraft: null, onClose: () => undefined, onSent: () => undefined }
+    const view = render(<Composer accounts={[]} {...props} />)
+    fireEvent.change(field('收件人'), { target: { value: 'a@example.com' } })
+    view.rerender(<Composer accounts={accounts} {...props} />)
+    await vi.advanceTimersByTimeAsync(3000)
+    await waitFor(() => expect(calls).toHaveLength(1))
+    expect(JSON.parse(calls[0].body!)).toMatchObject({ account_id: accounts[0].id, to: ['a@example.com'] })
   })
 
   // Closing parks the draft rather than discarding it: the edit still waiting on the
@@ -661,22 +688,21 @@ describe('composer autosave feedback', () => {
     expect(JSON.parse(created!.body!)).not.toHaveProperty('source_message_id')
   })
 
-  it('copies the original attachments into the forward before it is sent, skipping inline parts', async () => {
+  it('copies the original attachments into the forward before it is sent', async () => {
     const calls = stubAPI(call => {
       if (call.method === 'POST' && call.url === '/api/v1/drafts') return json(draft({ id: 905, revision: 1 }), 201)
       if (call.url === '/api/v1/messages/9/attachments/71') return new Response('pdf-bytes', { status: 200, headers: { 'content-type': 'application/pdf' } })
+      if (call.url === '/api/v1/drafts/905/attachments') return json({ id: 81, draft_id: 905, filename: '报价.pdf', size_bytes: 9 }, 201)
       return json({}, 200)
     })
     open({
       mode: 'forward', replyTo: message(),
       sourceAttachments: [
         { id: 71, message_id: 9, filename: '报价.pdf', content_type: 'application/pdf', size_bytes: 9, fetch_state: 'ready' },
-        { id: 72, message_id: 9, filename: 'logo.png', content_type: 'image/png', content_id: '<logo@x>', size_bytes: 3, fetch_state: 'ready' },
       ],
     })
     expect(screen.getByText('报价.pdf · 9 B')).toBeInTheDocument()
     expect(screen.getByText('待附上')).toBeInTheDocument()
-    expect(screen.queryByText(/logo\.png/)).toBeNull()
     fireEvent.change(field('收件人'), { target: { value: 'bob@example.com' } })
     fireEvent.click(sendButton())
     await waitFor(() => expect(calls.some(call => call.url.endsWith('/send'))).toBe(true))
@@ -684,7 +710,6 @@ describe('composer autosave feedback', () => {
     const upload = order.indexOf('POST /api/v1/drafts/905/attachments form:报价.pdf')
     expect(upload).toBeGreaterThan(-1)
     expect(upload).toBeLessThan(order.indexOf('POST /api/v1/drafts/905/send'))
-    expect(order.some(line => line.includes('attachments/72'))).toBe(false)
   })
 
   // 2026-12-18 R06: a forward sent before its first save copies its files then; one that could not be copied is

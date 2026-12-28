@@ -79,13 +79,44 @@ describe('useFlip hook', () => {
     expect(result.current.state).toBe('mail')
   })
 
-  it('triggers flip on global f key when not focused in input', () => {
+  it('triggers flip on global g key when not focused in input', () => {
     const { result } = renderHook(() => useFlip(false))
 
     act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f' }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g' }))
     })
     expect(result.current.state).toBe('to-gateway')
+  })
+
+  // 2026-12-28 C1-04: f is forward. Both used to answer, and the composer opened behind the gateway.
+  it('leaves f to the message shortcuts and follows the shortcut setting', () => {
+    const { result } = renderHook(() => useFlip(false))
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'f' })) })
+    expect(result.current.state).toBe('mail')
+
+    localStorage.setItem('nexusmail.preferences', JSON.stringify({ keyboardShortcuts: false }))
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g' })) })
+    expect(result.current.state).toBe('mail')
+    localStorage.clear()
+    act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g' })) })
+    expect(result.current.state).toBe('to-gateway')
+  })
+
+  it('is blocked only by a dialog on the face it shows', () => {
+    vi.useFakeTimers()
+    const { result, rerender } = renderHook(({ mail, gateway }) => useFlip(mail, gateway), { initialProps: { mail: false, gateway: false } })
+    act(() => { result.current.flip() })
+    act(() => { vi.advanceTimersByTime(760) })
+    expect(result.current.state).toBe('gateway')
+
+    // A forward that was waiting for its original opens on the hidden mail face.
+    rerender({ mail: true, gateway: true })
+    act(() => { result.current.flip() })
+    expect(result.current.state).toBe('gateway')
+    rerender({ mail: true, gateway: false })
+    act(() => { result.current.flip() })
+    expect(result.current.state).toBe('to-mail')
+    vi.useRealTimers()
   })
 })
 

@@ -74,7 +74,7 @@ func Compose(input Outgoing) ([]byte, error) {
 	}
 	var output bytes.Buffer
 	writeHeader(&output, "Date", time.Now().Format(time.RFC1123Z))
-	writeHeader(&output, "Message-ID", input.MessageID)
+	writeHeader(&output, "Message-ID", BracketID(input.MessageID))
 	writeHeader(&output, "From", input.From.String())
 	writeHeader(&output, "To", joinAddresses(input.To))
 	if len(input.CC) > 0 {
@@ -86,10 +86,14 @@ func Compose(input Outgoing) ([]byte, error) {
 	writeHeader(&output, "Subject", encodeUnstructured(input.Subject))
 	writeHeader(&output, "MIME-Version", "1.0")
 	if input.InReplyTo != "" {
-		writeHeader(&output, "In-Reply-To", input.InReplyTo)
+		writeHeader(&output, "In-Reply-To", BracketID(input.InReplyTo))
 	}
 	if len(input.References) > 0 {
-		writeHeader(&output, "References", strings.Join(input.References, " "))
+		references := make([]string, len(input.References))
+		for i, id := range input.References {
+			references[i] = BracketID(id)
+		}
+		writeHeader(&output, "References", strings.Join(references, " "))
 	}
 	if input.Draft && input.DraftRich != "" {
 		// Base64 in 64-character words, so the header folds at the spaces between them; the reader drops the spaces.
@@ -231,6 +235,17 @@ func multipartEntity(subtype string, params map[string]string, parts []entity) e
 // headers, which is precisely the untrusted case.
 var headerSanitizer = strings.NewReplacer("\r", "", "\n", "")
 
+// BracketID is a Message-ID as a header spells it, in angle brackets. Reading a message gives the bare id, so an id
+// may come here either way: a reply to a message we had read named its parent without them, which a strict client does
+// not thread, and the copy of a draft of ours did not match its row (2026-12-28 B-01).
+func BracketID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" || strings.HasPrefix(id, "<") {
+		return id
+	}
+	return "<" + id + ">"
+}
+
 func writeHeader(writer io.Writer, key, value string) {
 	if value == "" {
 		return
@@ -365,6 +380,19 @@ func writeQuotedPrintable(writer io.Writer, value string) {
 	encoder := quotedprintable.NewWriter(writer)
 	_, _ = io.WriteString(encoder, strings.ReplaceAll(strings.ReplaceAll(value, "\r\n", "\n"), "\r", "\n"))
 	_ = encoder.Close()
+}
+
+// WithBcc returns a copy of a composed delivery message with a Bcc header in front, for a submission that takes
+// its recipients from the headers rather than an SMTP envelope (the Gmail API, which removes the header before
+// delivering and keeps it only in the sender's Sent copy). Without Bcc addresses it returns the message unchanged.
+func WithBcc(message []byte, bcc []mail.Address) []byte {
+	if len(bcc) == 0 {
+		return message
+	}
+	var output bytes.Buffer
+	writeHeader(&output, "Bcc", joinAddresses(bcc))
+	output.Write(message)
+	return output.Bytes()
 }
 
 func joinAddresses(addresses []mail.Address) string {

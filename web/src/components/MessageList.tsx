@@ -5,7 +5,7 @@ import { displaySender, formatDate } from '../lib/format'
 import { accountColor, chipStyle } from '../lib/accountColors'
 import type { ListEntry } from '../lib/stack'
 import type { Account, Message } from '../types'
-import { EmptyState } from './shared'
+import { ConnectionNotice, EmptyState } from './shared'
 import { providerLabel } from './providers'
 
 export type ListFilter = 'all' | 'unread' | 'starred' | 'attachments'
@@ -62,6 +62,7 @@ export function MessageList({ visible, title, entries, accountMap, selected, sel
       </div>}
     </header>
     <div className="flex-1 overflow-y-auto p-2" aria-busy={loading}>
+      <ConnectionNotice className="m-3" />
       {error && <div role="alert" className="m-3 rounded-card bg-red-50 p-3 text-xs text-red-700 shadow-lift-1">{error}</div>}
       {!loading && entries.length === 0 && (filter === 'all' ? <EmptyState /> : <p className="px-6 py-12 text-center text-xs text-black/40">{filter === 'unread' ? '当前范围没有未读邮件。' : filter === 'starred' ? '当前范围没有收藏的邮件。' : '当前范围没有带附件的邮件。'}</p>)}
       {/* Day headers sit between the list items rather than wrapping them, so

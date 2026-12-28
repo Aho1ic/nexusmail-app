@@ -978,6 +978,26 @@ public struct MigrationRunner: Sendable {
             version: 49,
             name: "signature_formatting",
             upSQL: ["ALTER TABLE mail_accounts ADD COLUMN signature_rich TEXT NOT NULL DEFAULT '';"]
+        ),
+        // The time set aside for a to-do and about how long it takes, and what else the person wrote down about it (JSON,
+        // `MailTodoMore`): notes, steps, a list, whether it matters and how often it comes back. Each with when that was last said.
+        Migration(
+            version: 50,
+            name: "todo_plans_and_details",
+            upSQL: [
+                "ALTER TABLE mail_todos ADD COLUMN planned_at_ms INTEGER;",
+                "ALTER TABLE mail_todos ADD COLUMN minutes INTEGER;",
+                "ALTER TABLE mail_todos ADD COLUMN plan_changed_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE mail_todos ADD COLUMN details TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_todos ADD COLUMN details_changed_ms INTEGER NOT NULL DEFAULT 0;"
+            ]
+        ),
+        // How many of `recipients`, which has To before Cc, were written to directly: a mail to several people is less likely to
+        // wait for this one's answer. 0 where the header has not been read since.
+        Migration(
+            version: 51,
+            name: "message_direct_recipients",
+            upSQL: ["ALTER TABLE messages ADD COLUMN to_count INTEGER NOT NULL DEFAULT 0;"]
         )
     ]
 

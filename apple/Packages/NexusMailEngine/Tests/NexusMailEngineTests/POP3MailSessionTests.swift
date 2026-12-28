@@ -14,6 +14,8 @@ final class FakePOP3: POP3Connector, @unchecked Sendable {
     var capabilities = POP3Capabilities()
     var failConnect = false
     var failQuit = false
+    /// What the server will not give the header of, will not give at all, and will not delete.
+    var headerless: Set<String> = [], unreadable: Set<String> = [], undeletable: Set<String> = []
 
     var messages: [Message] {
         get { lock.withLock { _messages } }
@@ -68,6 +70,9 @@ actor FakePOP3Connection: POP3Connection {
         requests.compactMap { request in
             server.record("TOP \(request.n)")
             guard number(of: request.uidl) == request.n else { return nil }
+            if server.headerless.contains(request.uidl) {
+                return MessageHeaderDTO(uid: request.uid, from: "", subject: "", dateMs: 0, sizeBytes: request.size)
+            }
             let lines = snapshot[request.n - 1].raw.components(separatedBy: "\r\n")
             let subject = lines.first { $0.hasPrefix("Subject: ") }.map { String($0.dropFirst(9)) } ?? ""
             let messageID = lines.first { $0.hasPrefix("Message-ID: ") }.map { String($0.dropFirst(12)) }
@@ -82,6 +87,7 @@ actor FakePOP3Connection: POP3Connection {
         guard number(of: uidl) == n, !marked.contains(uidl) else {
             throw PlatformError(code: .revisionConflict, message: "mismatch: POP3 uidl: mismatch")
         }
+        if server.unreadable.contains(uidl) { throw PlatformError(code: .unknown, message: "refused: POP3 retr: refused") }
         let data = Data(snapshot[n - 1].raw.utf8)
         try data.write(to: destination)
         return Int64(data.count)
@@ -90,7 +96,9 @@ actor FakePOP3Connection: POP3Connection {
     func delete(_ items: [(n: Int, uidl: String)]) async throws -> (marked: [String], missing: [String]) {
         var done: [String] = [], missing: [String] = []
         for item in items {
-            if number(of: item.uidl) == item.n, !marked.contains(item.uidl) {
+            if server.undeletable.contains(item.uidl) {
+                server.record("DELE \(item.n)")
+            } else if number(of: item.uidl) == item.n, !marked.contains(item.uidl) {
                 server.record("DELE \(item.n)")
                 marked.insert(item.uidl)
                 done.append(item.uidl)
@@ -312,6 +320,34 @@ struct POP3MailSessionTests {
         #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).isEmpty)
     }
 
+    /// F-02: one message the server will not show or not delete used to end every check of the mailbox.
+    @Test func aRefusedMessageDoesNotStopTheMailbox() async throws {
+        let f = try fixture()
+        for uidl in ["a", "b", "c"] { f.server.add(uidl) }
+        (f.server.headerless, f.server.unreadable, f.server.undeletable) = (["a", "b"], ["b"], ["c"])
+        let mail = session(f)
+        let state = try await mail.folderState(name: "INBOX")
+        let headers = try await mail.latestHeaders(folder: "INBOX", limit: 10)
+        #expect(headers.count == 3 && headers[0].subject == "Subject c")
+        // Of one it gives the message all the same; of the other nothing, and that is said. Neither is asked for again.
+        #expect(headers[1].subject == String(localized: "（读不到这封邮件的标题）") && headers[2].subject == "Subject a")
+        try await mail.deleteMessages(folder: "INBOX", uidvalidity: state.uidvalidity, uids: [headers[0].uid])
+        f.server.clearCommands()
+        f.server.add("d")
+        f.clock.advance(60)
+        #expect(await mail.changedSinceLastCheck(folder: "INBOX") == true)
+        #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).map(\.subject).first == "Subject d")
+        #expect(f.server.commands.filter { $0.hasPrefix("TOP") } == ["TOP 4"] && f.server.commands.last == "QUIT")
+        // The deletion waits, and goes out once the server takes it.
+        #expect(try pending(f) == ["c"])
+        f.server.undeletable = []
+        f.clock.advance(60)
+        _ = try await mail.folderState(name: "INBOX")
+        #expect(try pending(f).isEmpty && f.server.messages.map(\.uidl) == ["a", "b", "d"])
+        // "Download all old mail" comes to its end without it.
+        #expect(try await mail.downloadOlder().isComplete)
+    }
+
     @Test func puttingBackFromTrashBeforeTheDeleteKeepsTheServerCopy() async throws {
         let f = try fixture()
         f.server.add("a")
@@ -369,6 +405,32 @@ struct POP3MailSessionTests {
         #expect(f.server.messages.map(\.uidl) == ["b"])
         #expect(!f.server.commands.contains { $0.hasPrefix("RETR") })
         #expect(try await mail.latestHeaders(folder: "Archive", limit: 10).count == 1)
+    }
+
+    /// F-01: an older message put back from Trash keeps its number, below the newest page.
+    @Test func olderMailPutBackIsInTheInboxAgain() async throws {
+        let f = try fixture()
+        for index in 1...50 { f.server.add("old\(index)") }
+        let profile = try #require(f.db.query(sql: "SELECT id FROM profiles;").first?["id"] as? String)
+        let mail = session(f, keepOnServer: true)
+        let coordinator = SyncCoordinator(db: f.db, profileId: ProfileID(rawValue: profile), accountId: f.account, session: mail)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        for index in 1...60 { f.server.add("new\(index)") }
+        f.clock.advance(60)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        func subjects() throws -> Set<String> { Set(try f.db.query(sql: "SELECT subject FROM messages;").compactMap { $0["subject"] as? String }) }
+        let state = try await mail.folderState(name: "INBOX")
+        let old = try #require(try await mail.latestHeaders(folder: "INBOX", limit: 200).first { $0.subject == "Subject old30" })
+        try await mail.deleteMessages(folder: "INBOX", uidvalidity: state.uidvalidity, uids: [old.uid])
+        f.clock.advance(60)
+        // The app takes it out of its list with the move, and counts it out (`dropMoved`).
+        try f.db.execute(sql: "DELETE FROM messages WHERE subject = 'Subject old30'; UPDATE folders SET seen_messages = seen_messages - 1;")
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(try !subjects().contains("Subject old30"))
+        try await mail.moveMessages(folder: "Trash", uidvalidity: state.uidvalidity, uids: [old.uid], to: "INBOX")
+        f.clock.advance(60)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(try subjects().contains("Subject old30") && subjects().count == 110)
     }
 
     @Test func olderPagesComeFromTheServerBelowTheLowestUID() async throws {
@@ -468,13 +530,13 @@ struct POP3MailSessionTests {
         let state = try await mail.folderState(name: "INBOX")
         let inboxUID = try #require(try await mail.latestHeaders(folder: "INBOX", limit: 1).first?.uid)
         let copy = try sentCopy(f, messageID: "<s1@example.test>")
-        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: copy, rawDirectory: f.raw)
+        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: copy, rawDirectory: f.raw, comesBack: true)
         #expect(!FileManager.default.fileExists(atPath: copy.path))
         let sent = try #require(try await mail.latestHeaders(folder: "Sent", limit: 10).first)
         #expect(sent.subject == "Sent from here" && sent.uid > inboxUID && sent.flags.contains("\\Seen"))
         #expect(try await mail.fetchMessage(folder: "Sent", uid: sent.uid, uidvalidity: state.uidvalidity).textBody.contains("mine"))
         // Filed again (a retried filing), nothing doubles.
-        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: try sentCopy(f, messageID: "<s1@example.test>"), rawDirectory: f.raw)
+        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: try sentCopy(f, messageID: "<s1@example.test>"), rawDirectory: f.raw, comesBack: true)
         #expect(try await mail.latestHeaders(folder: "Sent", limit: 10).count == 1)
 
         // The Bcc copy comes back: not listed, not downloaded.
@@ -493,6 +555,68 @@ struct POP3MailSessionTests {
         // Deleting the one in Sent deletes the Bcc copy on the server.
         try await mail.deleteMessages(folder: "Sent", uidvalidity: state.uidvalidity, uids: [sent.uid])
         #expect(f.server.messages.map(\.uidl) == ["a", "b"])
+    }
+
+    /// Sent without a copy to oneself: what comes in under the Message-ID is a mailing list's, with what it adds. It is in the inbox,
+    /// can be read, and stays on the server when the one in Sent is deleted.
+    @Test func whatAListSendsBackIsMailOfItsOwn() async throws {
+        let f = try fixture()
+        f.server.add("a")
+        let mail = session(f)
+        let state = try await mail.folderState(name: "INBOX")
+        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: try sentCopy(f, messageID: "<s1@example.test>"), rawDirectory: f.raw, comesBack: false)
+        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: try sentCopy(f, messageID: "<s1@example.test>"), rawDirectory: f.raw, comesBack: true)
+        let sent = try await mail.latestHeaders(folder: "Sent", limit: 10)
+        #expect(sent.count == 1)
+        // The other devices are not told of it as one of the copies they file.
+        #expect(try POP3SharedState.export(db: f.db, accountID: f.account.rawValue, device: "d", now: f.clock.now).sent.isEmpty)
+        f.server.messages.append(.init(uidl: "list", raw: "From: Me <me@example.test>\r\nSubject: [list] Sent from here\r\nMessage-ID: <s1@example.test>\r\n\r\nmine\r\n-- \r\nfooter\r\n"))
+        f.clock.advance(60)
+        #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).map(\.subject) == ["[list] Sent from here", "Subject a"])
+        try await mail.deleteMessages(folder: "Sent", uidvalidity: state.uidvalidity, uids: [try #require(sent.first).uid])
+        #expect(f.server.messages.map(\.uidl) == ["a", "list"])
+        #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).count == 2)
+    }
+
+    /// With a copy to oneself one of them is that copy: the first to come. The list's stays, also when it comes later, and on the
+    /// server when the one in Sent goes.
+    @Test func ofTwoThatComeBackOneIsHidden() async throws {
+        let f = try fixture()
+        let mail = session(f)
+        let state = try await mail.folderState(name: "INBOX")
+        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: try sentCopy(f, messageID: "<s1@example.test>"), rawDirectory: f.raw, comesBack: true)
+        for (uidl, subject) in [("bcc1", "Sent from here"), ("list", "[list] Sent from here")] {
+            f.server.messages.append(.init(uidl: uidl, raw: "From: Me <me@example.test>\r\nSubject: \(subject)\r\nMessage-ID: <s1@example.test>\r\n\r\nmine\r\n"))
+        }
+        f.clock.advance(60)
+        #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).map(\.subject) == ["[list] Sent from here"])
+        // The one in the inbox goes by itself.
+        let listed = try #require(try await mail.latestHeaders(folder: "INBOX", limit: 1).first)
+        let sent = try #require(try await mail.latestHeaders(folder: "Sent", limit: 1).first)
+        try await mail.deleteMessages(folder: "Sent", uidvalidity: state.uidvalidity, uids: [sent.uid])
+        #expect(f.server.messages.map(\.uidl) == ["list"])
+        try await mail.deleteMessages(folder: "INBOX", uidvalidity: state.uidvalidity, uids: [listed.uid])
+        #expect(f.server.messages.isEmpty)
+    }
+
+    /// gobind throws the Go error itself from RETR and QUIT. Whoever asks for its code gets a `PlatformError` like that of every other
+    /// call, or a message the server refuses ends the whole check, and a lost connection has no name.
+    @Test func whatTheBridgeThrowsHasACode() async throws {
+        func thrown(_ text: String) async -> PlatformError? {
+            do {
+                try await GoPOP3Call.run { _ in throw NSError(domain: "go", code: 1, userInfo: [NSLocalizedDescriptionKey: text]) }
+            } catch { return error as? PlatformError }
+            return nil
+        }
+        let refused = try #require(await thrown("refused: POP3 retr: refused"))
+        #expect(POP3MailSession.isRefused(refused) && !refused.isTransient)
+        #expect(await thrown("timeout: POP3 retr: timed out")?.isTransient == true)
+        #expect(await thrown("mismatch: POP3 retr: another message")?.code == .revisionConflict)
+        // One that is already named, and a cancellation, stay what they are.
+        await #expect(throws: PlatformError(code: .messageTooLarge, message: "x")) {
+            try await GoPOP3Call.run { _ in throw PlatformError(code: .messageTooLarge, message: "x") }
+        }
+        await #expect(throws: CancellationError.self) { try await GoPOP3Call.run { _ in throw CancellationError() } }
     }
 
     /// A message with no date to go by takes the time this device first saw it, so it is new mail at the top of the list
@@ -540,7 +664,7 @@ struct POP3MailSessionTests {
         f.server.messages.append(.init(uidl: "bcc1", raw: "From: Me <me@example.test>\r\nSubject: Early\r\nMessage-ID: <s2@example.test>\r\n\r\nx\r\n"))
         f.clock.advance(60)
         #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).count == 2)
-        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: try sentCopy(f, messageID: "<s2@example.test>", subject: "Early"), rawDirectory: f.raw)
+        try POP3MailSession.fileSent(db: f.db, accountID: f.account.rawValue, copy: try sentCopy(f, messageID: "<s2@example.test>", subject: "Early"), rawDirectory: f.raw, comesBack: true)
         #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).map(\.subject) == ["Subject a"])
         #expect(try await mail.latestHeaders(folder: "Sent", limit: 10).map(\.subject) == ["Early"])
     }

@@ -10,14 +10,15 @@ const message = {
 
 // Exercise browser cookie/storage lifetimes, not just a mock that accepts every
 // mutation. The Go regression test pins the matching server-side checks.
-async function sessionAPI(context: BrowserContext, options: { cookieSeconds?: number } = {}) {
+async function sessionAPI(context: BrowserContext, options: { cookieSeconds?: number; socketRefused?: boolean } = {}) {
   const sessions = new Map<string, string>()
   const writes: number[] = []
   let logins = 0
   let read = false
   let logoutFails = false
   let expireOnMutation = false
-  await context.routeWebSocket('**/api/v1/ws', () => undefined)
+  // Left alone, the handshake reaches a server that has no socket to offer and is refused, as an ended session's is.
+  if (!options.socketRefused) await context.routeWebSocket('**/api/v1/ws', () => undefined)
   await context.route('**/api/v1/**', async route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
@@ -70,7 +71,7 @@ async function sessionAPI(context: BrowserContext, options: { cookieSeconds?: nu
     if (path === '/api/v1/messages/7') return json({ message: { ...message, is_read: read }, attachments: [] })
     return json({ items: [] })
   })
-  return { writes, expireOnNextMutation: () => { expireOnMutation = true }, failLogout: () => { logoutFails = true }, logins: () => logins }
+  return { writes, end: () => sessions.clear(), expireOnNextMutation: () => { expireOnMutation = true }, failLogout: () => { logoutFails = true }, logins: () => logins }
 }
 
 async function signIn(page: Page) {
@@ -169,4 +170,26 @@ test('does not blame mark-read when the cookie lapses under an open mailbox', as
   await expect(page.getByText(/authentication required/)).toBeHidden()
   await expect(page.getByLabel('API Key')).toBeVisible()
   await signIn(page)
+})
+
+// 2026-12-28 C1-05: after a night with the lid closed, yesterday's inbox stayed on screen without a word.
+test('says that the connection is gone and asks to sign in once the session has ended', async ({ page, context }) => {
+  await page.clock.install()
+  const server = await sessionAPI(context, { socketRefused: true })
+  await page.goto('/')
+  await page.getByLabel('API Key').fill(apiKey)
+  await page.getByRole('button', { name: '进入 NexusMail' }).click()
+  await expect(page.getByRole('button', { name: /Session mail/ })).toBeVisible()
+  // The refusal itself takes the network's own time, so the clock is moved on until the notice is due.
+  await expect(async () => {
+    await page.clock.runFor(2_000)
+    await expect(page.getByText('和服务器的连接断开了，正在重连。').first()).toBeVisible({ timeout: 200 })
+  }).toPass()
+  await expect(page.getByRole('button', { name: /Session mail/ })).toBeVisible()
+
+  server.end()
+  await page.clock.runFor(61_000)
+  await page.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')) })
+  await expect(page.getByLabel('API Key')).toBeVisible()
+  await expect(page.getByText('Session mail')).toHaveCount(0)
 })

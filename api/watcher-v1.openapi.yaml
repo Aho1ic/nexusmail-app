@@ -136,7 +136,10 @@ components:
         state:
           type: string
           enum: [active, auth_failed]
-          description: auth_failed after three refused logins in a row; PUT the account again to resume.
+          description: >-
+            auth_failed after the provider refused the password or the sign-in three times in a row, minutes apart; PUT
+            the account again to resume. A server that only turns logins away for now leaves it active and is tried
+            again.
     ErrorPayload:
       type: object
       required: [error]

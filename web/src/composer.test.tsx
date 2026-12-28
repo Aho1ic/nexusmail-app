@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 
@@ -25,6 +25,12 @@ function draft(id: number, revision: number) {
   }
 }
 
+// The fields of a save as the server gives them back.
+function stored(body: unknown) {
+  const input = JSON.parse(String(body))
+  return { to: JSON.stringify(input.to), cc: JSON.stringify(input.cc), bcc: JSON.stringify(input.bcc), subject: input.subject, body_text: input.body_text }
+}
+
 describe('the composer persists exactly one draft', () => {
   afterEach(cleanup)
 
@@ -39,6 +45,14 @@ describe('the composer persists exactly one draft', () => {
   // The draft another device has sent or deleted.
   let gone: number
   let failCreate: boolean
+  // What the server has of each draft: another window can have changed it.
+  let drafts: Map<number, ReturnType<typeof draft>>
+  let files: { id: number; filename: string }[]
+  let sentRevisions: (string | null)[]
+  // The answer to the next save, when a test has something to say about it.
+  let answerUpdate: (() => Promise<Response>) | null
+  // The session has ended on the server.
+  let signedOut: boolean
 
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -51,12 +65,19 @@ describe('the composer persists exactly one draft', () => {
     releaseCreate = null
     gone = 0
     failCreate = false
+    drafts = new Map()
+    files = []
+    sentRevisions = []
+    answerUpdate = null
+    signedOut = false
     accounts = [account]
     vi.stubGlobal('WebSocket', FakeSocket as unknown as typeof WebSocket)
     sessionStorage.setItem('nexusmail.csrf', 'csrf-value')
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       const method = (init?.method ?? 'GET').toUpperCase()
+      if (url === '/api/v1/auth/session' && method === 'POST') { signedOut = false; return json({ csrf_token: 'new-csrf', expires_at: 0 }, 201) }
+      if (signedOut) return json({ error: { code: 'authentication_required', message: 'authentication required' } }, 401)
       if (url === '/api/v1/accounts') return json({ items: accounts })
       if (url.includes('/mailboxes')) return json({ items: [] })
       if (url === '/api/v1/drafts' && method === 'POST' && failCreate) return json({ error: { code: 'internal', message: 'down' } }, 500)
@@ -67,17 +88,21 @@ describe('the composer persists exactly one draft', () => {
         if (releaseCreate) {
           await new Promise<void>(resolve => { releaseCreate = resolve })
         }
-        return json(draft(id, 1), 201)
+        drafts.set(id, { ...draft(id, 1), ...stored(init?.body) })
+        return json(drafts.get(id), 201)
       }
       const patch = url.match(/^\/api\/v1\/drafts\/(\d+)$/)
       if (patch && method === 'PATCH' && Number(patch[1]) === gone) return json({ error: { code: 'not_found', message: 'not found' } }, 404)
       if (patch && method === 'PATCH') {
         const revision = Number(new Headers(init?.headers).get('If-Match')?.replace(/"/g, '') ?? '0')
         updates.push(`${patch[1]}@${revision}`)
-        return json(draft(Number(patch[1]), revision + 1))
+        if (answerUpdate) { const answer = answerUpdate; answerUpdate = null; return answer() }
+        drafts.set(Number(patch[1]), { ...draft(Number(patch[1]), revision + 1), ...stored(init?.body) })
+        return json(drafts.get(Number(patch[1])))
       }
+      if (patch && method === 'GET') return json({ draft: drafts.get(Number(patch[1])), attachments: files })
       const send = url.match(/^\/api\/v1\/drafts\/(\d+)\/send$/)
-      if (send) { sent.push(Number(send[1])); return json({ id: Number(send[1]), status: 'queued' }, 202) }
+      if (send) { sentRevisions.push(new Headers(init?.headers).get('If-Match')); sent.push(Number(send[1])); return json({ id: Number(send[1]), status: 'queued' }, 202) }
       if (url.startsWith('/api/v1/messages')) return json({ items: [], unread_total: 0 })
       return json({})
     }))
@@ -192,6 +217,80 @@ describe('the composer persists exactly one draft', () => {
 
     await waitFor(() => expect(updates).toEqual(['101@1']))
     expect(created).toBe(1)
+  })
+
+  const closeButton = () => within(screen.getByRole('dialog', { name: '新邮件' })).getByRole('button', { name: '关闭' })
+  const bodyField = () => screen.getByPlaceholderText('写点什么…')
+
+  // 2026-12-28 C1-01: the server refuses a draft with such a recipient whole, and the text went with it.
+  it('stores the text beside a recipient that is not written out, and does not send without them', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: '张三, "Doe, John" <john@example.com>' } })
+    fireEvent.change(bodyField(), { target: { value: '写了很久的正文' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    expect(createdBodies[0]).toMatchObject({ to: ['"Doe, John" <john@example.com>'], body_text: '写了很久的正文' })
+    expect(await screen.findByText('已保存，但不含没写完的收件人：张三')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(await screen.findByText('收件人没有写完整：张三')).toBeInTheDocument()
+    expect(sent).toEqual([])
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '新邮件' })).not.toBeInTheDocument())
+  })
+
+  it('stays open and asks when what was typed cannot be stored', async () => {
+    await openComposer()
+    failCreate = true
+    fireEvent.change(bodyField(), { target: { value: '写了很久的正文' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    expect(await screen.findByText('没有保存：down')).toBeInTheDocument()
+    fireEvent.click(closeButton())
+    const question = await screen.findByRole('alertdialog', { name: '内容没有保存' })
+    expect(bodyField()).toHaveValue('写了很久的正文')
+    fireEvent.click(within(question).getByRole('button', { name: '继续编辑' }))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    // The server is back: the next attempt closes, with the text stored.
+    failCreate = false
+    fireEvent.click(closeButton())
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '新邮件' })).not.toBeInTheDocument())
+    expect(createdBodies).toMatchObject([{ body_text: '写了很久的正文' }])
+  })
+
+  it('tries again by itself, and gives the text up only when told to', async () => {
+    await openComposer()
+    failCreate = true
+    fireEvent.change(bodyField(), { target: { value: 'first' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await screen.findByText('没有保存：down')
+    failCreate = false
+    // Ten seconds, and the pause every save waits for.
+    await act(async () => { await vi.advanceTimersByTimeAsync(10100) })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+
+    failCreate = true
+    gone = 101
+    fireEvent.change(bodyField(), { target: { value: 'second' } })
+    fireEvent.click(closeButton())
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: '放弃并关闭' }))
+    expect(screen.queryByRole('dialog', { name: '新邮件' })).not.toBeInTheDocument()
+    failCreate = false
+    await vi.advanceTimersByTimeAsync(15000)
+    expect(created).toBe(1)
+  })
+
+  // 2026-12-28 C1-02: closed while it was being sent, a mail that failed looked sent.
+  it('stays open while a send is under way', async () => {
+    releaseCreate = () => undefined
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(created).toBe(1))
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(await screen.findByText('正在发送，完成后会自动关闭')).toBeInTheDocument()
+    ;(releaseCreate as unknown as () => void)()
+    await waitFor(() => expect(sent).toEqual([101]))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '新邮件' })).not.toBeInTheDocument())
   })
 
   // Sending the same mail twice is worse than one more click: the send stops, with the text kept.
@@ -318,5 +417,142 @@ describe('the composer persists exactly one draft', () => {
     // The pending autosave must not fire a second create after the send.
     await vi.advanceTimersByTimeAsync(3000)
     expect(created).toBe(1)
+  })
+
+  // Second review of 2026-12-28, N-01: the save was under way, so the window took the text for stored and went; then the
+  // server refused it.
+  it('waits for a save that is under way before it closes, and stays when that fails', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+
+    let answer: ((response: Response) => void) | undefined
+    answerUpdate = () => new Promise<Response>(resolve => { answer = resolve })
+    fireEvent.change(bodyField(), { target: { value: '写了很久的正文' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(updates).toHaveLength(1))
+    fireEvent.click(closeButton())
+    await vi.advanceTimersByTimeAsync(50)
+    expect(screen.getByRole('dialog', { name: '新邮件' })).toBeInTheDocument()
+    // While it is on its way out nothing can be sent: what came of it could not be said.
+    expect(screen.getByRole('button', { name: /发送/ })).toBeDisabled()
+
+    answerUpdate = async () => json({ error: { code: 'internal', message: 'down' } }, 500)
+    answer!(json({ error: { code: 'internal', message: 'down' } }, 500))
+    expect(await screen.findByRole('alertdialog', { name: '内容没有保存' })).toBeInTheDocument()
+    expect(bodyField()).toHaveValue('写了很久的正文')
+
+    // Sending takes the question away: "give up and close" beside a mail that is going out would be a lie.
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    await waitFor(() => expect(sent).toEqual([101]))
+    expect(drafts.get(101)?.body_text).toBe('写了很久的正文')
+  })
+
+  it('closes with the save that was under way, without another', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    let answer: ((response: Response) => void) | undefined
+    answerUpdate = () => new Promise<Response>(resolve => { answer = resolve })
+    fireEvent.change(bodyField(), { target: { value: 'typed' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(updates).toHaveLength(1))
+    fireEvent.click(closeButton())
+    answer!(json(draft(101, 2)))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '新邮件' })).not.toBeInTheDocument())
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(updates).toHaveLength(1)
+  })
+
+  // N-20: a file added in another window went to whoever this one names, and nobody was told.
+  it('does not send a file this window does not show', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    files = [{ id: 31, filename: '合同.pdf' }]
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(await screen.findByText('这封草稿还带有附件：合同.pdf。请核对后再点发送')).toBeInTheDocument()
+    expect(within(screen.getByRole('list', { name: '随信附件' })).getByText(/合同\.pdf/)).toBeInTheDocument()
+    expect(sent).toEqual([])
+
+    // Taken away again there.
+    files = []
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(await screen.findByText('附件已在别处移除：合同.pdf。请核对后再点发送')).toBeInTheDocument()
+    expect(screen.queryByRole('list', { name: '随信附件' })).not.toBeInTheDocument()
+    expect(sent).toEqual([])
+
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(sent).toEqual([101]))
+    // The draft as it was looked at: the server refuses any other.
+    expect(sentRevisions).toEqual([String(drafts.get(101)?.revision)])
+  })
+
+  it('does not send text this window does not show', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    // The other window saves right after this one has.
+    answerUpdate = async () => {
+      drafts.set(101, { ...draft(101, 3), to: '["b@example.com"]' })
+      return json({ ...draft(101, 2), to: '["a@example.com"]' })
+    }
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(await screen.findByText('这封草稿刚在别处改过。再点一次发送，会按这个窗口里的内容发出')).toBeInTheDocument()
+    expect(sent).toEqual([])
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(sent).toEqual([101]))
+    expect(drafts.get(101)?.to).toBe('["a@example.com"]')
+  })
+
+  async function signIn() {
+    fireEvent.change(await screen.findByLabelText('API Key'), { target: { value: 'k'.repeat(32) } })
+    fireEvent.click(screen.getByRole('button', { name: '进入 NexusMail' }))
+  }
+
+  // N-21: the sign-in page took the place of the window, and the save it left behind was refused as well.
+  it('keeps what was typed when the session ends, and opens it again after signing in', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    signedOut = true
+    fireEvent.change(bodyField(), { target: { value: '断线时写的正文' } })
+    fireEvent.change(to, { target: { value: 'a@example.com, 张三' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await signIn()
+    expect(await screen.findByRole('dialog', { name: '新邮件' })).toBeInTheDocument()
+    expect(bodyField()).toHaveValue('断线时写的正文')
+    expect(screen.getByLabelText('收件人')).toHaveValue('a@example.com, 张三')
+    // It goes on in the draft it was, by itself.
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await waitFor(() => expect(drafts.get(101)?.body_text).toBe('断线时写的正文'))
+    expect(created).toBe(1)
+    fireEvent.click(closeButton())
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '新邮件' })).not.toBeInTheDocument())
+    // Once: the next window is a new mail.
+    fireEvent.click(screen.getByRole('button', { name: '写邮件' }))
+    expect(await screen.findByLabelText('收件人')).toHaveValue('')
+  })
+
+  it('opens a mail again whose send the end of the session cut off', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    answerUpdate = null
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    // Stored, and then refused.
+    answerUpdate = async () => { signedOut = true; return json({ ...draft(101, 2), to: '["a@example.com"]' }) }
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await signIn()
+    expect(await screen.findByLabelText('收件人')).toHaveValue('a@example.com')
+    expect(sent).toEqual([])
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(sent).toEqual([101]))
   })
 })

@@ -214,6 +214,17 @@ public actor SyncCoordinator {
                     settled = false
                 }
             }
+            if session.pollSeconds != nil, !uidvalidityReset, let lowest = remoteHeaders.map(\.uid).min(), Self.movedIn(since: seen, now: now) > 0 {
+                do {
+                    try await fillGaps(
+                        folderName: folderName, folderId: folderId, uidvalidity: serverUIDValidity, below: lowest, gone: Set(removed.keys)
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    settled = false
+                }
+            }
             let unreported = !reported && !uidvalidityReset && (seen?.uidnext ?? 0) > 0 && now.uidnext != seen?.uidnext
             if settled, !unreported {
                 try db.executeStatement(
@@ -348,6 +359,38 @@ public actor SyncCoordinator {
         return Int(max(0, (now.uidnext - seen.uidnext) - (now.messages - seen.messages)))
     }
 
+    /// How many messages more a folder has than new numbers were given in it: over a session that gives them itself (Graph, EWS,
+    /// POP3) mail moved in keeps the place its date or its old number gives it, behind mail read long ago, and more may have
+    /// come at once than one sync catches up with. Over IMAP every message added takes a number of its own.
+    static func movedIn(since seen: FolderPosition?, now: FolderPosition) -> Int {
+        guard let seen, seen.uidnext > 0 else { return 0 }
+        return Int(max(0, (now.messages - seen.messages) - (now.uidnext - seen.uidnext)))
+    }
+
+    /// Reads the mail that is missing among what is cached of a folder, as far back as it was read, below the newest page. It
+    /// comes as old mail: neither the rules nor the notifications hear of it.
+    private func fillGaps(
+        folderName: String, folderId: String, uidvalidity: UInt32, below lowest: UInt32, gone: Set<UInt32>
+    ) async throws {
+        guard let folder = try db.query(sql: """
+            SELECT f.paged_to_uid AS paged_to_uid, f.history_reached_ms AS reached,
+                   (SELECT m.received_at_ms FROM messages m WHERE m.folder_id = f.id AND m.uid = f.paged_to_uid) AS oldest
+            FROM folders f WHERE f.id = ?;
+            """, bindings: [folderId]).first, let pagedTo = folder["paged_to_uid"] as? Int64, pagedTo > 0 else { return }
+        let cached = Set(try db.query(sql: "SELECT uid FROM messages WHERE folder_id = ?;", bindings: [folderId])
+            .compactMap { UInt32(exactly: $0["uid"] as? Int64 ?? -1) })
+        if let since = [folder["reached"], folder["oldest"]].compactMap({ $0 as? Int64 }).filter({ $0 > 0 }).min(),
+           let missing = try await session.missingHeaders(folder: folderName, uidvalidity: uidvalidity, sinceMs: since, cached: cached.union(gone)) {
+            try Task.checkCancellation()
+            _ = try store(missing, folderId: folderId, backfilled: true)
+            return
+        }
+        _ = try await fetchMissing(
+            folderName: folderName, folderId: folderId, from: pagedTo, below: lowest, except: cached.union(gone),
+            messages: .max, uids: Self.missingUIDs, backfilled: true
+        )
+    }
+
     /// Whether the folder has cached mail outside the newest page, which only a check of the whole cache can find
     /// gone.
     private func cachesBeyond(_ window: Set<UInt32>, folderId: String) throws -> Bool {
@@ -475,8 +518,7 @@ public actor SyncCoordinator {
     /// "重新同步这个邮箱" for one folder: the newest page first, as any sync, then every cached message compared with the
     /// server. Those it has get its read and star flags; those it does not have were deleted or moved elsewhere and
     /// leave the cache. Mail older than the window is otherwise only compared when some of it has left, so this
-    /// is where its flags and deletions catch up. Mail missing among the cached (more had come between two syncs than
-    /// one catches up with) is fetched last, as old mail: neither the rules nor the notifications hear of it.
+    /// is where its flags and deletions catch up. Mail missing among the cached is fetched last (`fillGaps`).
     ///
     /// Only mail the server no longer has is removed, so the user's own folders and to-dos keep every message that
     /// still exists (deleting and fetching again would have dropped them: they hang on the message's local id). The
@@ -486,7 +528,7 @@ public actor SyncCoordinator {
         let summary = try await syncFolder(folderName: folderName, catchUpRemovals: false, reported: false)
         let window = summary.newestPage
         guard let folder = try db.query(sql: """
-            SELECT id, paged_to_uid FROM folders WHERE profile_id = ? AND account_id = ? AND remote_folder = ?;
+            SELECT id FROM folders WHERE profile_id = ? AND account_id = ? AND remote_folder = ?;
             """, bindings: [profileId.rawValue, accountId.rawValue, folderName]).first, let folderId = folder["id"] as? String else {
             return CachedMailCheck()
         }
@@ -495,12 +537,9 @@ public actor SyncCoordinator {
             folderName: folderName, folderId: folderId, uidvalidity: summary.uidValidity, window: window, gone: &gone
         )
         if !result.readHeaders { try await completeOldRows(folderName: folderName, folderId: folderId) }
-        if let lowest = window.min(), let pagedTo = folder["paged_to_uid"] as? Int64, pagedTo > 0 {
-            let cached = try db.query(sql: "SELECT uid FROM messages WHERE folder_id = ?;", bindings: [folderId])
-                .compactMap { UInt32(exactly: $0["uid"] as? Int64 ?? -1) }
-            _ = try await fetchMissing(
-                folderName: folderName, folderId: folderId, from: pagedTo, below: lowest, except: Set(cached).union(gone.keys),
-                messages: .max, uids: Self.missingUIDs, backfilled: true
+        if let lowest = window.min() {
+            try await fillGaps(
+                folderName: folderName, folderId: folderId, uidvalidity: summary.uidValidity, below: lowest, gone: Set(gone.keys)
             )
         }
         return CachedMailCheck(checked: result.checked, removed: gone.count)
@@ -721,6 +760,11 @@ public actor SyncCoordinator {
         return addresses.isEmpty ? "" : "," + addresses.joined(separator: ",") + ","
     }
 
+    /// How many of that column's addresses, from its beginning, were written to directly.
+    nonisolated static func directRecipients(_ header: MessageHeaderDTO) -> Int64 {
+        Int64(recipientsColumn(header.to).split(separator: ",").count)
+    }
+
     /// Inserts headers not yet cached and refreshes the flags of those that are. A cached row keeps its preview and
     /// attachment flag, which the parsed body may already have corrected.
     ///
@@ -763,20 +807,21 @@ public actor SyncCoordinator {
                             is_bulk = CASE WHEN ? THEN MAX(is_bulk, ?) ELSE ? END,
                             category = COALESCE(?, category),
                             auto_reply = COALESCE(?, auto_reply),
-                            recipients = CASE WHEN recipients = '' THEN ? ELSE recipients END
+                            recipients = CASE WHEN recipients = '' THEN ? ELSE recipients END,
+                            to_count = CASE WHEN to_count = 0 THEN ? ELSE to_count END
                         WHERE folder_id = ? AND uid = ?;
                         """, bindings: [isRead, isStarred, hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe != nil, toMe == true,
                                          hdr.isAnswered,
                                          // Graph and Exchange lists tell neither.
                                          hdr.category == nil, hdr.isBulk, hdr.isBulk, hdr.category as Any, hdr.isAutoReply as Any,
-                                         recipients, folderId, Int64(hdr.uid)])
+                                         recipients, Self.directRecipients(hdr), folderId, Int64(hdr.uid)])
                     continue
                 }
                 let msgId = UUID().uuidString.lowercased()
                 let insertMsg = """
                     INSERT INTO messages (id, profile_id, account_id, folder_id, uid, from_addr, subject, snippet, received_at_ms, is_read, is_starred, has_attachments,
-                                          header_message_id, in_reply_to, to_me, is_answered, is_bulk, recipients, category, backfilled, auto_reply)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                          header_message_id, in_reply_to, to_me, is_answered, is_bulk, recipients, to_count, category, backfilled, auto_reply)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(folder_id, uid) DO NOTHING;
                 """
                 try db.executeStatement(
@@ -793,7 +838,7 @@ public actor SyncCoordinator {
                         isRead,
                         isStarred,
                         hdr.hasAttachments,
-                        hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe == true, hdr.isAnswered, hdr.isBulk, recipients,
+                        hdr.messageId ?? "", hdr.inReplyTo ?? "", toMe == true, hdr.isAnswered, hdr.isBulk, recipients, Self.directRecipients(hdr),
                         hdr.category as Any, backfilled, hdr.isAutoReply as Any
                     ]
                 )

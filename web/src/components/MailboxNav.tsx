@@ -38,7 +38,7 @@ export function MailboxNav({ visible, accounts, mailboxes, selectedAccount, sele
         onClick={flip}
         disabled={flipping}
         className="rounded-lg p-1.5 text-white/70 transition hover:bg-white/10 hover:text-white active:scale-95 disabled:opacity-40"
-        title="前往网关 (F)"
+        title="前往网关 (G)"
         aria-label="翻转到临时邮箱网关"
       >
         <Layers size={18} />

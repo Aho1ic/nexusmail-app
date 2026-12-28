@@ -48,8 +48,8 @@ WorkBuddy 的客户端身份或未公开接口。
 | 邮箱 | 官方设置指引 |
 | --- | --- |
 | QQ | 按[开启 POP3/SMTP/IMAP 服务并获取授权码][qq-password]启用所需服务，完成安全校验并生成客户端授权码。 |
-| 163 | 按[开启客户端协议][netease-protocol]启用 IMAP/SMTP，再按[新增授权码][netease-password-163]生成。另见[什么是客户端授权码][netease-password-about]。 |
-| 126 | 使用 [126 的新增授权码帮助][netease-password-126]；[客户端协议帮助][netease-protocol]也明确适用于 163/126/yeah。 |
+| 163 | 在网页版「设置 → POP3/SMTP/IMAP」启用 IMAP/SMTP，再按[新增授权码][netease-password-163]生成。另见[什么是客户端授权码][netease-password-about]。 |
+| 126 | 使用 [126 的新增授权码帮助][netease-password-126]；启用 IMAP/SMTP 的位置与 163 相同。 |
 | iCloud | 先启用双重认证，在 Apple Account 按[App 专用密码帮助][apple-password]生成；服务器设置见 [iCloud 邮件协议参数][apple-servers]。 |
 | Yahoo | 在 Yahoo 账户的“账户安全”里按[应用密码帮助][yahoo-password]生成；服务器设置见 [Yahoo IMAP 参数][yahoo-servers]。 |
 | AOL | 在 AOL 账户的“账户安全”里按[应用密码帮助][aol-password]生成；服务器设置见 [AOL 协议参数][aol-servers]。`verizon.net` 邮箱已迁到 AOL，同样适用。 |
@@ -202,7 +202,6 @@ Web 的 `account.test.tsx`、`oauthclient.test.tsx` 与 `web/e2e/account.spec.ts
 [netease-oauth-163]: https://help.mail.163.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac2b0e7da41ebeef5ce
 [netease-oauth-126]: https://help.mail.126.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac2b0e7da41ebeef5ce
 [netease-password-about]: https://help.mail.163.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac2bb9df24628dd9a8f
-[netease-protocol]: https://help.mail.163.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fefc3e2ef087d0a4210f1b1f5b62b93a9
 [netease-password-163]: https://help.mail.163.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac286624f309a1a7089
 [netease-password-126]: https://help.mail.126.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac286624f309a1a7089
 [netease-identity]: https://reg.163.com/help/help_oauth2.html

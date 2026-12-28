@@ -5,7 +5,7 @@ import { useKeyboard } from './hooks/useKeyboard'
 import { notificationsEnabled, notify } from './hooks/useRealtime'
 import { inlineImageRefs, prepareMessageHTML } from './lib/messagehtml'
 import { copyText } from './lib/notifications'
-import { decodeEncodedWords, displaySender, formatBytes, formatDate, formatFullDate, messageOf, splitEmails } from './lib/format'
+import { decodeEncodedWords, displaySender, formatBytes, formatDate, formatFullDate, isAddress, messageOf, splitEmails } from './lib/format'
 import type { Message } from './types'
 
 // settings.test.tsx pins that the shortcut setting is honoured. This covers the
@@ -84,6 +84,16 @@ describe('keyboard shortcuts', () => {
   // Both the feed and the reading pane carry an h1, so the subject is read from the
   // article the detail view renders into.
   const reading = () => document.querySelector('article h1')?.textContent
+
+  it('opens the forward on f and stays on the mail', async () => {
+    stubAPI()
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: /第一封/ }))
+    await screen.findByRole('button', { name: '转发' })
+    fireEvent.keyDown(window, { key: 'f' })
+    expect(await screen.findByLabelText('主题')).toHaveValue('Fwd: 第一封')
+    expect(document.querySelector('.flip-card')?.getAttribute('data-state')).toBe('mail')
+  })
 
   it('walks down the list with j and stops at the end', async () => {
     await boot()
@@ -387,6 +397,12 @@ describe('formatting', () => {
   it('splits address lists on every separator and drops the blanks', () => {
     expect(splitEmails('a@x.com, b@x.com;c@x.com\n\nd@x.com , ')).toEqual(['a@x.com', 'b@x.com', 'c@x.com', 'd@x.com'])
     expect(splitEmails('')).toEqual([])
+    expect(splitEmails('"Doe, John" <d@x.com>, Ann <a@x.com>; "half')).toEqual(['"Doe, John" <d@x.com>', 'Ann <a@x.com>', '"half'])
+  })
+
+  it('tells a recipient that is not written out', () => {
+    for (const value of ['a@x.com', 'Ann <a@x.com>', '"Doe, John" <d@x.com>', '张三 <z@例子.公司>', 'me@localhost']) expect(isAddress(value), value).toBe(true)
+    for (const value of ['张三', 'a@', '@x.com', 'Ann <a@x.com', 'a b@x.com', 'a@x.com>', '<>']) expect(isAddress(value), value).toBe(false)
   })
 
   it('reduces a sender header to a readable name', () => {

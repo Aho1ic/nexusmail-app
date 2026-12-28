@@ -28,6 +28,7 @@ type submissionSMTPBackend struct {
 	code          int
 	dropAfterData bool
 	plainOnly     bool
+	rejectAuth    bool
 	received      []byte
 	recipients    []string
 	accepted      chan struct{}
@@ -77,6 +78,9 @@ func (s *submissionSMTPSession) Auth(mechanism string) (sasl.Server, error) {
 	}
 	if s.backend.holdAuth != nil {
 		<-s.backend.holdAuth
+	}
+	if s.backend.rejectAuth {
+		return nil, &gosmtp.SMTPError{Code: 535, Message: "DO_NOT_EXPOSE_SERVER_PAYLOAD"}
 	}
 	if mechanism == "PLAIN" {
 		return sasl.NewPlainServer(func(_, _, _ string) error { return nil }), nil
@@ -179,7 +183,7 @@ func submitFixture(t *testing.T, smtp, imap *ConnectConfig, saves bool, message 
 	if err != nil {
 		t.Fatal(err)
 	}
-	resultJSON, err := Submit(smtp, "secret", imap, "secret", saves, string(encoded), handle)
+	resultJSON, err := Submit(smtp, "secret", imap, "secret", saves, false, string(encoded), handle)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,7 +405,7 @@ func TestSubmitCancellationAfterDATAReturnsUnknown(t *testing.T) {
 	encoded, _ := json.Marshal(outgoingFixture())
 	done := make(chan string, 1)
 	go func() {
-		result, err := Submit(cfg, "secret", nil, "", true, string(encoded), handle)
+		result, err := Submit(cfg, "secret", nil, "", true, false, string(encoded), handle)
 		if err != nil {
 			done <- "error"
 		} else {
@@ -446,7 +450,7 @@ func TestSubmitCancellationInterruptsTLSHandshakeAndReleasesSocket(t *testing.T)
 	handle := NewCancelHandle()
 	encoded, _ := json.Marshal(outgoingFixture())
 	done := make(chan struct{})
-	go func() { _, _ = Submit(cfg, "secret", nil, "", true, string(encoded), handle); close(done) }()
+	go func() { _, _ = Submit(cfg, "secret", nil, "", true, false, string(encoded), handle); close(done) }()
 	select {
 	case <-accepted:
 	case <-time.After(2 * time.Second):
@@ -473,7 +477,10 @@ func TestSubmitCancellationInterruptsAuthentication(t *testing.T) {
 	handle := NewCancelHandle()
 	message, _ := json.Marshal(outgoingFixture())
 	done := make(chan string, 1)
-	go func() { result, _ := Submit(cfg, "secret", nil, "", true, string(message), handle); done <- result }()
+	go func() {
+		result, _ := Submit(cfg, "secret", nil, "", true, false, string(message), handle)
+		done <- result
+	}()
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
@@ -499,7 +506,10 @@ func TestSubmitCancellationDuringQuitPreservesAcceptedDelivery(t *testing.T) {
 	handle := NewCancelHandle()
 	message, _ := json.Marshal(outgoingFixture())
 	done := make(chan string, 1)
-	go func() { result, _ := Submit(cfg, "secret", nil, "", true, string(message), handle); done <- result }()
+	go func() {
+		result, _ := Submit(cfg, "secret", nil, "", true, false, string(message), handle)
+		done <- result
+	}()
 	select {
 	case <-entered:
 	case <-time.After(3 * time.Second):
@@ -533,22 +543,22 @@ func TestSubmitRejectsInvalidArgumentsBeforeDial(t *testing.T) {
 		message := outgoingFixture()
 		mutation(&message)
 		data, _ := json.Marshal(message)
-		if _, err := Submit(valid, "secret", nil, "", true, string(data), nil); err == nil {
+		if _, err := Submit(valid, "secret", nil, "", true, false, string(data), nil); err == nil {
 			t.Fatal("invalid outgoing message passed validation")
 		}
 	}
 	data, _ := json.Marshal(outgoingFixture())
 	for _, cfg := range []*ConnectConfig{nil, {Host: "localhost", Port: 465, Username: "sender@example.test", TLSMode: "none"}, {Host: "localhost\nInjected", Port: 465, Username: "sender@example.test", TLSMode: "implicit"}} {
-		if _, err := Submit(cfg, "secret", nil, "", true, string(data), nil); err == nil {
+		if _, err := Submit(cfg, "secret", nil, "", true, false, string(data), nil); err == nil {
 			t.Fatal("invalid account passed validation")
 		}
 	}
 	copy := *valid
 	copy.RootCAPEM = "not PEM"
-	if _, err := Submit(&copy, "secret", nil, "", true, string(data), nil); err == nil {
+	if _, err := Submit(&copy, "secret", nil, "", true, false, string(data), nil); err == nil {
 		t.Fatal("invalid trust root passed validation")
 	}
-	if _, err := Submit(valid, "secret", valid, "", false, string(data), nil); err == nil {
+	if _, err := Submit(valid, "secret", valid, "", false, false, string(data), nil); err == nil {
 		t.Fatal("missing IMAP credential passed validation")
 	}
 }
@@ -615,7 +625,7 @@ func TestSubmitRejectsUnusableAttachmentsBeforeDial(t *testing.T) {
 		message := outgoingFixture()
 		message.Attachments = attachments
 		data, _ := json.Marshal(message)
-		if _, err := Submit(valid, "secret", nil, "", true, string(data), nil); err == nil {
+		if _, err := Submit(valid, "secret", nil, "", true, false, string(data), nil); err == nil {
 			t.Fatalf("%s passed validation", name)
 		}
 	}

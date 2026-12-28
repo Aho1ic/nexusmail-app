@@ -6,7 +6,8 @@ info:
     The official AI relay (cmd/ai). A signed-in official account uses its daily allowance (free 3, Pro 15, shared by
     every AI feature its plan includes) for one feature request at a time. The relay forwards the text to an upstream
     model and stores and logs none of it; the allowance is the control plane's. An upstream failure gives the unit
-    back. Every response carries `Cache-Control: no-store` and a relay-made `X-Request-Id`.
+    back, but only five times a day when a model had taken the request; hanging up once a model has been asked does not
+    give it back. Every response carries `Cache-Control: no-store` and a relay-made `X-Request-Id`.
 servers:
   - url: /api/ai
 security:
@@ -54,7 +55,10 @@ paths:
         One request is one message and one unit of the allowance. The pieces are the text between the message's tags
         (and its subject), in reading order; the answer is aligned with them, an empty string where a piece could not
         be translated (the app keeps the original). Nothing is charged for a request refused before it reaches a model,
-        or for one no model could answer.
+        or for one every model turned away. A request that a model took and that still failed is paid for: the first five
+        of an account's day are not charged, and each one after them uses a unit. A client that closes the connection
+        once a model has been asked is charged: the call is paid for whether or not somebody waits for the answer. The
+        relay may finish that call for up to 30 seconds, and it counts as one of the account's two at once until then.
       parameters:
         - $ref: '#/components/parameters/Storefront'
       requestBody:
@@ -105,8 +109,9 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '429':
           description: >-
-            `quota_exceeded` (with `details.quota`, whose `reset_at_ms` says when the allowance comes back) or
-            `rate_limited` (with `Retry-After`; ten requests a minute and two at once per account).
+            `quota_exceeded` (the allowance is used up, by answers or by failures past the day's five; with
+            `details.quota`, whose `reset_at_ms` says when it comes back) or `rate_limited` (with `Retry-After`; ten
+            requests a minute and two at once per account).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -116,7 +121,9 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
         '503':
-          description: '`upstream_exhausted` (no model can answer; not charged), `busy` or `service_unavailable`.'
+          description: >-
+            `upstream_exhausted` (no model can answer; not charged, except past the five free failures of a day), `busy`
+            or `service_unavailable`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
@@ -155,7 +162,9 @@ components:
       required: [day, used, limit, reset_at_ms, features]
       properties:
         day: { type: string, description: 'The UTC+8 day, YYYY-MM-DD.' }
-        used: { type: integer }
+        used:
+          type: integer
+          description: Answers, requests under way or abandoned, and the failures past the day's five free ones.
         limit: { type: integer }
         reset_at_ms: { type: integer, format: int64, description: When the next day starts, UTC Unix milliseconds. }
         features:

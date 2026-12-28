@@ -725,3 +725,32 @@ func attachmentPartHeader(t *testing.T, composed []byte) textproto.MIMEHeader {
 		}
 	}
 }
+
+func TestWithBccAddsTheHeaderOnlyForAHeaderReadingSubmission(t *testing.T) {
+	raw, err := Compose(Outgoing{
+		MessageID: "<id@example.test>", From: mail.Address{Address: "me@example.test"},
+		To: []mail.Address{{Address: "to@example.test"}}, BCC: []mail.Address{{Name: "秘密", Address: "hidden@example.test"}},
+		Subject: "s", BodyText: "body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(bytes.ToLower(raw), []byte("bcc:")) {
+		t.Fatal("the delivery copy must not carry Bcc")
+	}
+	if got := WithBcc(raw, nil); !bytes.Equal(got, raw) {
+		t.Fatal("no Bcc addresses must leave the message unchanged")
+	}
+	withBcc := WithBcc(raw, []mail.Address{{Name: "秘密", Address: "hidden@example.test"}})
+	if !bytes.HasSuffix(withBcc, raw) {
+		t.Fatal("the rest of the message must be the same bytes")
+	}
+	message := parseComposed(t, withBcc)
+	list, err := message.Header.AddressList("Bcc")
+	if err != nil || len(list) != 1 || list[0].Address != "hidden@example.test" || list[0].Name != "秘密" {
+		t.Fatalf("Bcc header = %v, %v", list, err)
+	}
+	if message.Header.Get("Message-ID") != "<id@example.test>" {
+		t.Fatal("Message-ID changed")
+	}
+}
