@@ -595,6 +595,10 @@ public protocol MailEngineSession: Sendable {
     /// is none. The mailbox's UIDVALIDITY must still be `uidvalidity`. A session that cannot look one up refuses with
     /// `capabilityNotAllowed`.
     func find(folder: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO]
+    /// The headers of the mail received since `sinceMs` that is not among `cached`, in a mailbox whose UIDVALIDITY must still be
+    /// `uidvalidity`: for a session that lists by date and gives its own numbers, where no question by number finds a message
+    /// this device has not seen. nil from any other, which is asked by UID (`fetchBatch`).
+    func missingHeaders(folder: String, uidvalidity: UInt32, sinceMs: Int64, cached: Set<UInt32>) async throws -> [MessageHeaderDTO]?
     /// The newest `limit` headers of mail starred on the server (IMAP SEARCH FLAGGED), in a mailbox whose UIDVALIDITY
     /// must still be `uidvalidity`.
     func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO]
@@ -640,6 +644,7 @@ extension MailEngineSession {
     public var pollSeconds: Int? { nil }
     public func changedSinceLastCheck(folder: String) async -> Bool? { nil }
     public func compareCache(folder: String, uidvalidity: UInt32, with cached: CachedMessagesDTO) async throws -> CacheDifferencesDTO? { nil }
+    public func missingHeaders(folder: String, uidvalidity: UInt32, sinceMs: Int64, cached: Set<UInt32>) async throws -> [MessageHeaderDTO]? { nil }
     public func folderState(name: String) async throws -> FolderStateDTO {
         let selected = try await selectFolder(name: name)
         return FolderStateDTO(uidvalidity: selected.uidvalidity, uidnext: selected.uidnext, messages: nil)

@@ -13,7 +13,7 @@ struct POP3SharedStateTests {
         let mail: POP3MailSession
     }
 
-    private func device(_ server: FakePOP3, clock: TestClock, keepOnServer: Bool = false) throws -> Device {
+    private func device(_ server: FakePOP3, clock: TestClock, keepOnServer: Bool = false, expires: Bool = true) throws -> Device {
         let db = try SQLiteDatabase(path: ":memory:")
         try MigrationRunner.apply(db: db)
         let profile = ProfileID(), account = AccountID()
@@ -22,7 +22,7 @@ struct POP3SharedStateTests {
                                 bindings: [account.rawValue, profile.rawValue])
         let raw = FileManager.default.temporaryDirectory.appendingPathComponent("pop3-shared-\(UUID().uuidString)", isDirectory: true)
         let mail = POP3MailSession(db: db, accountID: account.rawValue, connector: server, rawDirectory: raw,
-                                   keepOnServer: keepOnServer, now: { clock.now })
+                                   keepOnServer: keepOnServer, expires: expires, now: { clock.now })
         return Device(db: db, account: account.rawValue, raw: raw, mail: mail)
     }
 
@@ -141,6 +141,33 @@ struct POP3SharedStateTests {
         #expect(server.messages.count == 1)
     }
 
+    /// F-03: a device that was away for a month empties its trash of what the person put back on the other meanwhile. What they
+    /// did last stands there; and one that has not heard the others yet empties nothing.
+    @Test(arguments: ["Trash", "Junk"]) func whatWasPutBackElsewhereOutlivesTheMonth(folder: String) async throws {
+        let server = FakePOP3(), clock = TestClock()
+        server.add("a", body: "wanted")
+        let phone = try device(server, clock: clock, keepOnServer: true), mac = try device(server, clock: clock, keepOnServer: true)
+        let waiting = try device(server, clock: clock, keepOnServer: true, expires: false)
+        let validity = try await phone.mail.folderState(name: "INBOX").uidvalidity, macValidity = try await mac.mail.folderState(name: "INBOX").uidvalidity
+        _ = try await waiting.mail.folderState(name: "INBOX")
+        try await phone.mail.moveMessages(folder: "INBOX", uidvalidity: validity, uids: [try await uid(phone, "Subject a")], to: folder)
+        for other in [mac, waiting] { #expect(try apply([export(phone, "phone", clock)], to: other, clock, keepOnServer: true)) }
+        clock.advance(86_400)
+        try await mac.mail.moveMessages(folder: folder, uidvalidity: macValidity, uids: [try await uid(mac, "Subject a", in: folder)], to: "INBOX")
+
+        clock.advance(31 * 86_400)
+        for device in [phone, waiting] { _ = try await device.mail.folderState(name: "INBOX") }
+        #expect(try await phone.mail.latestHeaders(folder: folder, limit: 5).isEmpty)
+        #expect(try await waiting.mail.latestHeaders(folder: folder, limit: 5).count == 1)
+        #expect(try !apply([export(phone, "phone", clock)], to: mac, clock, keepOnServer: true))
+        #expect(try apply([export(phone, "phone", clock), export(mac, "mac", clock)], to: waiting, clock, keepOnServer: true))
+        for device in [mac, waiting] {
+            #expect(try await device.mail.latestHeaders(folder: "INBOX", limit: 5).map(\.subject) == ["Subject a"])
+        }
+        // One nobody put back goes everywhere, each by its own calendar.
+        #expect(try export(phone, "phone", clock).messages.values.first?.f?.v == "D")
+    }
+
     @Test func keepingMailOnTheServerSendsNoDeleteForAnotherDevicesTrash() async throws {
         let server = FakePOP3(), clock = TestClock()
         server.add("a")
@@ -174,7 +201,7 @@ struct POP3SharedStateTests {
         try FileManager.default.createDirectory(at: phone.raw, withIntermediateDirectories: true)
         let copy = phone.raw.appendingPathComponent(".sent-1.eml")
         try Data("From: me@example.test\r\nSubject: Out\r\nMessage-ID: <out1@example.test>\r\n\r\nx\r\n".utf8).write(to: copy)
-        try POP3MailSession.fileSent(db: phone.db, accountID: phone.account, copy: copy, rawDirectory: phone.raw, now: clock.now)
+        try POP3MailSession.fileSent(db: phone.db, accountID: phone.account, copy: copy, rawDirectory: phone.raw, comesBack: true, now: clock.now)
         server.messages.append(.init(uidl: "bcc", raw: "From: me@example.test\r\nSubject: Out\r\nMessage-ID: <out1@example.test>\r\n\r\nx\r\n"))
         clock.advance(60)
         #expect(try await mac.mail.latestHeaders(folder: "INBOX", limit: 10).count == 2)

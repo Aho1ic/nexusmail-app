@@ -265,7 +265,8 @@ func (s *Supervisor) storeRemoteDraft(ctx context.Context, mailbox domain.Mailbo
 		}
 		parsed = value
 	}
-	rfcID := strings.TrimSpace(fetched.Envelope.MessageID)
+	// Drafts written here are stored with the brackets, and the envelope gives the id without them.
+	rfcID := mailparser.BracketID(fetched.Envelope.MessageID)
 	if rfcID == "" {
 		rfcID = fmt.Sprintf("<remote-%d-%d-%d-%d@nexusmail.local>", mailbox.AccountID, mailbox.ID, mailbox.UIDValidity, fetched.UID)
 	}

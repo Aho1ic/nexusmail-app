@@ -78,17 +78,25 @@ type submissionResult struct {
 	MessageID         string `json:"messageId"`
 	SentArchiveFailed bool   `json:"sentArchiveFailed"`
 	Stage             string `json:"stage"`
-	SMTPCode          int    `json:"smtpCode"`
+	// SMTPCode is the SMTP reply code; for the gmail-api stages it is the HTTP status.
+	SMTPCode int `json:"smtpCode"`
+	// Via is "gmail-api" when the message went, or was tried, through the Gmail API instead of SMTP.
+	Via string `json:"via"`
 }
 
 // Submit performs one SMTP submission and, when required, appends the exact
 // accepted MIME document to a Sent mailbox returned by IMAP LIST. Credentials
 // remain separate from JSON and are retained only for the duration of this call.
 //
+// With gmailAPIFallback, a Gmail account signed in with Google whose SMTP
+// connection never opened (stage connect: no SMTP command reached the server)
+// sends the same message through the Gmail API over HTTPS instead, which also
+// files it in Sent. No other SMTP failure falls back.
+//
 // Only invalid arguments return an error. Once network work begins the JSON
 // verdict is authoritative, including cancellation: discarding an "unknown" or
 // "sent" result would let the caller accidentally send the message twice.
-func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectConfig, imapSecret string, serverSavesSent bool, messageJSON string, handle *CancelHandle) (string, error) {
+func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectConfig, imapSecret string, serverSavesSent bool, gmailAPIFallback bool, messageJSON string, handle *CancelHandle) (string, error) {
 	if err := validateSubmissionConfig(smtpConfig, smtpSecret); err != nil {
 		return "", err
 	}
@@ -108,7 +116,7 @@ func Submit(smtpConfig *ConnectConfig, smtpSecret string, imapConfig *ConnectCon
 			return ""
 		}
 	}
-	return submit(smtpConfig, smtpSecret, messageJSON, "", keep, handle)
+	return submit(smtpConfig, smtpSecret, messageJSON, "", gmailAPIFallback, keep, handle)
 }
 
 // SubmitSavingCopy sends as Submit does, for a mailbox whose server keeps no Sent mailbox (one read over POP3): in
@@ -136,12 +144,12 @@ func SubmitSavingCopy(smtpConfig *ConnectConfig, smtpSecret string, messageJSON 
 		}
 		return ""
 	}
-	return submit(smtpConfig, smtpSecret, messageJSON, bccSelf, keep, handle)
+	return submit(smtpConfig, smtpSecret, messageJSON, bccSelf, false, keep, handle)
 }
 
 // submit composes and sends one message. extraRecipient is added to the envelope (once) and to no header; keep, when
-// set, files the accepted document and names the stage that failed, or "".
-func submit(smtpConfig *ConnectConfig, smtpSecret string, messageJSON string, extraRecipient string, keep func(context.Context, []byte) string, handle *CancelHandle) (string, error) {
+// set, files the accepted document and names the stage that failed, or "". gmailAPIFallback is as Submit says.
+func submit(smtpConfig *ConnectConfig, smtpSecret string, messageJSON string, extraRecipient string, gmailAPIFallback bool, keep func(context.Context, []byte) string, handle *CancelHandle) (string, error) {
 	if len(messageJSON) > maxSubmissionJSONBytes {
 		return "", newError(CodeTooLarge, "message is too large")
 	}
@@ -189,10 +197,15 @@ func submit(smtpConfig *ConnectConfig, smtpSecret string, messageJSON string, ex
 		Host: smtpConfig.Host, Port: smtpConfig.Port, TLSMode: smtpConfig.TLSMode, Username: smtpConfig.Username,
 		AuthType: smtpConfig.AuthType, XOAUTH2TwoStep: smtpConfig.TwoStepXOAUTH2,
 	}, submissionCredential(smtpConfig, smtpSecret), from, recipients, int64(len(mime)), bytes.NewReader(mime))
-	if err != nil {
+	var delivery *smtpclient.DeliveryError
+	if err != nil && errors.As(err, &delivery) && delivery.Stage == "connect" && delivery.Code == 0 &&
+		gmailFallbackAllowed(gmailAPIFallback, smtpConfig) && ctx.Err() == nil {
+		// Nothing reached the SMTP server, so this cannot send the message twice. Gmail files it in Sent itself.
+		result = sendViaGmailAPI(ctx, smtpSecret, mail.WithBcc(mime, blindCopies(message)))
+		result.MessageID = message.MessageID
+	} else if err != nil {
 		result.Outcome = "retryable"
-		var delivery *smtpclient.DeliveryError
-		if errors.As(err, &delivery) {
+		if delivery != nil {
 			result.Stage, result.SMTPCode = delivery.Stage, delivery.Code
 			switch {
 			case delivery.Unknown:
@@ -209,6 +222,20 @@ func submit(smtpConfig *ConnectConfig, smtpSecret string, messageJSON string, ex
 	}
 	encoded, _ := json.Marshal(result)
 	return string(encoded), nil
+}
+
+// blindCopies are the Bcc addresses of a message that composeSubmission took: the document leaves them out, because SMTP
+// carries them only in the envelope.
+func blindCopies(message outgoingSubmission) []stdmail.Address {
+	addresses, err := stdmail.ParseAddressList(message.BCC)
+	if err != nil {
+		return nil // there are none
+	}
+	result := make([]stdmail.Address, 0, len(addresses))
+	for _, address := range addresses {
+		result = append(result, *address)
+	}
+	return result
 }
 
 // writePrivateFile writes data to path whole or not at all, readable by this user only.

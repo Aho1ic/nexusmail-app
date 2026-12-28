@@ -454,12 +454,19 @@ struct SyncNotificationSnapshotTests {
         #expect(try row(1)["header_message_id"] as? String == "<a@example.test>" && row(1)["in_reply_to"] as? String == "<sent@nexusmail.local>")
         #expect(try row(2)["to_me"] as? Int64 == 0)
         #expect(try row(3)["is_bulk"] as? Int64 == 1 && row(3)["to_me"] as? Int64 == 1)
+        // Of whom it names, the first so many were written to directly.
+        #expect(try row(1)["to_count"] as? Int64 == 1 && row(2)["to_count"] as? Int64 == 1 && row(2)["recipients"] as? String == ",team@example.test,me@example.test,")
+        #expect(SyncCoordinator.directRecipients(MessageHeaderDTO(
+            uid: 9, from: "a@example.test", subject: "", dateMs: 1, to: ["one@example.test", "One@example.test ", "two@example.test"], cc: ["three@example.test"]
+        )) == 2)
+        // Cached before that was kept: it is filled in when its header is read again.
+        try db.executeStatement(sql: "UPDATE messages SET to_count = 0 WHERE uid = 1;")
 
         // A sync that does not know the address keeps the mark; \Answered set here stays set.
         try db.executeStatement(sql: "UPDATE messages SET is_answered = 1 WHERE uid = 2;")
         let unknowing = SyncCoordinator(db: db, profileId: profile, accountId: account, session: session)
         _ = try await unknowing.syncFolder(folderName: "INBOX")
-        #expect(try row(1)["to_me"] as? Int64 == 1)
+        #expect(try row(1)["to_me"] as? Int64 == 1 && row(1)["to_count"] as? Int64 == 1)
         #expect(try row(2)["is_answered"] as? Int64 == 1)
     }
 
@@ -502,7 +509,7 @@ struct SyncNotificationSnapshotTests {
         }
         let new = try #require(db.query(sql: "SELECT id FROM messages;").first?["id"] as? String)
         #expect(new != old)
-        try MailReminderLinks.link(db: db)
+        try MailReminderLinks.link(db: db) { _, copies in copies.indices.first }
         #expect(try db.query(sql: "SELECT message_id FROM mail_snoozes;").first?["message_id"] as? String == new)
         #expect(try db.query(sql: "SELECT message_id FROM mail_todos;").first?["message_id"] as? String == new)
         #expect(try db.query(sql: "SELECT id FROM mail_snoozes_waiting;").isEmpty)

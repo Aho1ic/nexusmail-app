@@ -25,6 +25,9 @@ type pop3Stub struct {
 	// block holds the commands named here until their channel is closed, to test cancellation.
 	block   map[string]chan struct{}
 	passErr string
+	// refuse answers a command with an error, by its whole line ("TOP 2 0").
+	refuse map[string]string
+	noCAPA bool
 
 	mu       sync.Mutex
 	commands []string
@@ -99,10 +102,18 @@ func (p *pop3Stub) session(conn net.Conn) {
 		if wait, ok := p.block[verb]; ok {
 			<-wait
 		}
+		if reply, ok := p.refuse[line]; ok {
+			write(reply)
+			continue
+		}
 		number, _ := strconv.Atoi(strings.Fields(arg + " x")[0])
 		exists := number >= 1 && number <= len(p.messages) && !deleted[number]
 		switch verb {
 		case "CAPA":
+			if p.noCAPA {
+				write("-ERR unknown command")
+				continue
+			}
 			write("+OK", "USER", "UIDL", "TOP", "LOGIN-DELAY 300", "EXPIRE NEVER", ".")
 		case "USER":
 			user = arg
@@ -339,6 +350,59 @@ func TestPOP3HeadersFallBackToTheReceivedDate(t *testing.T) {
 		if infos[i].DateMs != want {
 			t.Errorf("message %d: DateMs = %d, want %d", i+1, infos[i].DateMs, want)
 		}
+	}
+}
+
+// One message the server will not give, or not delete, stands in the way of no other.
+func TestPOP3RefusedMessageStandsAlone(t *testing.T) {
+	for _, noCAPA := range []bool{false, true} {
+		config, stub := startPOP3Stub(t, func(stub *pop3Stub) {
+			stub.noCAPA = noCAPA
+			stub.refuse = map[string]string{
+				"TOP 2 0": "-ERR message is damaged", "RETR 2": "-ERR message is damaged", "DELE 1": "-ERR [SYS/PERM] read-only", "DELE 2": "-ERR [SYS/TEMP] later",
+			}
+		})
+		session, err := DialPOP3(config, stub.password, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := session.HeadersJSON(`[{"n":1,"uidl":"u-1","uid":11},{"n":2,"uidl":"u-2","uid":12,"size":7},{"n":3,"uidl":"u-3","uid":13}]`, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var infos []MessageInfo
+		if err := json.Unmarshal([]byte(raw), &infos); err != nil || len(infos) != 3 {
+			t.Fatalf("headers = %s, %v", raw, err)
+		}
+		if refused := infos[1]; refused.UID != 12 || refused.SizeBytes != 7 || refused.Subject+refused.From+refused.MessageID != "" || infos[2].Subject != "third" {
+			t.Fatalf("headers = %+v", infos)
+		}
+		if _, err := session.RetrieveToFile(2, "u-2", filepath.Join(t.TempDir(), "x.eml"), nil); bridgeCode(err) != CodeRefused {
+			t.Fatalf("retrieve = %v", err)
+		}
+		raw, err = session.DeleteJSON(`[{"n":1,"uidl":"u-1"},{"n":2,"uidl":"u-2"},{"n":3,"uidl":"u-3"}]`, nil)
+		if err != nil || raw != `{"marked":["u-3"],"missing":[]}` {
+			t.Fatalf("delete = %s, %v", raw, err)
+		}
+		if err := session.Quit(nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A server without CAPA that refuses the first TOP may not have the command at all.
+func TestPOP3WithoutTopIsUnsupported(t *testing.T) {
+	config, stub := startPOP3Stub(t, func(stub *pop3Stub) {
+		stub.noCAPA = true
+		stub.refuse = map[string]string{"TOP 1 0": "-ERR unknown command"}
+	})
+	session, err := DialPOP3(config, stub.password, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if _, err := session.HeadersJSON(`[{"n":1,"uidl":"u-1","uid":11}]`, nil); bridgeCode(err) != CodeUnsupported {
+		t.Fatalf("headers = %v", err)
 	}
 }
 

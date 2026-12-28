@@ -404,9 +404,29 @@ func TestUntrustedCertificateIsRefused(t *testing.T) {
 	}
 }
 
-func TestAuthPlainWhenAdvertised(t *testing.T) {
+// netEase is what pop.yeah.net, pop.163.com and pop.126.com listed on 2026-12-28.
+var netEase = []string{"TOP", "USER", "PIPELINING", "UIDL", "LANG", "UTF8", "SASL PLAIN XOAUTH2", "STLS", "ID"}
+
+// A server that lists both is logged in to with USER/PASS: AUTH PLAIN may be there and refuse a password that is good.
+func TestUserPassGoesBeforeAuthPlain(t *testing.T) {
 	server := newFakeServer(t, true)
-	server.caps = append(server.caps, "SASL PLAIN LOGIN")
+	server.caps = netEase
+	server.handle = func(_ *serverState, command string) []string {
+		if strings.HasPrefix(command, "AUTH") {
+			return []string{"-ERR Unable to log on"}
+		}
+		return nil
+	}
+	dial(t, server)
+	commands := server.recorded()
+	if indexOf(commands, "PASS "+testPassword) < 0 || indexOf(commands, "AUTH PLAIN") >= 0 {
+		t.Fatalf("commands = %q", commands)
+	}
+}
+
+func TestAuthPlainWhereUserIsNotListed(t *testing.T) {
+	server := newFakeServer(t, true)
+	server.caps = []string{"UIDL", "TOP", "SASL PLAIN LOGIN"}
 	dial(t, server)
 	commands := server.recorded()
 	if indexOf(commands, "AUTH PLAIN") < 0 || indexOf(commands, "USER") >= 0 {
@@ -414,31 +434,46 @@ func TestAuthPlainWhenAdvertised(t *testing.T) {
 	}
 }
 
-func TestAuthPlainRefusedUpFrontFallsBackToUserPass(t *testing.T) {
-	server := newFakeServer(t, true)
-	server.caps = append(server.caps, "SASL PLAIN")
-	server.handle = func(_ *serverState, command string) []string {
-		if command == "AUTH PLAIN" {
-			return []string{"-ERR mechanism disabled"}
-		}
-		return nil
-	}
-	dial(t, server)
-	if indexOf(server.recorded(), "PASS "+testPassword) < 0 {
-		t.Fatalf("no USER/PASS after AUTH PLAIN was refused: %q", server.recorded())
+// What is refused before the password went out leaves the other way to be tried, whichever came first.
+func TestARefusalUpFrontLeavesTheOtherLogin(t *testing.T) {
+	for _, tc := range []struct {
+		refused string
+		caps    []string
+		then    string
+	}{
+		{"AUTH PLAIN", []string{"UIDL", "TOP", "SASL PLAIN"}, "PASS " + testPassword},
+		{"USER " + testUser, netEase, "AUTH PLAIN"},
+	} {
+		t.Run(tc.refused, func(t *testing.T) {
+			server := newFakeServer(t, true)
+			server.caps = tc.caps
+			server.handle = func(_ *serverState, command string) []string {
+				if command == tc.refused {
+					return []string{"-ERR disabled"}
+				}
+				return nil
+			}
+			dial(t, server)
+			if indexOf(server.recorded(), tc.then) < 0 {
+				t.Fatalf("no %s after %s was refused: %q", tc.then, tc.refused, server.recorded())
+			}
+		})
 	}
 }
 
-func TestAuthPlainRefusedPasswordDoesNotRetry(t *testing.T) {
-	server := newFakeServer(t, true)
-	server.caps = append(server.caps, "SASL PLAIN")
-	server.authErr = "-ERR [AUTH] wrong password for " + testUser
-	_, err := Dial(context.Background(), server.config(), testPassword, server.options())
-	if KindOf(err) != KindAuth {
-		t.Fatalf("err = %v, want auth", err)
-	}
-	if indexOf(server.recorded(), "USER") >= 0 {
-		t.Fatal("a refused password was tried a second time with USER/PASS")
+// A refused password is sent once, whichever way it went.
+func TestARefusedPasswordIsNotSentTwice(t *testing.T) {
+	for _, caps := range [][]string{netEase, {"UIDL", "TOP", "SASL PLAIN"}, {"USER", "UIDL", "TOP"}} {
+		server := newFakeServer(t, true)
+		server.caps = caps
+		server.authErr = "-ERR Unable to log on"
+		_, err := Dial(context.Background(), server.config(), testPassword, server.options())
+		if KindOf(err) != KindAuth {
+			t.Fatalf("%q: err = %v, want auth", caps, err)
+		}
+		if commands := server.recorded(); (indexOf(commands, "PASS "+testPassword) >= 0) == (indexOf(commands, "AUTH PLAIN") >= 0) {
+			t.Fatalf("%q: the password was not sent exactly once: %q", caps, commands)
+		}
 	}
 }
 
@@ -524,6 +559,19 @@ func TestUIDLsSendsOnlyUIDL(t *testing.T) {
 		if verb := strings.Fields(command)[0]; verb == "LIST" || verb == "TOP" || verb == "RETR" || verb == "DELE" {
 			t.Fatalf("UIDLs sent %s", verb)
 		}
+	}
+}
+
+// A header longer than wanted, or a server that sends the message with it, is cut; the session goes on.
+func TestTopKeepsTheFirstBytes(t *testing.T) {
+	server := newFakeServer(t, true)
+	session := dial(t, server)
+	header, err := session.Top(1, 0, 15)
+	if err != nil || string(header) != "Subject: one\r\n" {
+		t.Fatalf("top = %q, %v", header, err)
+	}
+	if err := session.Noop(); err != nil {
+		t.Fatalf("the session ended: %v", err)
 	}
 }
 

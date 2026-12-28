@@ -71,7 +71,7 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
         <SettingsSection icon={<Keyboard size={14} />} title="快捷键">
           <SettingsToggle label="启用单键快捷键" hint="关闭后下面的单键不再触发操作，可避免误触归档或删除。" checked={preferences.keyboardShortcuts} onChange={value => onChange({ keyboardShortcuts: value })} />
           <div className={`grid grid-cols-2 gap-2 text-xs ${preferences.keyboardShortcuts ? 'text-black/55' : 'text-black/25'}`}>
-            {[['J', '下一封'], ['K', '上一封'], ['C', '写邮件'], ['R', '回复'], ['A', '全部回复'], ['F', '转发'], ['E', '归档当前邮件'], ['#', '移到废纸篓'], ['U', '标为已读 / 未读'], ['S', '收藏 / 取消收藏']].map(([key, label]) => <div key={key} className="flex items-center gap-2 rounded-2xl bg-paper/70 px-3 py-2"><kbd>{key}</kbd>{label}</div>)}
+            {[['J', '下一封'], ['K', '上一封'], ['C', '写邮件'], ['R', '回复'], ['A', '全部回复'], ['F', '转发'], ['E', '归档当前邮件'], ['#', '移到废纸篓'], ['U', '标为已读 / 未读'], ['S', '收藏 / 取消收藏'], ['G', '切换到临时邮箱']].map(([key, label]) => <div key={key} className="flex items-center gap-2 rounded-2xl bg-paper/70 px-3 py-2"><kbd>{key}</kbd>{label}</div>)}
           </div>
         </SettingsSection>
 

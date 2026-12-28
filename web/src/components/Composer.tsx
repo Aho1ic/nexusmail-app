@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FileText, LoaderCircle, Paperclip, Send, TriangleAlert, X } from 'lucide-react'
-import { APIError, api } from '../lib/api'
+import { APIError, api, isAuthenticated } from '../lib/api'
 import { Dialog } from './shared'
-import { decodeAddressList, formatBytes, messageOf, splitEmails } from '../lib/format'
+import { decodeAddressList, formatBytes, isAddress, messageOf, splitEmails } from '../lib/format'
 import { bodyWith, composePrefill, type ComposeMode } from '../lib/compose'
+import { holdCompose, type FileItem, type HeldCompose } from '../lib/heldCompose'
 import type { Account, Attachment, Draft, DraftAttachment, DraftInput, Message } from '../types'
 
 type Props = {
@@ -11,35 +12,19 @@ type Props = {
   replyTo: Message | null
   // How replyTo is answered; a plain reply when absent.
   mode?: ComposeMode
-  // The original's attachments, re-attached to a forward.
+  // The files a forward takes along (forwardedFiles).
   sourceAttachments?: Attachment[]
   // account id (as string) -> signature text, kept in the browser's preferences.
   signatures?: Record<string, string>
   initialDraft: Draft | null
+  // What was on the composer when the session ended under it.
+  restored?: HeldCompose | null
   onClose: () => void
   onSent: () => void
 }
 
-// One file that goes with the mail, as the list under the subject shows it. Every file the server will send is
-// listed, including those stored with a draft opened again: the list used to show only a new forward's files, and
-// a reopened draft sent its earlier attachments unseen to whoever it was now addressed to (2026-12-18 R05). Each
-// file keeps its own state, so one that failed is not forgotten when the next one succeeds (R06).
-type FileItem = {
-  key: number
-  name: string
-  size?: number
-  // stored: already on the server with the draft; chosen: picked here; forward: copied from the original.
-  origin: 'stored' | 'chosen' | 'forward'
-  // pending: a forward's file waiting for the first save, which gives it a draft to go to.
-  state: 'pending' | 'uploading' | 'added' | 'failed'
-  id?: number
-  file?: File
-  source?: Attachment
-  // Removed while its upload ran: the stored copy is deleted when the upload answers.
-  removed?: boolean
-}
-
-export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments = [], signatures = {}, initialDraft, onClose, onSent }: Props) {
+export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments = [], signatures = {}, initialDraft: openedDraft, restored = null, onClose, onSent }: Props) {
+  const initialDraft = restored ? restored.draft : openedDraft
   const [draft, setDraft] = useState<Draft | null>(initialDraft)
   // A reply belongs to the account the original arrived on. Reading only initialDraft
   // left every reply on accounts[0], so a user with more than one mailbox answered
@@ -48,36 +33,36 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // only honoured while it still exists: a message stays open after its account is
   // deleted unless it was the selected one, and an id the option list no longer
   // carries would blank the picker while leaving send enabled.
-  const [accountID, setAccountID] = useState(initialDraft?.account_id
-    ?? (replyTo && accounts.some(account => account.id === replyTo.account_id) ? replyTo.account_id : accounts[0]?.id)
-    ?? 0)
+  const ownAccount = replyTo && accounts.some(account => account.id === replyTo.account_id) ? replyTo.account_id : accounts[0]?.id
+  const [accountID, setAccountID] = useState(restored?.accountID ?? initialDraft?.account_id ?? ownAccount ?? 0)
+  // Opened before the accounts were there: without this the picker shows the first of them while nothing can be saved.
+  useEffect(() => { if (!accountID && ownAccount) setAccountID(ownAccount) }, [accountID, ownAccount])
   // Computed once: the prefill is the starting text, not something that follows
   // later edits to the account picker.
   const [prefill] = useState(() => {
-    if (initialDraft || !replyTo) return null
+    if (restored || initialDraft || !replyTo) return null
     const own = accounts.map(account => account.email)
     return composePrefill(mode, replyTo, own, signatures[String(accountID)])
   })
-  const [to, setTo] = useState(initialDraft ? decodeAddressList(initialDraft.to).join(', ') : prefill?.to.join(', ') ?? '')
-  const [cc, setCC] = useState(initialDraft ? decodeAddressList(initialDraft.cc).join(', ') : prefill?.cc.join(', ') ?? '')
-  const [bcc, setBCC] = useState(initialDraft ? decodeAddressList(initialDraft.bcc).join(', ') : '')
-  const [subject, setSubject] = useState(initialDraft?.subject ?? prefill?.subject ?? '')
-  const [body, setBody] = useState(initialDraft?.body_text ?? prefill?.body ?? bodyWith(signatures[String(accountID)]))
-  const sourceMessageID = initialDraft ? undefined : prefill?.sourceMessageID
+  const [to, setTo] = useState(restored ? restored.to : initialDraft ? decodeAddressList(initialDraft.to).join(', ') : prefill?.to.join(', ') ?? '')
+  const [cc, setCC] = useState(restored ? restored.cc : initialDraft ? decodeAddressList(initialDraft.cc).join(', ') : prefill?.cc.join(', ') ?? '')
+  const [bcc, setBCC] = useState(restored ? restored.bcc : initialDraft ? decodeAddressList(initialDraft.bcc).join(', ') : '')
+  const [subject, setSubject] = useState(restored?.subject ?? initialDraft?.subject ?? prefill?.subject ?? '')
+  const [body, setBody] = useState(restored?.body ?? initialDraft?.body_text ?? prefill?.body ?? bodyWith(signatures[String(accountID)]))
+  const sourceMessageID = restored ? restored.sourceMessageID : initialDraft ? undefined : prefill?.sourceMessageID
   // A fresh compose opens with the signature already in the body. That text is not
   // the user's work, so it must not count as content: an untouched composer still
   // saves nothing.
-  const blankBody = useRef(initialDraft || prefill ? '' : bodyWith(signatures[String(accountID)]).trim())
+  const blankBody = useRef(restored || initialDraft || prefill ? '' : bodyWith(signatures[String(accountID)]).trim())
   // A forward carries the original's files. They are copied into the draft by the
-  // first save, the moment a draft exists to hold them; inline parts are left out,
-  // because the forwarded body is plain text with nowhere to show them.
-  const forwarded = useMemo(() => (mode === 'forward' && replyTo && !initialDraft ? sourceAttachments.filter(item => !item.content_id) : []), [mode, replyTo, initialDraft, sourceAttachments])
-  const nextKey = useRef(0)
+  // first save, the moment a draft exists to hold them.
+  const forwarded = useMemo(() => (mode === 'forward' && replyTo && !initialDraft ? sourceAttachments : []), [mode, replyTo, initialDraft, sourceAttachments])
+  const nextKey = useRef(Math.max(0, ...(restored?.files.map(item => item.key) ?? [])))
   const newKey = () => ++nextKey.current
   // The list is mirrored in a ref: send reads what the uploads have settled, not what the last render held.
   const filesRef = useRef<FileItem[]>([])
   const [files, setFiles] = useState<FileItem[]>(() => {
-    filesRef.current = forwarded.map(source => ({ key: newKey(), name: source.filename, size: source.size_bytes, origin: 'forward', state: 'pending', source }))
+    filesRef.current = restored ? restored.files : forwarded.map(source => ({ key: newKey(), name: source.filename, size: source.size_bytes, origin: 'forward', state: 'pending', source }))
     return filesRef.current
   })
   const putFiles = useCallback((next: FileItem[]) => { filesRef.current = next; setFiles(next) }, [])
@@ -93,14 +78,18 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // by the worker claiming the draft without the file (2026-12-01 R13).
   const uploads = useRef(new Set<Promise<void>>())
   const [uploading, setUploading] = useState(0)
-  const [status, setStatus] = useState('尚未保存')
+  const [status, setStatus] = useState(restored ? '登录过期时这封信还没有存好或发出，已为你留着' : '尚未保存')
+  // Why the text could not be stored when the person closed the window: the window stays and asks.
+  const [unstored, setUnstored] = useState<string | null>(null)
+  // Counts the saves that failed for a reason that may pass, each of which is tried again.
+  const [failures, setFailures] = useState(0)
   const timer = useRef<number | undefined>(undefined)
-  // True from a user edit until the save that carries it starts. Closing the
-  // composer unmounts it with the autosave timer still pending, so the unmount
-  // flushes such an edit instead of discarding what was typed in the last two
-  // seconds. Set only by edits: a reply's prefilled fields are not the user's work,
+  const retryTimer = useRef<number | undefined>(undefined)
+  // Set by the first edit of the user's: a reply's prefilled fields are not their work,
   // and closing an untouched reply must not park a draft.
-  const unsaved = useRef(false)
+  const touched = useRef(Boolean(restored))
+  // The input the server last said it has.
+  const storedInput = useRef<DraftInput | null>(null)
   // The draft is mirrored in a ref because three callers persist it — the autosave
   // timer, send and attach — and each has to see what the others already created.
   // Reading the state variable instead captured whatever value existed when the
@@ -114,6 +103,13 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   const saving = useRef<Promise<unknown>>(Promise.resolve())
   const input: DraftInput = useMemo(() => ({ account_id: accountID, ...(sourceMessageID ? { source_message_id: sourceMessageID } : {}), to: splitEmails(to), cc: splitEmails(cc), bcc: splitEmails(bcc), subject, body_text: body }), [accountID, sourceMessageID, to, cc, bcc, subject, body])
   latest.current = input
+  // From an edit until the server has answered for it, not until the save starts: a save under way may still fail, and
+  // whoever closes the window meanwhile would lose what was typed.
+  const unsaved = useCallback(() => touched.current && storedInput.current !== latest.current, [])
+  const shown = useRef<Omit<HeldCompose, 'draft' | 'files'> | null>(null)
+  shown.current = { accountID, to, cc, bcc, subject, body, replyTo, mode, sourceMessageID }
+  // Left out of the stored draft (storable), and said so.
+  const unfinished = [...input.to, ...input.cc, ...input.bcc].filter(value => !isAddress(value))
 
   // Four paths adopt a stored draft — create, update, the conflict re-read and the
   // retry after it — and each has to move the ref and the state together. The ref is
@@ -162,17 +158,31 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     if (failed.length) setStatus(`未能转发附件：${failed.join('、')}`)
   }, [copyOne])
 
+  // listStored makes the list say what the server has with the draft, which is what it sends, and returns what that
+  // changed: another window can have added a file to the same draft, or taken one away.
+  const listStored = useCallback((stored: DraftAttachment[]) => {
+    const known = new Set(filesRef.current.filter(item => item.state === 'added').map(item => item.id))
+    const there = new Set(stored.map(item => item.id))
+    const added = stored.filter(item => !known.has(item.id))
+    const gone = filesRef.current.filter(item => item.state === 'added' && !there.has(item.id!))
+    if (added.length || gone.length) {
+      putFiles([
+        ...added.map((item): FileItem => ({ key: newKey(), name: item.filename, size: item.size_bytes, origin: 'stored', state: 'added', id: item.id })),
+        ...filesRef.current.filter(item => !gone.includes(item)),
+      ])
+    }
+    return { added: added.map(item => item.filename), gone: gone.map(item => item.name) }
+  }, [putFiles])
+
   // A draft opened again lists what is stored with it: the server sends all of it.
   useEffect(() => {
     if (!initialDraft) return
     let live = true
     api.draft(initialDraft.id).then(detail => {
-      if (!live) return
-      const stored: FileItem[] = (detail?.attachments ?? []).map(item => ({ key: newKey(), name: item.filename, size: item.size_bytes, origin: 'stored', state: 'added', id: item.id }))
-      putFiles([...stored, ...filesRef.current])
+      if (live) listStored(detail?.attachments ?? [])
     }).catch(err => { if (live) setStatus(`附件列表读取失败：${messageOf(err)}`) })
     return () => { live = false }
-  }, [initialDraft, putFiles])
+  }, [initialDraft, listStored])
 
   // What keepAsNew had to say, until a send has stopped for it: an autosave may have found the draft gone long before.
   const replaced = useRef<string | null>(null)
@@ -181,7 +191,9 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // while it was open here. It throws all the same, so that a send stops: the mail may have gone out already. The old
   // draft's files went with it; those this page still has can be uploaded again.
   const keepAsNew = useCallback(async () => {
-    remember(await api.createDraft(latest.current!))
+    const value = latest.current!
+    remember(await api.createDraft(storable(value)))
+    storedInput.current = value
     const lost = filesRef.current.filter(item => item.state === 'added' && !item.file && !item.source)
     putFiles(filesRef.current.filter(item => !lost.includes(item)).map(item => item.state === 'added' ? { ...item, state: 'failed', id: undefined } : item))
     const again = lost.length ? `，附件需要重新添加：${lost.map(item => item.name).join('、')}` : ''
@@ -194,16 +206,18 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // moment the turn actually runs, after any earlier save has settled.
   const persist = useCallback(async () => {
     const run = saving.current.then(async () => {
-      const payload = latest.current!
+      let value = latest.current!
+      const payload = storable(value)
       const current = draftRef.current
+      const stored = (saved: Draft) => { storedInput.current = value; return remember(saved) }
       if (!current) {
         setCreating(true)
         let created: Draft
-        try { created = remember(await api.createDraft(payload)) } finally { setCreating(false) }
+        try { created = stored(await api.createDraft(payload)) } finally { setCreating(false) }
         await copyForwarded(created)
         return created
       }
-      try { return remember(await api.updateDraft(current.id, current.revision, payload)) }
+      try { return stored(await api.updateDraft(current.id, current.revision, payload)) }
       catch (err) {
         if (err instanceof APIError && err.status === 404) return keepAsNew()
         // A 409 means the revision we hold is not the server's. Replaying it can only
@@ -214,7 +228,8 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
         // draft, adopt the server's revision and try once more.
         if (!(err instanceof APIError) || err.status !== 409) throw err
         const fresh = remember((await api.draft(current.id)).draft)
-        try { return remember(await api.updateDraft(fresh.id, fresh.revision, latest.current!)) }
+        value = latest.current!
+        try { return stored(await api.updateDraft(fresh.id, fresh.revision, storable(value))) }
         catch (retryErr) {
           if (retryErr instanceof APIError && retryErr.status === 409) throw new Error('这封草稿已在别处更新，关闭后从「草稿与发件箱」重新打开即可继续编辑')
           throw retryErr
@@ -235,41 +250,88 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     // the composer neither deleted nor flushed it, so every abandoned compose left a
     // permanent empty draft locally and at the provider. attach() is unaffected: it
     // calls persist() directly and has a file to justify the draft.
-    if (isBlank(input, blankBody.current)) return
+    if (isBlank(storable(input), blankBody.current)) return
     // Only an edit is saved. Opening a draft that came from the provider used to save
     // it two seconds later, replacing the provider's copy (with its attachments and
     // formatting) by the text this client holds, though nothing was changed
     // (2026-12-01 R02). A reply's prefilled fields are not an edit either.
-    if (!unsaved.current) return
+    if (!unsaved()) return
     window.clearTimeout(timer.current)
     timer.current = window.setTimeout(async () => {
-      unsaved.current = false
+      if (!unsaved()) return
       try {
         setStatus('保存中…')
         const saved = await persist()
-        setStatus(replaced.current ?? (saved.remote_sync_state === 'synced' ? '已同步到远端' : '已保存，等待远端同步'))
-      } catch (err) { setStatus(messageOf(err)) }
+        setStatus(replaced.current ?? (unfinished.length ? `已保存，但不含没写完的收件人：${unfinished.join('、')}` : saved.remote_sync_state === 'synced' ? '已同步到远端' : '已保存，等待远端同步'))
+      } catch (err) {
+        // Closing asks, and a server that was out of reach is asked again.
+        setStatus(`没有保存：${messageOf(err)}`)
+        if (!(err instanceof APIError) || err.status >= 500) retryTimer.current = window.setTimeout(() => setFailures(count => count + 1), 10000)
+      }
     }, 2000)
-    return () => clearTimeout(timer.current)
-  }, [input, accountID, persist])
+    return () => { clearTimeout(timer.current); clearTimeout(retryTimer.current) }
+    // unfinished is of the same input.
+  }, [input, accountID, persist, failures, unsaved])
 
-  // Escape, the close button and the parent's own unmount all end here. The save is
-  // fire-and-forget: the component is going away, and persist() queues behind any
-  // save already in flight, so it updates that draft rather than creating another.
+  // Escape and the close button. The window goes once what was typed is stored; should that fail, it stays and asks. A
+  // send under way keeps it open: what comes of it could not be said any more, and one that failed would look sent.
+  const closing = useRef(false)
+  const [leaving, setLeaving] = useState(false)
+  // From the click on "发送" until it is known what came of it.
+  const sending = useRef(false)
+  // The window this composer was shown in may be another one's by the time an answer comes.
+  const alive = useRef(false)
+  useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  async function close() {
+    if (busy) { setStatus('正在发送，完成后会自动关闭'); return }
+    if (closing.current) { setUnstored('还在保存'); return }
+    const payload = storable(latest.current!)
+    if (!unsaved() || isBlank(payload, blankBody.current)) { onClose(); return }
+    if (!payload.account_id) { setUnstored('还没有可以保存草稿的邮箱账户'); return }
+    window.clearTimeout(timer.current)
+    window.clearTimeout(retryTimer.current)
+    closing.current = true
+    setLeaving(true)
+    setStatus('保存中…')
+    let failure: string | null = null
+    // Text that was stored as a draft of its own, the old one being gone, is stored.
+    try {
+      // A save under way may be the one that has it all.
+      await saving.current
+      if (unsaved()) await persist()
+    } catch (err) { if (messageOf(err) !== replaced.current) failure = messageOf(err) }
+    if (!alive.current) return
+    setLeaving(false)
+    if (failure !== null) {
+      setStatus(`没有保存：${failure}`)
+      setUnstored(failure)
+    } else if (closing.current) onClose()
+    else setStatus('已保存，等待远端同步')
+    closing.current = false
+  }
+
+  // The parent's own unmount ends here. The save is fire-and-forget: the component is
+  // going away, and persist() queues behind any save already in flight, so it updates
+  // that draft rather than creating another. Without a session nothing can be stored:
+  // the mail waits in this tab for the next sign-in, one whose send was cut off too.
   useEffect(() => () => {
-    if (!unsaved.current) return
-    unsaved.current = false
+    if (!unsaved() && !sending.current) return
     window.clearTimeout(timer.current)
     const payload = latest.current
-    // The same rule as the autosave: no account, or nothing to save.
-    if (!payload?.account_id || isBlank(payload, blankBody.current)) return
-    persist().catch(() => undefined)
-  }, [persist])
+    if (!payload || isBlank(storable(payload), blankBody.current)) return
+    if (!isAuthenticated()) { holdCompose({ ...shown.current!, draft: draftRef.current, files: filesRef.current }); return }
+    // The same rule as the autosave: no account, nothing to save.
+    if (!payload.account_id) return
+    void saving.current.then(() => (unsaved() ? persist() : undefined)).catch(() => undefined)
+  }, [persist, unsaved])
 
   // without is set when the person chose to send without the forwarded files that could not be copied.
   async function send(without = false) {
+    // The window is about to close: what came of the send could not be said.
+    if (closing.current) return
     setBusy(true)
     setMissing(null)
+    setUnstored(null)
     // A pending autosave would otherwise land after the send and revive the draft.
     window.clearTimeout(timer.current)
     if (replaced.current) {
@@ -278,7 +340,12 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       setBusy(false)
       return
     }
-    unsaved.current = false
+    if (unfinished.length) {
+      setStatus(`收件人没有写完整：${unfinished.join('、')}`)
+      setBusy(false)
+      return
+    }
+    sending.current = true
     try {
       // Every file chosen so far is on the server before the send is queued (R13).
       if (uploads.current.size) {
@@ -296,13 +363,30 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       if (lost.length && !without) {
         setMissing(lost)
         setBusy(false)
+        sending.current = false
         return
       }
-      await api.sendDraft(saved.id); onSent()
+      // What goes out is what this window shows. Another one open on the same draft can have changed it since, files and
+      // text; the revision that was looked at is the one that is sent.
+      const now = await api.draft(saved.id)
+      const { added, gone } = listStored(now.attachments ?? [])
+      remember(now.draft)
+      if (added.length || gone.length) {
+        const changes = [added.length ? `这封草稿还带有附件：${added.join('、')}` : '', gone.length ? `附件已在别处移除：${gone.join('、')}` : '']
+        throw new Error(`${changes.filter(Boolean).join('；')}。请核对后再点发送`)
+      }
+      if (!sameText(saved, now.draft)) throw new Error('这封草稿刚在别处改过。再点一次发送，会按这个窗口里的内容发出')
+      await api.sendDraft(saved.id, now.draft.revision)
+      sending.current = false
+      touched.current = false
+      if (alive.current) onSent()
     } catch (err) {
       // Said now, so the next click sends.
       if (messageOf(err) === replaced.current) replaced.current = null
-      setStatus(messageOf(err)); setBusy(false)
+      // Signed out: the mail has not gone, and waits with the rest for the next sign-in.
+      sending.current = err instanceof APIError && err.status === 401
+      const changed = err instanceof APIError && err.status === 409 && err.code === 'conflict'
+      setStatus(changed ? '这封草稿刚在别处改过，请核对后再点发送' : messageOf(err)); setBusy(false)
     }
   }
   // track counts a file operation as running, so send waits for it and the button shows it.
@@ -315,8 +399,8 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       setUploading(count => count - 1)
     }
   }
-  // Every user edit goes through here, which is what makes `unsaved` mean typed.
-  const edited = <T,>(set: (value: T) => void) => (value: T) => { unsaved.current = true; set(value) }
+  // Every user edit goes through here, which is what makes `touched` mean typed.
+  const edited = <T,>(set: (value: T) => void) => (value: T) => { touched.current = true; set(value) }
   async function upload(item: FileItem) {
     const file = item.file!
     try {
@@ -361,8 +445,8 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   }
   const shownFiles = files.filter(item => !item.removed)
   const blocked = failedChosen(shownFiles)
-  return <Dialog label="新邮件" onClose={onClose} className="flex h-[min(92vh,760px)] w-[min(94vw,760px)] flex-col overflow-hidden rounded-panel bg-white shadow-glass-high">
-    <header className="flex items-center justify-between border-b border-black/5 px-5 py-4"><div><h2 className="font-serif text-2xl">{initialDraft ? '编辑草稿' : !replyTo ? '新邮件' : mode === 'forward' ? '转发' : mode === 'replyAll' ? '全部回复' : '回复'}</h2><p className="text-[10px] text-black/35">{status}</p></div><button onClick={onClose} aria-label="关闭" className="icon-button"><X size={19} /></button></header>
+  return <Dialog label="新邮件" onClose={() => { void close() }} className="flex h-[min(92vh,760px)] w-[min(94vw,760px)] flex-col overflow-hidden rounded-panel bg-white shadow-glass-high">
+    <header className="flex items-center justify-between border-b border-black/5 px-5 py-4"><div><h2 className="font-serif text-2xl">{initialDraft ? '编辑草稿' : !replyTo ? '新邮件' : mode === 'forward' ? '转发' : mode === 'replyAll' ? '全部回复' : '回复'}</h2><p className="text-[10px] text-black/35">{status}</p></div><button onClick={() => { void close() }} aria-label="关闭" className="icon-button"><X size={19} /></button></header>
     <div className="flex-1 overflow-y-auto p-5">
       {readOnly && <p role="note" className="mb-3 rounded-card bg-amber-50 px-3 py-2 text-xs leading-5 text-amber-900">这封草稿来自邮箱服务商的草稿箱，带有附件或正文过大，网页版无法完整保存。请在原来的邮件客户端里编辑或发送；这里只能查看。</p>}
       <select value={accountID} disabled={Boolean(draft) || creating || readOnly} onChange={event => edited(setAccountID)(Number(event.target.value))} className="input mb-2 disabled:opacity-60">{accounts.map(account => <option key={account.id} value={account.id}>{account.display_name || account.email}</option>)}</select>
@@ -372,8 +456,9 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       {shownFiles.length > 0 && <FileList files={shownFiles} readOnly={readOnly} onRetry={item => { void retry(item) }} onRemove={item => { void remove(item) }} />}
       <textarea value={body} readOnly={readOnly} onChange={event => edited(setBody)(event.target.value)} className="mt-3 min-h-[320px] w-full resize-none rounded-card border border-black/5 bg-paper/50 p-4 text-sm leading-6 outline-none focus:ring-2 focus:ring-pine/20" placeholder="写点什么…" />
     </div>
+    {unstored && <div role="alertdialog" aria-label="内容没有保存" className="mx-5 mb-3 rounded-card border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900"><p>内容没有保存：{unstored}。现在关闭，写的内容就没有了。</p><div className="mt-2 flex justify-end gap-2"><button onClick={() => { closing.current = false; setLeaving(false); setUnstored(null) }} className="button-secondary">继续编辑</button><button onClick={() => { touched.current = false; onClose() }} className="button-secondary">放弃并关闭</button></div></div>}
     {missing && <div role="alertdialog" aria-label="附件没能带上" className="mx-5 mb-3 rounded-card border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900"><p>有 {missing.length} 个附件没能带上：{missing.join('、')}。要不带它发出吗？</p><div className="mt-2 flex justify-end gap-2"><button onClick={() => setMissing(null)} className="button-secondary">返回</button><button onClick={() => { void send(true) }} className="button-secondary">仍然发送</button></div></div>}
-    <footer className="flex items-center justify-between gap-3 border-t border-black/5 px-5 py-4"><label className={readOnly ? 'icon-button cursor-not-allowed opacity-40' : 'icon-button cursor-pointer'}><Paperclip size={18} /><input type="file" aria-label="添加附件" disabled={readOnly} className="hidden" onChange={event => attach(event.target.files?.[0])} /></label>{blocked.length > 0 && <p className="min-w-0 flex-1 truncate text-right text-xs text-red-700">先重试或移除{blocked.join('、')}</p>}<button disabled={busy || readOnly || uploading > 0 || blocked.length > 0 || !accountID || !to.trim()} onClick={() => { void send() }} className="button-primary">{busy || uploading > 0 ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
+    <footer className="flex items-center justify-between gap-3 border-t border-black/5 px-5 py-4"><label className={readOnly ? 'icon-button cursor-not-allowed opacity-40' : 'icon-button cursor-pointer'}><Paperclip size={18} /><input type="file" aria-label="添加附件" disabled={readOnly} className="hidden" onChange={event => attach(event.target.files?.[0])} /></label>{blocked.length > 0 && <p className="min-w-0 flex-1 truncate text-right text-xs text-red-700">先重试或移除{blocked.join('、')}</p>}<button disabled={busy || leaving || readOnly || uploading > 0 || blocked.length > 0 || !accountID || !to.trim()} onClick={() => { void send() }} className="button-primary">{busy || uploading > 0 ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
   </Dialog>
 }
 
@@ -400,6 +485,17 @@ function FileList({ files, readOnly, onRetry, onRemove }: { files: FileItem[]; r
       </li>
     })}</ul>
   </div>
+}
+
+// storable is what a draft can hold. A recipient that is not written out yet would have the server refuse all of it, the
+// text too.
+function storable(input: DraftInput): DraftInput {
+  return { ...input, to: input.to.filter(isAddress), cc: input.cc.filter(isAddress), bcc: input.bcc.filter(isAddress) }
+}
+
+// sameText says whether two answers of the server have the same mail, whatever happened to the draft's revision.
+function sameText(a: Draft, b: Draft) {
+  return a.to === b.to && a.cc === b.cc && a.bcc === b.bcc && a.subject === b.subject && a.body_text === b.body_text
 }
 
 // blankBody is the body the composer opened with when that is only the signature.

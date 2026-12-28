@@ -273,6 +273,8 @@ public final class PersonalSettingsSync {
     /// Why the last pass over the POP3 accounts' marks failed (`syncPOP3State`); nil when it did not, or there are
     /// none.
     public internal(set) var pop3StateStatus: String?
+    /// When each POP3 account's other devices were last heard, since the app started.
+    @ObservationIgnored var pop3HeardAt: [String: Date] = [:]
     /// Whether the person's notes on mail sync too (`syncNotes`). Off until they turn it on, on each device: a note is what
     /// they told nobody. Turned off again, what this device wrote stays in iCloud until the copy is deleted (`eraseCopy`).
     public var syncsNotes: Bool {
@@ -658,6 +660,7 @@ public final class PersonalSettingsSync {
                 if remote.items == nil {
                     if copy.mergesDuplicates == nil, !isOff(.grouping) { copy.mergesDuplicates = local.mergesDuplicates }
                     if !isOff(.alerts) { copy.fillChoices(of: .alerts, from: local) }
+                    if !isOff(.replies) { copy.fillChoices(of: .replies, from: local) }
                 }
                 var kept = Set(added.compactMap { Self.mailboxKey($0) })
                 if let named = remote.mailboxes {

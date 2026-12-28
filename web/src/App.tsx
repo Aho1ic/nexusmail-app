@@ -21,6 +21,8 @@ import { SettingsDialog } from './components/SettingsDialog'
 import { Welcome } from './components/shared'
 import type { Account, Attachment, Draft, EventEnvelope, Mailbox, Message, MessageDetails, MessagePage } from './types'
 import type { ComposeMode } from './lib/compose'
+import { forgetHeldCompose, heldCompose } from './lib/heldCompose'
+import { forwardedFiles } from './lib/messagehtml'
 import type { ListFilter, RowAction } from './components/MessageList'
 
 type Pane = 'nav' | 'list' | 'detail'
@@ -68,7 +70,13 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   const [error, setError] = useState('')
   const [pane, setPane] = useState<Pane>('list')
   const [showAccounts, setShowAccounts] = useState(false)
-  const [showComposer, setShowComposer] = useState(false)
+  // Mail the last session ended under is opened again.
+  const [restored, setRestored] = useState(heldCompose)
+  useEffect(forgetHeldCompose, [])
+  const [showComposer, setShowComposer] = useState(Boolean(restored))
+  const composerShown = useRef(showComposer)
+  composerShown.current = showComposer
+  const closeComposer = () => { setShowComposer(false); setRestored(null) }
   const [composerDraft, setComposerDraft] = useState<Draft | null>(null)
   // What the composer answers, if anything. Kept apart from `selected`: pressing
   // 写邮件 while a message is open is a new message, not a reply to it.
@@ -116,7 +124,7 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     setPreferences(current => { const next = { ...current, ...patch }; savePreferences(next); return next })
   }, [])
 
-  const compose = useCallback((draft: Draft | null = null) => { setComposerDraft(draft); setComposeSource(null); setShowComposer(true) }, [])
+  const compose = useCallback((draft: Draft | null = null) => { setRestored(null); setComposerDraft(draft); setComposeSource(null); setShowComposer(true) }, [])
 
   // One definition of "the current view", shared by the feed and by mark-all-read
   // so the button can never act on a different set than the list shows — including
@@ -187,6 +195,8 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   // True once the user has pulled extra pages. A quiet realtime refresh must not
   // collapse a paginated list back to page 1 and lose the loaded history.
   const loadedExtra = useRef(false)
+  const shownMessages = useRef(messages)
+  shownMessages.current = messages
 
   const loadMessages = useCallback(async (append = false, nextCursor?: string, quiet = false) => {
     const current = ++generation.current
@@ -208,12 +218,20 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
         setMessages(items => [...items, ...page.items.filter(item => !items.some(existing => existing.id === item.id))])
         setCursor(page.next_cursor)
       } else if (quiet && loadedExtra.current) {
-        // Merge page 1 on top of what load-more already pulled; keep the cursor
-        // that still points past the deepest loaded row.
-        setMessages(items => {
-          const pageIDs = new Set(page.items.map(item => item.id))
-          return [...page.items, ...items.filter(item => !pageIDs.has(item.id))]
-        })
+        // Page 1 goes on top of what load-more already pulled, and the cursor still
+        // points past the deepest loaded row - as long as the two meet. More new mail
+        // than a page holds leaves a gap between them that neither load-more nor a
+        // later refresh would fill, so the list starts over from page 1 then. It also
+        // does when page 1 is all there is.
+        const pageIDs = new Set(page.items.map(item => item.id))
+        const deepest = shownMessages.current.reduce((last, item, index) => pageIDs.has(item.id) ? index : last, -1)
+        if (page.next_cursor && deepest >= 0) {
+          setMessages([...page.items, ...shownMessages.current.slice(deepest + 1)])
+        } else {
+          loadedExtra.current = false
+          setMessages(page.items)
+          setCursor(page.next_cursor)
+        }
       } else {
         if (!quiet) loadedExtra.current = false
         setMessages(page.items)
@@ -338,7 +356,13 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     void loadAccounts()
     if (selectedID && !openBodyReady) void refreshOpenMessage(selectedID)
   }, [loadAccounts, openBodyReady, refreshOpenMessage, selectedID])
-  useRealtime(refreshQuietly, handleEvent, resync)
+  // Answered means by the server itself: a proxy in front of a server that is down says 502.
+  // A 401 has already ended the session in the transport by the time it is caught here.
+  const checkSession = useCallback(async () => {
+    try { setAccounts((await api.accounts()).items); return true }
+    catch (err) { return err instanceof APIError && err.status < 500 }
+  }, [])
+  useRealtime(refreshQuietly, handleEvent, resync, checkSession)
 
   async function markViewRead() {
     setMarkingRead(true)
@@ -444,14 +468,27 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   // Reply, reply all and forward start from the loaded detail when there is one:
   // it carries the body to quote and the attachments a forward re-attaches, which
   // the feed row does not.
-  function answer(mode: ComposeMode) {
+  // Without the detail a reply quotes the snippet. A forward waits for it: the row
+  // does not say which files there are, and one sent without them looks complete.
+  async function answer(mode: ComposeMode) {
     if (!selected) return
-    const loaded = details && details.message.id === selected.id ? details : null
+    let loaded = details && details.message.id === selected.id ? details : null
+    if (mode === 'forward' && loaded?.message.body_state !== 'ready') {
+      announce('正在取回原邮件…')
+      try { loaded = await api.message(selected.id) } catch (err) {
+        if (err instanceof APIError && err.status === 401) return
+        announce(`原邮件没能取回，暂时不能转发：${messageOf(err)}`)
+        return
+      }
+      // Another mail is open by now, or something else is being written.
+      if (openMessageID.current !== selected.id || composerShown.current) return
+      if (loaded.message.body_state !== 'ready') { announce('原邮件的正文和附件还没有取到，请稍后再转发'); return }
+    }
     setComposerDraft(null)
     // Only what the row lacks is taken from the detail; the row stays the source of
     // the subject and addresses the list shows.
     const message = loaded ? { ...selected, body_text: loaded.message.body_text ?? selected.body_text, reply_to: loaded.message.reply_to ?? selected.reply_to } : selected
-    setComposeSource({ mode, message, attachments: loaded?.attachments ?? [] })
+    setComposeSource({ mode, message, attachments: mode === 'forward' ? forwardedFiles(loaded?.message.body_html, loaded?.attachments ?? []) : [] })
     setShowComposer(true)
   }
 
@@ -662,14 +699,14 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
                 onBack={() => setPane('list')} onStar={() => mutateMessage({ is_starred: !selected.is_starred })} onArchive={() => mutateMessage({ archive: true }, '已归档')} onJunk={() => mutateMessage({ junk: true }, '已移到垃圾邮件')}
                 onTrash={() => mutateMessage({ trash: true }, '已移到废纸篓')} onToggleRead={() => mutateMessage({ is_read: !selected.is_read }, selected.is_read ? '已标为未读' : '已标为已读')}
                 onMove={box => mutateMessage({ mailbox_id: box.id }, `已移到「${box.display_name || box.remote_name}」`)}
-                onReply={() => answer('reply')} onReplyAll={() => answer('replyAll')} onForward={() => answer('forward')}
+                onReply={() => { void answer('reply') }} onReplyAll={() => { void answer('replyAll') }} onForward={() => { void answer('forward') }}
                 onNotice={announce} onEnableAutoLoadRemoteImages={() => updatePreferences({ autoLoadRemoteImages: true })} />
             : <Welcome count={unreadCount} />}
       </main>
     </div>
     {showAccounts && <AccountDialog onClose={() => setShowAccounts(false)} onCreated={() => { setShowAccounts(false); loadAccounts() }} />}
     {showOutbox && <OutboxDialog onClose={() => setShowOutbox(false)} onEdit={draft => { setShowOutbox(false); compose(draft) }} />}
-    {showComposer && <Composer accounts={accounts} replyTo={composerDraft ? null : composeSource?.message ?? null} mode={composeSource?.mode} sourceAttachments={composeSource?.attachments} signatures={preferences.signatures} initialDraft={composerDraft} onClose={() => setShowComposer(false)} onSent={() => { setShowComposer(false); refresh() }} />}
+    {showComposer && <Composer accounts={accounts} restored={restored} replyTo={restored ? restored.replyTo : composerDraft ? null : composeSource?.message ?? null} mode={restored ? restored.mode : composeSource?.mode} sourceAttachments={composeSource?.attachments} signatures={preferences.signatures} initialDraft={composerDraft} onClose={closeComposer} onSent={() => { closeComposer(); refresh() }} />}
     {showSettings && <SettingsDialog preferences={preferences} accounts={accounts} onChange={updatePreferences} onClose={() => setShowSettings(false)} onAddAccount={() => { setShowSettings(false); setShowAccounts(true) }} onDeleted={forgetAccount} onLogout={logout} />}
     {toast && <div role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-pine px-5 py-2.5 text-xs font-semibold text-white shadow-lift-4">{toast}</div>}
   </div>

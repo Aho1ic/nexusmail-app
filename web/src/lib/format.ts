@@ -1,4 +1,11 @@
-export function splitEmails(value: string) { return value.split(/[,;\n]/).map(item => item.trim()).filter(Boolean) }
+// splitEmails takes a line of recipients apart. A name in quotes keeps its commas: "Doe, John" <john@example.com> is one.
+export function splitEmails(value: string) {
+  const parts = value.match(/(?:"(?:\\.|[^"\\])*"|[^,;\n])+/g) ?? []
+  return parts.map(item => item.trim()).filter(Boolean)
+}
+// isAddress says whether a recipient is written out: an address, alone or in angle brackets behind a name. The server
+// parses it in full; this only tells one that is not finished yet.
+export function isAddress(value: string) { return /^(?:[^\s@<>",;]+@[^\s@<>",;]+|(?:"(?:\\.|[^"\\])*"|[^"<>@,;])*<[^\s@<>]+@[^\s@<>]+>)$/.test(value) }
 export function decodeAddressList(value: string) { try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.map(String) : [] } catch { return [] } }
 export function displaySender(value: string) { const decoded = decodeEncodedWords(value); return decoded.replace(/<.*?>/g, '').replace(/["']/g, '').trim() || decoded }
 

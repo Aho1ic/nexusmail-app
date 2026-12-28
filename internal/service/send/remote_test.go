@@ -232,7 +232,7 @@ func TestStartDrainsTheQueueAndStops(t *testing.T) {
 	}()
 
 	draft := h.newDraft(t, "via-the-loop", "body")
-	if err := h.worker.Queue(context.Background(), draft.ID); err != nil {
+	if err := h.worker.Queue(context.Background(), draft.ID, 0); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(20 * time.Second)
@@ -314,7 +314,7 @@ func TestStartRecoversInterruptedSends(t *testing.T) {
 func TestQueueCoalescesAndValidates(t *testing.T) {
 	h := newHarness(t, &backend{})
 	draft := h.newDraft(t, "coalesce", "body")
-	if err := h.worker.Queue(context.Background(), draft.ID); err != nil {
+	if err := h.worker.Queue(context.Background(), draft.ID, 0); err != nil {
 		t.Fatalf("queue: %v", err)
 	}
 	// enqueue is idempotent while the id is still waiting, so the ticker rediscovering
@@ -332,7 +332,7 @@ func TestQueueCoalescesAndValidates(t *testing.T) {
 		t.Fatalf("the queue holds %d copies of one draft, want 1", depth)
 	}
 
-	if err := h.worker.Queue(context.Background(), draft.ID+9999); !errors.Is(err, ports.ErrNotFound) {
+	if err := h.worker.Queue(context.Background(), draft.ID+9999, 0); !errors.Is(err, ports.ErrNotFound) {
 		t.Fatalf("queueing an unknown draft returned %v, want a not-found error", err)
 	}
 }
@@ -405,6 +405,23 @@ func TestSentSnippetIsTruncated(t *testing.T) {
 // Gmail, Outlook and Apple Mail. References is the ancestor's own chain plus the
 // ancestor's Message-ID (RFC 5322 3.6.4), and the local Sent row stores the same
 // ancestry so our own list view groups the pair the way every other client does.
+func TestDeliverNamesTheParentInBrackets(t *testing.T) {
+	// As ingest stores it: the bare id, read out of the brackets (2026-12-28 B-01).
+	h := newHarness(t, &backend{})
+	source := h.sourceMessage(t, "parent@example.com", `[]`)
+	draft := h.queueDraft(t, "Re: threading", "replying")
+	if err := h.exec(t, `UPDATE drafts SET source_message_id = ? WHERE id = ?`, source, draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	h.worker.deliver(context.Background(), draft.ID)
+	transmitted := h.backend.messages()[0]
+	for _, header := range []string{"\nIn-Reply-To: <parent@example.com>\r\n", "\nReferences: <parent@example.com>\r\n"} {
+		if !strings.Contains(transmitted, header) {
+			t.Errorf("%q missing:\n%s", header, transmitted)
+		}
+	}
+}
+
 func TestDeliverThreadsAReply(t *testing.T) {
 	h := newHarness(t, &backend{})
 	source := h.sourceMessage(t, "<parent@example.com>", `["<root@example.com>"]`)

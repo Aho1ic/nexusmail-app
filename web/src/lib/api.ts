@@ -172,7 +172,8 @@ export const api = {
   deleteDraft: (id: number) => request(`/api/v1/drafts/${id}`, { method: 'DELETE' }),
   uploadAttachment: (id: number, file: File) => { const body = new FormData(); body.set('file', file); return request<DraftAttachment>(`/api/v1/drafts/${id}/attachments`, { method: 'POST', body }) },
   deleteAttachment: (id: number, attachmentID: number) => request(`/api/v1/drafts/${id}/attachments/${attachmentID}`, { method: 'DELETE' }),
-  sendDraft: (id: number) => request(`/api/v1/drafts/${id}/send`, { method: 'POST' }),
+  // revision is the draft as it was looked at: one that has changed since is not sent (409 conflict).
+  sendDraft: (id: number, revision: number) => request(`/api/v1/drafts/${id}/send`, { method: 'POST', headers: { 'If-Match': String(revision) } }),
   retryDraft: (id: number) => request(`/api/v1/drafts/${id}/retry`, { method: 'POST' }),
   oauthClients: () => request<{ items: OAuthClientStatus[] }>('/api/v1/oauth/clients'),
   saveOAuthClient: (provider: string, clientID: string, clientSecret: string) =>

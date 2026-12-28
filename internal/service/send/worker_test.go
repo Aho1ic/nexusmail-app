@@ -207,7 +207,7 @@ func TestDeliverUnknownIsTerminal(t *testing.T) {
 		t.Fatalf("attempt_count moved from %d to %d without a user retry", stored.AttemptCount, again.AttemptCount)
 	}
 	// An explicit user retry is still allowed: only the automatic path is closed.
-	if err := harness.worker.Queue(ctx, draft.ID); err != nil {
+	if err := harness.worker.Queue(ctx, draft.ID, 0); err != nil {
 		t.Fatalf("explicit retry refused: %v", err)
 	}
 	if queued := harness.draft(t, draft.ID); queued.Status != "queued" {
@@ -225,13 +225,13 @@ func TestQueueRejectsInFlightDraft(t *testing.T) {
 	if _, _, err := harness.repo.ClaimSendableDraft(ctx, draft.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := harness.worker.Queue(ctx, draft.ID); err == nil {
+	if err := harness.worker.Queue(ctx, draft.ID, 0); err == nil {
 		t.Fatal("a sending draft was accepted for queueing")
 	}
 	if err := harness.repo.SetDraftDelivery(ctx, draft.ID, "sent", 1, nil, nil, nil, ptr(time.Now().UnixMilli())); err != nil {
 		t.Fatal(err)
 	}
-	if err := harness.worker.Queue(ctx, draft.ID); err == nil {
+	if err := harness.worker.Queue(ctx, draft.ID, 0); err == nil {
 		t.Fatal("a sent draft was accepted for queueing")
 	}
 }

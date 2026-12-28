@@ -54,34 +54,48 @@ public enum MailReminderLinks {
         return found
     }
 
-    /// The cached copy a waiting row (`w`) belongs to: in the folder its message went to, or in the inbox, should it
-    /// have turned up there again. A copy anywhere else (Trash, Junk, Sent) is an older one and says nothing.
-    private static func copy(folder: String, inbox: String) -> String {
+    /// What a mail is told from another by that came under the same Message-ID, as the header has it.
+    public struct Mail: Sendable, Equatable {
+        public let from: String
+        public let subject: String
+
+        public init(from: String, subject: String) { (self.from, self.subject) = (from, subject) }
+    }
+
+    /// The cached copies a row of `table` that waits can belong to: in the folder its message went to, or in the inbox, should it
+    /// have turned up there again; the likelier first. A copy anywhere else (Trash, Junk, Sent) is an older one and says nothing.
+    private static func copies(for table: String, sender: String, folder: String, inbox: String, where waits: String) -> String {
         """
-        (SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
-         WHERE m.account_id = w.account_id AND m.header_message_id = w.header_message_id
-           AND (m.folder_id = w.\(folder) OR (\(inbox) AND f.remote_folder = 'INBOX' COLLATE NOCASE))
-         ORDER BY f.remote_folder = 'INBOX' COLLATE NOCASE DESC, m.uid DESC LIMIT 1)
+        SELECT w.id AS id, w.\(sender) AS wanted_from, w.subject AS wanted_subject, m.id AS copy_id, m.from_addr AS from_addr, m.subject AS subject
+        FROM \(table) w JOIN messages m ON m.account_id = w.account_id AND m.header_message_id = w.header_message_id
+            JOIN folders f ON f.id = m.folder_id
+        WHERE \(waits) AND w.header_message_id != ''
+            AND (m.folder_id = w.\(folder) OR (\(inbox) AND f.remote_folder = 'INBOX' COLLATE NOCASE))
+        ORDER BY w.id, f.remote_folder = 'INBOX' COLLATE NOCASE DESC, m.uid DESC;
         """
     }
 
     /// Ties what waits to its message's copy, once that is cached. A to-do that lost its message some other way is tied
     /// to one that is back in the inbox. Run before each read of the cache; two small reads when nothing waits.
-    public static func link(db: SQLiteDatabase) throws {
-        func copies(_ sql: String) throws -> [(id: String, message: String)] {
-            try db.query(sql: sql).compactMap { row in
-                guard let id = row["id"] as? String, let message = row["copy_id"] as? String else { return nil }
-                return (id, message)
+    ///
+    /// Whoever has seen a mail can send another under its Message-ID. `choosing` says which of the copies is the mail that is
+    /// wanted, if any: what is tied to another's mail would be answered to them.
+    public static func link(db: SQLiteDatabase, choosing: (_ wanted: Mail, _ copies: [Mail]) -> Int?) throws {
+        func tied(_ sql: String) throws -> [(id: String, message: String)] {
+            let rows = try db.query(sql: sql)
+            func text(_ row: [String: Any], _ name: String) -> String { row[name] as? String ?? "" }
+            return Dictionary(grouping: rows) { text($0, "id") }.sorted { $0.key < $1.key }.compactMap { id, copies in
+                let wanted = Mail(from: text(copies[0], "wanted_from"), subject: text(copies[0], "wanted_subject"))
+                guard let chosen = choosing(wanted, copies.map { Mail(from: text($0, "from_addr"), subject: text($0, "subject")) }) else { return nil }
+                return (id, text(copies[chosen], "copy_id"))
             }
         }
-        let snoozes = try copies("""
-            SELECT w.id AS id, \(copy(folder: "folder_id", inbox: "w.accepts_inbox")) AS copy_id
-            FROM mail_snoozes_waiting w WHERE w.header_message_id != '';
-            """)
-        let todos = try copies("""
-            SELECT w.id AS id, \(copy(folder: "waiting_folder_id", inbox: "1")) AS copy_id
-            FROM mail_todos w WHERE w.message_id IS NULL AND w.header_message_id != '';
-            """)
+        let snoozes = try tied(copies(
+            for: "mail_snoozes_waiting", sender: "sender", folder: "folder_id", inbox: "w.accepts_inbox", where: "1"
+        ))
+        let todos = try tied(copies(
+            for: "mail_todos", sender: "from_addr", folder: "waiting_folder_id", inbox: "1", where: "w.message_id IS NULL"
+        ))
         guard !snoozes.isEmpty || !todos.isEmpty else { return }
         try db.transaction {
             for snooze in snoozes {

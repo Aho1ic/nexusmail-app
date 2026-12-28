@@ -82,7 +82,10 @@ function stubAPI(options: Options = {}) {
       feedIndex += 1
       return json(reply ?? { items: [message(1, '第一封'), message(2, '第二封')], unread_total: 0 })
     }
+    const saved = { id: 9, account_id: 1, revision: 1, to: '[]', cc: '[]', bcc: '[]', subject: '', body_text: '', status: 'draft', remote_sync_state: 'dirty', updated_at: 0 }
+    if (url === '/api/v1/drafts' && method === 'POST') return json(saved, 201)
     if (url === '/api/v1/drafts') return json({ items: [] })
+    if (url === '/api/v1/drafts/9') return json(method === 'GET' ? { draft: saved, attachments: [] } : saved)
     return json({})
   }))
   return recorder
@@ -494,6 +497,52 @@ describe('pagination', () => {
     expect(screen.getAllByRole('button', { name: /第二封/ })).toHaveLength(1)
   })
 
+  // 2026-12-28 C1-06: more new mail than a page holds left a gap that neither load-more nor a refresh filled.
+  describe('a refresh of a list that was paged down', () => {
+    const range = (from: number, to: number) => Array.from({ length: from - to + 1 }, (_, index) => message(from - index, `第 ${from - index} 号`))
+    const rows = () => screen.getAllByRole('button', { name: /第 \d+ 号/ }).map(row => Number(/第 (\d+) 号/.exec(row.textContent ?? '')?.[1]))
+    // Answers like the server, four to a page: newest first, a cursor while there is more.
+    async function paged(mail: { all: ReturnType<typeof message>[] }) {
+      const recorder = stubAPI({
+        page: params => {
+          const before = Number(params.get('cursor') ?? Infinity)
+          const rest = mail.all.filter(item => item.id < before)
+          const items = rest.slice(0, 4)
+          return { items, next_cursor: rest.length > 4 ? String(items.at(-1)!.id) : undefined, unread_total: 0 }
+        },
+      })
+      render(<App />)
+      fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+      await waitFor(() => expect(rows()).toHaveLength(8))
+      return recorder
+    }
+    async function refresh() {
+      await act(async () => { FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'NEW_EMAIL', sequence: 1, occurred_at: 0, data: {} }) }) })
+    }
+
+    it('keeps the older rows while the new page meets them', async () => {
+      const mail = { all: range(20, 1) }
+      await paged(mail)
+      mail.all = [...range(21, 21), ...range(20, 1).filter(item => item.id !== 19)]
+      await refresh()
+      await waitFor(() => expect(rows()[0]).toBe(21))
+      // Row 19 was removed elsewhere; the rest is what the server has, down to where the list had been read.
+      expect(rows()).toEqual([21, 20, 18, 17, 16, 15, 14, 13])
+    })
+
+    it('starts over when they do not meet, and load more goes on from there', async () => {
+      const mail = { all: range(20, 1) }
+      const recorder = await paged(mail)
+      mail.all = range(26, 1)
+      await refresh()
+      await waitFor(() => expect(rows()[0]).toBe(26))
+      expect(rows()).toEqual([26, 25, 24, 23])
+      fireEvent.click(screen.getByRole('button', { name: '加载更多' }))
+      await waitFor(() => expect(rows()).toEqual([26, 25, 24, 23, 22, 21, 20, 19]))
+      expect(lastFeed(recorder).get('cursor')).toBe('23')
+    })
+  })
+
   it('drops the cursor when the view changes', async () => {
     const recorder = stubAPI({
       page: params => params.get('account_id')
@@ -887,6 +936,53 @@ describe('mail actions brought over from the Mac app', () => {
     fireEvent.click(screen.getByRole('button', { name: '转发' }))
     expect(await screen.findByLabelText('主题')).toHaveValue('Fwd: 第一封')
     expect(screen.getByLabelText('收件人')).toHaveValue('')
+  })
+
+  // 2026-12-28 C1-03: a forward opened before the message was there went without its files, and nothing said so.
+  it('waits for the original before it forwards', async () => {
+    let state = 'pending'
+    const file = { id: 5, message_id: 1, filename: '报价.pdf', content_type: 'application/pdf', size_bytes: 10, content_id: '' }
+    await openFirst({ detail: id => json({ message: message(id, `主题 ${id}`, { body_state: state, body_text: state === 'ready' ? '全文' : undefined }), attachments: state === 'ready' ? [file] : [] }) })
+    fireEvent.click(screen.getByRole('button', { name: '转发' }))
+    expect(await screen.findByText('原邮件的正文和附件还没有取到，请稍后再转发')).toBeInTheDocument()
+    expect(screen.queryByLabelText('主题')).not.toBeInTheDocument()
+    state = 'ready'
+    fireEvent.click(screen.getByRole('button', { name: '转发' }))
+    expect(await screen.findByLabelText('主题')).toHaveValue('Fwd: 第一封')
+    expect(within(screen.getByRole('list', { name: '随信附件' })).getByText(/报价\.pdf/)).toBeInTheDocument()
+    expect((screen.getByPlaceholderText('写点什么…') as HTMLTextAreaElement).value).toContain('全文')
+  })
+
+  // Second review of 2026-12-28, N-41: Gmail and Outlook give ordinary attachments a Content-ID, and Apple Mail shows a PDF
+  // inline. Only what the text shows as a picture is left out.
+  it('forwards every file but the pictures of the text', async () => {
+    const file = (id: number, filename: string, content_id = '') => ({ id, message_id: 1, filename, content_type: 'application/octet-stream', size_bytes: 10, content_id, fetch_state: 'ready' })
+    await openFirst({ detail: id => json({
+      message: message(id, `主题 ${id}`, { body_state: 'ready', body_text: '全文', body_html: '<p>全文 <img src="cid:logo@x"></p>' }),
+      attachments: [file(5, '报价.pdf', '<f_abc123>'), file(6, 'logo.png', '<logo@x>'), file(7, '合同.docx')],
+    }) })
+    fireEvent.click(screen.getByRole('button', { name: '转发' }))
+    const list = await screen.findByRole('list', { name: '随信附件' })
+    expect(within(list).getAllByRole('listitem').map(item => item.textContent)).toEqual([expect.stringContaining('报价.pdf'), expect.stringContaining('合同.docx')])
+  })
+
+  // N-22: the forward came when a reply was being written, and the window called itself one.
+  it('does not turn a reply that was opened meanwhile into the forward', async () => {
+    let answer: ((response: Response) => void) | undefined
+    let asked = 0
+    await openFirst({ detail: id => {
+      const ready = json({ message: message(id, `主题 ${id}`, { body_state: 'ready', body_text: '全文' }), attachments: [] })
+      asked++
+      return asked === 1 ? json({ message: message(id, `主题 ${id}`, { body_state: 'pending' }), attachments: [] }) : new Promise<Response>(resolve => { answer = () => resolve(ready) }) as unknown as Response
+    } })
+    fireEvent.click(screen.getByRole('button', { name: '转发' }))
+    await waitFor(() => expect(asked).toBe(2))
+    fireEvent.click(screen.getByRole('button', { name: '回复' }))
+    expect(await screen.findByLabelText('主题')).toHaveValue('Re: 第一封')
+    await act(async () => { answer!(json({})); await Promise.resolve() })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(screen.getByRole('heading', { name: '回复' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '转发' })).not.toBeInTheDocument()
   })
 
   it('runs the reply, unread and trash shortcuts on the open message', async () => {

@@ -44,7 +44,7 @@ public struct POP3DeviceState: Codable, Sendable, Equatable {
         /// Answered: only ever true, since a reply cannot be taken back. A version without it ignores the key.
         public var a: Mark<Bool>?
         /// Beside a deletion in `f`: true when it left the message on the server on purpose, as the account was set then. The
-        /// setting can change, and a month in the trash gives the deletion a new date.
+        /// setting can change.
         public var k: Bool?
 
         public init(r: Mark<Bool>? = nil, s: Mark<Bool>? = nil, f: Mark<String>? = nil, a: Mark<Bool>? = nil, k: Bool? = nil) {
@@ -136,7 +136,7 @@ public enum POP3SharedState {
 
         var sent: [String: Int64] = [:]
         for row in try db.query(sql: """
-            SELECT message_id, first_seen_ms FROM pop3_messages WHERE account_id = ? AND uidl LIKE 'sent %' AND message_id != '';
+            SELECT message_id, first_seen_ms FROM pop3_messages WHERE account_id = ? AND uidl = 'sent ' || message_id AND message_id != '';
             """, bindings: [accountID]) {
             guard let id = row["message_id"] as? String, let at = seconds(row["first_seen_ms"]), nowSeconds - at < sentKeepSeconds else { continue }
             sent[digest(id)] = at

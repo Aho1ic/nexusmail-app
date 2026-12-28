@@ -181,7 +181,7 @@ func TestQueueDraftDeliveryRestartsTheRetryLadder(t *testing.T) {
 	stale := time.Now().Add(-time.Minute).UnixMilli()
 	failed := seedDraft(t, store, account.ID, "failed", 5, &stale)
 
-	if err := store.QueueDraftDelivery(ctx, failed.ID); err != nil {
+	if err := store.QueueDraftDelivery(ctx, failed.ID, 0); err != nil {
 		t.Fatal(err)
 	}
 	claimed, _, err := store.ClaimSendableDraft(ctx, failed.ID)

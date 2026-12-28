@@ -95,8 +95,9 @@ func (w *Worker) Start(ctx context.Context) {
 	}
 }
 
-func (w *Worker) Queue(ctx context.Context, id int64) error {
-	if err := w.repo.QueueDraftDelivery(ctx, id); err != nil {
+// Queue hands a draft to the outbox as the user saw it: expectedRevision, or 0 for a caller that does not say.
+func (w *Worker) Queue(ctx context.Context, id, expectedRevision int64) error {
+	if err := w.repo.QueueDraftDelivery(ctx, id, expectedRevision); err != nil {
 		return err
 	}
 	w.events.Publish(ports.Event{Type: "OUTBOX_UPDATED", Data: map[string]any{"draft_id": id, "status": "queued"}})

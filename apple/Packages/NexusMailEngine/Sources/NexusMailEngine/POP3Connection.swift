@@ -63,16 +63,23 @@ public struct POP3HeaderRequest: Sendable, Hashable, Encodable {
 public protocol POP3Connection: Sendable {
     var capabilities: POP3Capabilities { get }
     func list() async throws -> [POP3Listing]
-    /// The headers of these messages; one whose number no longer holds its UIDL is left out.
+    /// The headers of these messages; one whose number no longer holds its UIDL is left out. One the server refuses to give
+    /// is `isBlank`.
     func headers(_ requests: [POP3HeaderRequest]) async throws -> [MessageHeaderDTO]
     /// Downloads message `n`, which must still hold `uidl`, to `destination`; returns its size.
     func retrieve(n: Int, uidl: String, to destination: URL) async throws -> Int64
-    /// Marks messages for deletion; returns the UIDLs marked and the ones no longer at their number.
+    /// Marks messages for deletion; returns the UIDLs marked and the ones no longer at their number. One the server refuses to
+    /// delete is in neither.
     func delete(_ items: [(n: Int, uidl: String)]) async throws -> (marked: [String], missing: [String])
     /// QUIT: the commit point of `delete`. An error means nothing marked may have been deleted.
     func quit() async throws
     /// Drops the connection without QUIT: nothing marked is deleted.
     func close() async
+}
+
+extension MessageHeaderDTO {
+    /// Nothing is known of the message but that it is there.
+    public var isBlank: Bool { from.isEmpty && subject.isEmpty && messageId == nil && dateMs == 0 }
 }
 
 /// Opens POP3 connections to one mailbox.
@@ -211,7 +218,9 @@ actor GoPOP3Connection: POP3Connection {
     }
 }
 
-/// Runs one blocking bridge call on a worker thread, cancelling it through a handle when the calling task is.
+/// Runs one blocking bridge call on a worker thread, cancelling it through a handle when the calling task is. It throws
+/// `PlatformError` and `CancellationError` only: gobind throws the Go error itself from a method that returns nothing else or a
+/// number (RETR, QUIT), and whoever asks for the code of a refusal or a lost connection would not see one.
 enum GoPOP3Call {
     static func run<T: Sendable>(_ body: @escaping @Sendable (MobilebridgeCancelHandle) throws -> T) async throws -> T {
         guard let handle = MobilebridgeNewCancelHandle() else {
@@ -226,7 +235,15 @@ enum GoPOP3Call {
             boxed.handle.cancel()
         }
         if Task.isCancelled { throw CancellationError() }
-        return try result.get()
+        do {
+            return try result.get()
+        } catch let error as PlatformError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw GoMailEngine.map(error as NSError)
+        }
     }
 }
 

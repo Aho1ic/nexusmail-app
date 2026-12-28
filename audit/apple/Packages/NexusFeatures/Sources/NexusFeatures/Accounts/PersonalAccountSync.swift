@@ -35,9 +35,19 @@ public struct SyncedAccount: Codable, Equatable, Sendable {
         return removedBy.contains(deviceID) || removedBy.contains(Self.unknownRemover)
     }
 
+    /// Whether both are kept by the same servers, so that the secret of one is for the other too. The key has the address
+    /// alone: a mailbox that moved, removed on one device and added again with its new servers, has the same one while the
+    /// other devices still have the servers from before, whose owner is not to get the new password. A preset's servers are
+    /// the provider's.
+    func isSamePlace(as other: SyncedAccount) -> Bool {
+        guard provider == MailServerSettings.customProvider else { return provider == other.provider }
+        guard let mine = MailServerSettings.decode(serverSettings), let others = MailServerSettings.decode(other.serverSettings) else { return false }
+        return !mine.hosts.isDisjoint(with: others.hosts)
+    }
+
     /// Written by a device that reads the mailbox over IMAP, where another way is on the list.
     mutating func keepWay(of synced: SyncedAccount) {
-        guard receiving == nil, synced.receiving != nil else { return }
+        guard receiving == nil, synced.receiving != nil, isSamePlace(as: synced) else { return }
         receiving = synced.receiving
         // With the servers it is for, when the entry has those.
         if let way = ReceivingWay(provider: synced.provider, receiving: synced.receiving ?? "", serverSettings: synced.serverSettings) {
@@ -352,6 +362,11 @@ extension PersonalSettingsSync {
         SHA256.hash(data: Data(secret.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Whether a secret is a sign-in on a provider that also takes passwords (Gmail with Google sign-in). Which of the two a
+    /// device uses is the person's choice there, and decides more than the login: mail of a Gmail signed in with Google goes to
+    /// no AI service, and an app password is shown once.
+    private static func isSignIn(_ secret: String) -> Bool { secret.hasPrefix(PersonalAccountCredential.oauthGrantPrefix) }
+
     var knownAccounts: [String: String] {
         get { defaults.dictionary(forKey: Self.knownAccountsKey) as? [String: String] ?? [:] }
         set { defaults.set(newValue, forKey: Self.knownAccountsKey) }
@@ -405,8 +420,7 @@ extension PersonalSettingsSync {
     /// sight of the old one, nor after a break: a device that slept for weeks sees the list as it was then, and whoever writes
     /// one entry writes them all, over the codes and mailboxes that came meanwhile.
     private func renewsToken(in synced: SyncedAccount, with secret: String, isNew: Bool, nowMs: Int64) -> Bool {
-        let grant = PersonalAccountCredential.oauthGrantPrefix
-        guard nowMs - synced.updatedAtMs >= Self.renewalMs, synced.secret.hasPrefix(grant) == secret.hasPrefix(grant) else {
+        guard nowMs - synced.updatedAtMs >= Self.renewalMs, Self.isSignIn(synced.secret) == Self.isSignIn(secret) else {
             agedTokens[synced.key] = nil
             return false
         }
@@ -438,7 +452,8 @@ extension PersonalSettingsSync {
             let key = mailbox.entry.key, digest = Self.digest(mailbox.entry.secret)
             guard known[key] == digest || former[key] == digest, let time = secretTimes[key],
                   let entry = entries.first(where: { $0.key == key }), !entry.removed, !entry.secret.isEmpty,
-                  entry.secret != mailbox.entry.secret, entry.updatedAtMs > time else { continue }
+                  entry.secret != mailbox.entry.secret, entry.updatedAtMs > time,
+                  !Self.isSignIn(entry.secret) || Self.isSignIn(mailbox.entry.secret) else { continue }
             outdatedAccounts[key] = digest
         }
     }
@@ -503,6 +518,8 @@ extension PersonalSettingsSync {
     ///   a new sign-in here, and now and then so that the copy's stays good for a new device (`renewsToken`); one from
     ///   elsewhere is taken once this device's own sign-in has ended, and then always. Handed on like a password, each made the
     ///   other device drop a good sign-in, log in anew and get another one, without end.
+    /// - On a provider that takes both (`isSignIn`), a sign-in never replaces an app password: not the one in the copy, unless the
+    ///   person changed from it on this device, and not the one a device has.
     /// - A mailbox in the synced copy that this device never had is added.
     /// - Of two secrets the one set later counts. After a deletion of the copy (`generation`), one missing from it is written
     ///   again.
@@ -573,11 +590,15 @@ extension PersonalSettingsSync {
             var isHandedOn = false
             if mailbox.renewsItself, let synced, !synced.removed, !synced.secret.isEmpty, synced.secret != mailbox.entry.secret {
                 guard !store.signInHasEnded(mailbox.accountID) else {
-                    // Its own is of no use to any device, so it is never written over another, whichever is the later.
-                    await take(synced.secret)
+                    // Its own is of no use to any device, so it is never written over another, whichever is the later. An app
+                    // password does not take its place here: the mail kept on this device came through Google, was promised to
+                    // reach no AI service, and nothing else tells it from mail an app password fetched.
+                    if Self.isSignIn(synced.secret) == Self.isSignIn(mailbox.entry.secret) { await take(synced.secret) } else { notTaken.insert(key) }
                     continue
                 }
+                let isOwnChange = known[key] == Self.digest(synced.secret)
                 isHandedOn = mailbox.signedInAtMs > synced.updatedAtMs
+                        && (isOwnChange || Self.isSignIn(synced.secret) == Self.isSignIn(mailbox.entry.secret))
                     || renewsToken(in: synced, with: mailbox.entry.secret, isNew: known[key].map { $0 != digest } ?? false, nowMs: nowMs)
                 known[key] = isHandedOn ? nil : digest
             }
@@ -619,11 +640,20 @@ extension PersonalSettingsSync {
                 // time all devices take the same, once the times count. Another version's times are when it last wrote.
                 if let time = times[key], synced.updatedAtMs < time || startsAnew && remote?.generation != nil
                     && synced.updatedAtMs == time && Self.digest(synced.secret) < digest {
+                    // With the servers it is for.
                     var entry = synced
+                    if !synced.isSamePlace(as: mailbox.entry) { (entry.serverSettings, entry.receiving) = (mailbox.entry.serverSettings, mailbox.entry.receiving) }
                     entry.secret = mailbox.entry.secret
                     entry.updatedAtMs = time
                     entries[key] = entry
                     changed = true
+                    continue
+                }
+                // Another device's sign-in, handed on by a version from before `isSignIn` or in place of its own password.
+                // The copy keeps it: this password may be a dead one, and that sign-in is good. It keeps the password of a
+                // mailbox that is somewhere else by now, too.
+                if Self.isSignIn(synced.secret) || !synced.isSamePlace(as: mailbox.entry) {
+                    notTaken.insert(key)
                     continue
                 }
                 await take(synced.secret)

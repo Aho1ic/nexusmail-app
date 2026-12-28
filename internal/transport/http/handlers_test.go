@@ -218,16 +218,19 @@ func (f *fakeProvider) set(mutate func(*fakeProvider)) {
 type fakeSender struct {
 	mu     sync.Mutex
 	queued []int64
-	err    error
+	// What each request said it had seen.
+	revisions []int64
+	err       error
 }
 
-func (f *fakeSender) Queue(_ context.Context, id int64) error {
+func (f *fakeSender) Queue(_ context.Context, id, revision int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
 		return f.err
 	}
 	f.queued = append(f.queued, id)
+	f.revisions = append(f.revisions, revision)
 	return nil
 }
 

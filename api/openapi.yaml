@@ -579,17 +579,25 @@ paths:
   /api/v1/drafts/{id}/send:
     post:
       summary: Queue a draft for delivery
-      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - { in: header, name: If-Match, required: false, schema: { type: string }, description: 'Revision of the draft the user saw, optionally quoted. A draft whose text or attachments changed since is not queued (409 conflict). Without it the draft is queued as it is.' }
       responses:
         '202': { $ref: '#/components/responses/Queued' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
   /api/v1/drafts/{id}/retry:
     post:
       summary: Explicitly retry a failed or unknown delivery
-      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - { in: header, name: If-Match, required: false, schema: { type: string }, description: 'Revision of the draft the user saw, optionally quoted. A draft whose text or attachments changed since is not queued (409 conflict). Without it the draft is queued as it is.' }
       responses:
         '202': { $ref: '#/components/responses/Queued' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
   /api/v1/ws:
@@ -1656,7 +1664,7 @@ components:
         part_id: { type: string }
         filename: { type: string }
         content_type: { type: string }
-        content_id: { type: [string, 'null'], description: 'RFC 2392 Content-ID with angle brackets, e.g. <img001@example>; present on inline parts and absent otherwise. Clients resolve cid: URLs in body_html against it.' }
+        content_id: { type: [string, 'null'], description: 'RFC 2392 Content-ID with angle brackets, e.g. <img001@example>; present on every part that has one. Many clients give one to ordinary attachments too, so it does not say that a part is inline: that is what the cid: URLs in body_html say, which clients resolve against it.' }
         size_bytes: { type: integer, format: int64 }
         fetch_state: { type: string, enum: [metadata, fetching, ready, error] }
     DraftStatus:

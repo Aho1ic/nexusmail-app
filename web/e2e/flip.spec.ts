@@ -44,7 +44,7 @@ async function login(page: Page) {
 
 const card = (page: Page) => page.locator('.flip-card')
 
-test('flips with the header button, the F key and the gateway return button', async ({ page }) => {
+test('flips with the header button, the G key and the gateway return button', async ({ page }) => {
   await stub(page)
   await login(page)
 
@@ -58,8 +58,8 @@ test('flips with the header button, the F key and the gateway return button', as
   await expect(card(page)).toHaveAttribute('data-state', 'gateway')
   await expect(page.getByRole('heading', { name: 'TempMail Gateway' })).toBeVisible()
 
-  // 2. global F key back to mail
-  await page.keyboard.press('F')
+  // 2. global G key back to mail
+  await page.keyboard.press('G')
   await expect(card(page)).toHaveAttribute('data-state', 'mail')
 
   // 3. click gateway button again
@@ -80,7 +80,7 @@ test('the inactive face is inert: hidden from clicks and unfocusable', async ({ 
   await expect(page.locator('.flip-face--back')).toHaveAttribute('aria-hidden', 'true')
   await expect(page.locator('.flip-face--back h1')).toHaveCount(0)
 
-  await page.keyboard.press('F')
+  await page.keyboard.press('G')
   await expect(card(page)).toHaveAttribute('data-state', 'gateway')
 
   // Now the front face must not accept focus, even programmatically.
@@ -114,7 +114,7 @@ test('flipping causes zero layout shift and never scrolls horizontally', async (
   await login(page)
 
   // Warm-up flip: mounts the gateway face and lets its first-paint data settle.
-  await page.keyboard.press('F')
+  await page.keyboard.press('G')
   await expect(card(page)).toHaveAttribute('data-state', 'gateway')
   await expect(page.locator('.flip-face--back h1')).toHaveText('TempMail Gateway')
   // Wait for the gateway's first-paint data to land too, so those mount shifts
@@ -126,9 +126,9 @@ test('flipping causes zero layout shift and never scrolls horizontally', async (
   await page.evaluate(() => { (window as unknown as { __cls: number }).__cls = 0 })
 
   // Keyboard-only flips so no shift gets excused by "recent interaction".
-  await page.keyboard.press('F')
+  await page.keyboard.press('G')
   await expect(card(page)).toHaveAttribute('data-state', 'mail')
-  await page.keyboard.press('F')
+  await page.keyboard.press('G')
   await expect(card(page)).toHaveAttribute('data-state', 'gateway')
 
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)

@@ -3,6 +3,7 @@ import { Plus, Sparkles, Inbox, Globe, Shield, ScrollText, Layers, Link2 } from 
 import { api } from '../../lib/api'
 import { messageOf } from '../../lib/format'
 import { useFlipChrome } from '../flip/FlipWorkspace'
+import { ConnectionNotice } from '../shared'
 import { useCountdown, setServerSkew } from '../../hooks/useCountdown'
 import { useRealtimeEvents, useRealtimeResync } from '../../hooks/useRealtime'
 import { TempMailboxCard } from './TempMailboxCard'
@@ -413,7 +414,7 @@ export default function GatewayWorkspace() {
                 onClick={flip}
                 disabled={flipping}
                 className="rounded-lg p-1.5 text-white/70 transition hover:bg-white/10 hover:text-white active:scale-95 disabled:opacity-40"
-                title="返回主邮箱 (F)"
+                title="返回主邮箱 (G)"
                 aria-label="返回主邮箱"
               >
                 <Layers size={18} />
@@ -506,6 +507,7 @@ export default function GatewayWorkspace() {
                 </button>
               </div>
 
+              <ConnectionNotice />
               {loadErrors.mailboxes && <LoadError message={loadErrors.mailboxes} onRetry={loadMailboxes} />}
 
               {activeMailbox ? (

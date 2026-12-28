@@ -33,9 +33,10 @@ interface FlipWorkspaceProps {
 }
 
 export function FlipWorkspace({ front, back }: FlipWorkspaceProps) {
-  const [blocking, setBlocking] = useState(false)
+  const [mailBlocked, setMailBlocked] = useState(false)
+  const [gatewayBlocked, setGatewayBlocked] = useState(false)
   const [hasFlipped, setHasFlipped] = useState(false)
-  const { state, activeFace, isFlipping, flip, onAnimationEnd } = useFlip(blocking)
+  const { state, activeFace, isFlipping, flip, onAnimationEnd } = useFlip(mailBlocked, gatewayBlocked)
 
   const gatewayHeadingRef = useRef<HTMLHeadingElement | null>(null)
   const mailHeadingRef = useRef<HTMLHeadingElement | null>(null)
@@ -62,7 +63,7 @@ export function FlipWorkspace({ front, back }: FlipWorkspaceProps) {
     active: state === 'mail',
     flipping: isFlipping,
     flip,
-    setBlocking,
+    setBlocking: setMailBlocked,
   }
 
   // Context value for back face
@@ -71,7 +72,7 @@ export function FlipWorkspace({ front, back }: FlipWorkspaceProps) {
     active: state === 'gateway',
     flipping: isFlipping,
     flip,
-    setBlocking,
+    setBlocking: setGatewayBlocked,
   }
 
   return (

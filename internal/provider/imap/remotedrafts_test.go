@@ -620,6 +620,36 @@ func TestRemoteDraftsAreAdoptedFromTheProvider(t *testing.T) {
 	}
 }
 
+// The copy of a draft written here comes back to its own row even when the row no longer knows where the copy is: the
+// folder was rebuilt, or the server did not name the UID (2026-12-28 B-01).
+func TestOurOwnDraftIsNotImportedASecondTime(t *testing.T) {
+	h, _ := draftsHarness(t)
+	ctx := context.Background()
+	draft := storeDraft(t, h, domain.Draft{Subject: "只有一份", BodyText: "正文"})
+	if err := h.supervisor.SyncDraft(ctx, draft.ID); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	folder, err := h.repo.GetMailboxByRole(ctx, h.account.ID, "drafts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Synced, and its place forgotten.
+	if err := h.repo.UpdateDraftRemote(ctx, draft.ID, folder.ID, 0, 0, time.Now().UnixMilli(), "synced", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.supervisor.RequestMailbox(ctx, folder.ID); err != nil {
+		t.Fatal(err)
+	}
+	var drafts []domain.Draft
+	waitFor(t, 60*time.Second, func() bool {
+		drafts, err = h.repo.ListDrafts(ctx, "")
+		return err == nil && (len(drafts) > 1 || len(drafts) == 1 && drafts[0].RemoteUID != nil)
+	})
+	if len(drafts) != 1 || drafts[0].ID != draft.ID {
+		t.Fatalf("%d drafts, want the one that was written here", len(drafts))
+	}
+}
+
 // A draft too large to import inline is stored from the IMAP envelope alone,
 // which is the only path through imapAddresses and encodeMailAddresses. It must
 // still arrive with its recipients: a draft that opens with an empty To field

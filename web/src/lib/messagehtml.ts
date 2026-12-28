@@ -109,6 +109,15 @@ export function inlineImageRefs(input: string, attachments: Attachment[], messag
   return Array.from(refs, ([contentID, url]) => ({ contentID, url }))
 }
 
+// forwardedFiles are the files a forward takes along: all but the pictures the body shows, which the forwarded text has
+// nowhere to put. A Content-ID says nothing by itself: Gmail and Outlook give one to ordinary attachments, and Apple Mail
+// marks a document it shows in the text as inline.
+export function forwardedFiles(body: string | undefined, attachments: Attachment[]): Attachment[] {
+  const document = new DOMParser().parseFromString(body ?? '', 'text/html')
+  const pictures = new Set(Array.from(document.querySelectorAll('img[src^="cid:"]'), element => element.getAttribute('src')!.slice(4).replace(/[<>]/g, '')))
+  return attachments.filter(item => !item.content_id || !pictures.has(item.content_id.replace(/[<>]/g, '')))
+}
+
 // prepareMessageHTML stays synchronous and pure. inlineSources holds the parts the
 // caller has already resolved; anything missing from it — not yet fetched, or a
 // fetch that failed — is presented as a blocked image rather than left with a src

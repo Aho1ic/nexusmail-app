@@ -28,6 +28,10 @@ const CodeTemporary = "temporary"
 // CodeUnsupported is a POP3 server that lacks a command the app needs (UIDL, TOP, STLS).
 const CodeUnsupported = "unsupported"
 
+// CodeRefused is a message the server will not give (RETR), for good as far as it says. Nothing is wrong with the
+// connection or with the other messages.
+const CodeRefused = "refused"
+
 // CodeMismatch is a message number that no longer names the message the caller meant: the maildrop changed since
 // the list the number came from. Nothing was read or deleted.
 const CodeMismatch = "mismatch"
@@ -35,7 +39,7 @@ const CodeMismatch = "mismatch"
 // pop3MaxMessage is the largest message RetrieveToFile keeps, the same bound as a Graph message.
 const pop3MaxMessage = 48 << 20
 
-// pop3MaxHeader bounds one TOP n 0 answer.
+// pop3MaxHeader bounds what is kept of one TOP n 0 answer.
 const pop3MaxHeader = 1 << 20
 
 // pop3CommandTimeout bounds each POP3 command, the TLS handshake included, so a path that stalls before the server
@@ -86,7 +90,8 @@ type pop3Item struct {
 type pop3Deleted struct {
 	// Marked are the UIDLs marked for deletion; they are deleted only when Quit succeeds.
 	Marked []string `json:"marked"`
-	// Missing are the UIDLs no longer at the number given: gone, or moved since the list.
+	// Missing are the UIDLs no longer at the number given: gone, or moved since the list. One the server refuses to delete
+	// is in neither: it is still there.
 	Missing []string `json:"missing"`
 }
 
@@ -243,6 +248,7 @@ func (s *POP3Session) ListJSON(handle *CancelHandle) (string, error) {
 // HeadersJSON reads the header of each named message (TOP n 0) and returns it as MessageInfo, with the UID the
 // caller gave. itemsJSON is [{"n":1,"uidl":"…","uid":42}…]. A message whose number no longer holds that UIDL is left
 // out of the answer rather than shown under the wrong UID. Each item's "size" (from ListJSON) is echoed as sizeBytes.
+// One whose header the server refuses to give comes back with its UID and size alone: the others are read all the same.
 func (s *POP3Session) HeadersJSON(itemsJSON string, handle *CancelHandle) (string, error) {
 	items, err := decodePOP3Items(itemsJSON)
 	if err != nil {
@@ -256,6 +262,7 @@ func (s *POP3Session) HeadersJSON(itemsJSON string, handle *CancelHandle) (strin
 	release := s.watch(handle)
 	defer release()
 	messages := make([]MessageInfo, 0, len(items))
+	read := 0
 	for _, item := range items {
 		current, err := s.session.UIDL(item.Number)
 		if err != nil {
@@ -268,9 +275,15 @@ func (s *POP3Session) HeadersJSON(itemsJSON string, handle *CancelHandle) (strin
 			continue
 		}
 		raw, err := s.session.Top(item.Number, 0, pop3MaxHeader)
+		if kind := pop3client.KindOf(err); kind == pop3client.KindRefused || (kind == pop3client.KindUnsupported && read > 0) {
+			// A server without CAPA that has just answered TOP has the command: it refuses this message.
+			messages = append(messages, MessageInfo{UID: item.UID, SizeBytes: item.Size})
+			continue
+		}
 		if err != nil {
 			return "", pop3Classify(err, handle, false)
 		}
+		read++
 		// TOP n 0 is the header and the blank line after it, the same block IMAP's header section returns.
 		info := MessageInfo{UID: item.UID, SizeBytes: item.Size, HasAttachments: attachmentHint(raw)}
 		fillFromHeader(&info, raw)
@@ -281,7 +294,7 @@ func (s *POP3Session) HeadersJSON(itemsJSON string, handle *CancelHandle) (strin
 
 // RetrieveToFile downloads message n, after checking that it still holds uidl, and writes it atomically to destPath
 // (mode 0600). It returns the size written. A message over 48 MiB is CodeTooLarge; the session is then closed, since
-// the rest of the message is still on the wire.
+// the rest of the message is still on the wire. One the server refuses to give is CodeRefused, and the session goes on.
 func (s *POP3Session) RetrieveToFile(n int64, uidl string, destPath string, handle *CancelHandle) (int64, error) {
 	if destPath == "" || !filepath.IsAbs(destPath) {
 		return 0, newError(CodeInvalidArgument, "destination must be an absolute path")
@@ -306,6 +319,9 @@ func (s *POP3Session) RetrieveToFile(n int64, uidl string, destPath string, hand
 	release()
 	if err != nil {
 		_ = file.Close()
+		if pop3client.KindOf(err) == pop3client.KindRefused {
+			return 0, newError(CodeRefused, "POP3 retr: refused")
+		}
 		return 0, pop3Classify(err, handle, false)
 	}
 	if err := file.Chmod(0o600); err != nil {
@@ -322,7 +338,8 @@ func (s *POP3Session) RetrieveToFile(n int64, uidl string, destPath string, hand
 }
 
 // DeleteJSON marks the named messages for deletion, each after checking that its number still holds its UIDL.
-// itemsJSON is [{"n":3,"uidl":"…"}…]; the answer is {"marked":[uidl…],"missing":[uidl…]}. The server deletes the
+// itemsJSON is [{"n":3,"uidl":"…"}…]; the answer is {"marked":[uidl…],"missing":[uidl…]}, with one the server refuses to
+// delete in neither: it does not stand in the way of the others, nor of the mail to be read. The server deletes the
 // marked messages only when Quit succeeds; a session that ends any other way deletes none of them.
 func (s *POP3Session) DeleteJSON(itemsJSON string, handle *CancelHandle) (string, error) {
 	items, err := decodePOP3Items(itemsJSON)
@@ -344,6 +361,8 @@ func (s *POP3Session) DeleteJSON(itemsJSON string, handle *CancelHandle) (string
 			result.Marked = append(result.Marked, item.UIDL)
 		case pop3client.KindOf(err) == pop3client.KindMismatch:
 			result.Missing = append(result.Missing, item.UIDL)
+		case pop3client.KindOf(err) == pop3client.KindRefused, pop3client.KindOf(err) == pop3client.KindTemporary:
+			continue
 		default:
 			return "", pop3Classify(err, handle, false)
 		}

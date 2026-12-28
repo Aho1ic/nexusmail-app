@@ -65,7 +65,7 @@ func TestSubmitRejectsUnusableInlineImagesBeforeDial(t *testing.T) {
 		message.HTML = "<p>x</p>"
 		mutate(&message)
 		data, _ := json.Marshal(message)
-		if _, err := Submit(valid, "secret", nil, "", true, string(data), nil); err == nil {
+		if _, err := Submit(valid, "secret", nil, "", true, false, string(data), nil); err == nil {
 			t.Fatalf("%s passed validation", name)
 		}
 	}

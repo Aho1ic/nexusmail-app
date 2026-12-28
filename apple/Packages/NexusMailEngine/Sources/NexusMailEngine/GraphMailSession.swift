@@ -33,6 +33,8 @@ public actor GraphMailSession: MailEngineSession {
     static let catchUpLimit = 1000
     /// How many messages a page further back may read past ones already here before it stops.
     static let scanLimit = 2000
+    /// How many of the newest messages are gone through for mail that is missing here.
+    static let missingScanLimit = 5000
     /// The largest response read, as the bridge's own limit on a message (`maxFetchBytes`).
     public static let maxResponseBytes = 48 << 20
     static let select = "id,parentFolderId,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,"
@@ -284,6 +286,24 @@ public actor GraphMailSession: MailEngineSession {
             next = page.nextLink
         }
         return Array(try headers(picked, folder: folder.id, placement: .older).filter { $0.uid < uid }.prefix(limit))
+    }
+
+    /// Mail moved in from another folder keeps its date, so it stands in the middle of the folder, behind mail read long ago.
+    public func missingHeaders(folder name: String, uidvalidity: UInt32, sinceMs: Int64, cached: Set<UInt32>) async throws -> [MessageHeaderDTO]? {
+        let folder = try await checked(name, uidvalidity)
+        let filter = "receivedDateTime ge \(Self.isoDate(sinceMs / 1000 * 1000))"
+        var next: String? = "/me/mailFolders/\(Self.escape(folder.id))/messages?$filter=\(Self.escapeQuery(filter))"
+            + "&$orderby=receivedDateTime%20desc&$top=250&$select=\(Self.select)"
+        var missing: [GraphMessage] = []
+        var scanned = 0
+        while let path = next, scanned < Self.missingScanLimit {
+            let page: Page<GraphMessage> = try decode(try await call("GET", path))
+            scanned += page.value.count
+            let known = try mapped(ids: page.value.map(\.id), folder: folder.id)
+            missing += page.value.filter { known[$0.id].map { !cached.contains($0) } ?? true }
+            next = page.nextLink
+        }
+        return try headers(missing, folder: folder.id, placement: .found)
     }
 
     /// When the message of `uid` was received; for a UID no longer recorded, the nearest one above it.

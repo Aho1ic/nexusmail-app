@@ -264,7 +264,7 @@ func submitFixtureWithSecret(t *testing.T, smtp *ConnectConfig, secret string) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	resultJSON, err := Submit(smtp, secret, nil, "", true, string(encoded), nil)
+	resultJSON, err := Submit(smtp, secret, nil, "", true, false, string(encoded), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

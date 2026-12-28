@@ -33,8 +33,15 @@ const (
 // exact name such as "mx.google.com", or ".icloud.com" for any name under it). For any other provider the answer
 // is empty: a provider that writes nothing would leave a result the sender forged on top.
 //
-// A malformed field in that group, or one from another authserv-id, ends the look: results further down are an
-// earlier hop's or the sender's, and are never consulted instead. SPF alone never verifies a sender.
+// Within the group, too, only the top speaks for the provider: a field the sender wrote as the first line of the
+// message sits directly below the provider's, and whether the provider removes one under its own name (RFC 8601
+// section 5) is not known. A provider with one exact name writes one field, so the first is all there is. One with a
+// name per check (".icloud.com") writes a field for each, so of each method the topmost field counts and any later one
+// is ignored, whatever the first said.
+//
+// A malformed field, or one from another authserv-id, ends the look: results further down are an earlier hop's or the
+// sender's, and are never consulted instead. Below the provider's own fields it no longer verifies anybody, but the
+// provider's failed DMARC check above it stands. SPF alone never verifies a sender.
 func ReceiverSenderAuth(raw []byte, trusted []string) SenderAuth {
 	header := rawHeader(raw)
 	fields := headerFields(header)
@@ -70,12 +77,30 @@ func ReceiverSenderAuth(raw []byte, trusted []string) SenderAuth {
 		return result
 	}
 	var clauses []authClause
+	unclear := false
+	seen := map[string]bool{}
 	for _, value := range group {
 		id, parsed, ok := parseAuthResults(value)
-		if !ok || !trustedAuthserv(id, trusted) {
-			return result
+		known, fieldPerCheck := trustedAuthserv(id, trusted)
+		if !ok || !known {
+			unclear = true
+			break
 		}
-		clauses = append(clauses, parsed...)
+		// One field may hold several results of a method (a message with two DKIM signatures), so a method is
+		// settled by its field, not by its first clause.
+		here := map[string]bool{}
+		for _, clause := range parsed {
+			if !seen[clause.method] {
+				clauses = append(clauses, clause)
+				here[clause.method] = true
+			}
+		}
+		for method := range here {
+			seen[method] = true
+		}
+		if !fieldPerCheck {
+			break
+		}
 	}
 
 	verified, failed := false, false
@@ -112,7 +137,7 @@ func ReceiverSenderAuth(raw []byte, trusted []string) SenderAuth {
 		result.DMARCFailed = true
 		return result
 	}
-	if verified {
+	if verified && !unclear {
 		result.VerifiedDomain = fromDomain
 	}
 	return result
@@ -174,17 +199,19 @@ func receiverGroup(fields []headerField) []string {
 	return group
 }
 
-func trustedAuthserv(id string, trusted []string) bool {
+// trustedAuthserv reports whether id is one of the provider's names, and whether that provider writes a field per
+// check, each under a name of its own (a trusted name with a leading dot).
+func trustedAuthserv(id string, trusted []string) (known, fieldPerCheck bool) {
 	for _, name := range trusted {
 		if strings.HasPrefix(name, ".") {
 			if strings.HasSuffix(id, name) && len(id) > len(name) {
-				return true
+				return true, true
 			}
 		} else if id == name {
-			return true
+			return true, false
 		}
 	}
-	return false
+	return false, false
 }
 
 type authClause struct {

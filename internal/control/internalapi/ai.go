@@ -41,6 +41,17 @@ const (
 	AIReservationUnknown = "reservation_unknown"
 )
 
+// How a request ended, as the relay reports it and the ledger keeps it.
+const (
+	// AIOutcomeSuccess: the app got an answer.
+	AIOutcomeSuccess = "success"
+	// AIOutcomeClientGone: the app hung up before the answer. Once a provider had taken a call the unit is settled, so
+	// hanging up and asking again cannot run up a bill the allowance never sees; before that it is released.
+	AIOutcomeClientGone = "client_gone"
+	// AIOutcomeUpstreamExhausted: no route could answer.
+	AIOutcomeUpstreamExhausted = "upstream_exhausted"
+)
+
 // AIReserveRequest asks for one unit of an account's daily AI allowance.
 type AIReserveRequest struct {
 	UserID  string `json:"user_id"`
@@ -71,12 +82,14 @@ type AIRouteUsage struct {
 	CostMicros   int64  `json:"cost_micros"`
 }
 
-// AISettleRequest records what a completed request used. A request whose batches moved to another route after a
-// failure used more than one, and each route's budget counts its own share.
+// AISettleRequest charges a request's unit and records what it used. A request whose batches moved to another route
+// after a failure used more than one, and each route's budget counts its own share.
 type AISettleRequest struct {
 	ReservationID string         `json:"reservation_id"`
 	Usage         []AIRouteUsage `json:"usage"`
 	LatencyMs     int64          `json:"latency_ms"`
+	// Outcome is AIOutcomeSuccess, which leaving it out means too, or AIOutcomeClientGone.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // AISettleResponse reports the spend of each route the request used in the month its reservation was made, so
@@ -87,11 +100,16 @@ type AISettleResponse struct {
 	RouteMonthSpendMicros map[string]int64 `json:"route_month_spend_micros"`
 }
 
-// AIReleaseRequest gives a reservation back: the request failed upstream and the account is not charged.
+// AIReleaseRequest gives a reservation back: the request failed. The control plane counts the ones with a Usage, and past
+// a daily number of them each takes a unit all the same.
 type AIReleaseRequest struct {
 	ReservationID string `json:"reservation_id"`
-	// Outcome is why, for the dashboard: "upstream_failure", "upstream_exhausted", "client_gone".
+	// Outcome is why, for the dashboard: "upstream_failure", "upstream_exhausted", "invalid_answer", or "client_gone"
+	// for an app that left before any provider had taken a call.
 	Outcome string `json:"outcome"`
+	// Usage is what the failed calls cost all the same. It goes to the routes' budgets.
+	// Refused with AIOutcomeClientGone, which is settled once it has cost something.
+	Usage []AIRouteUsage `json:"usage,omitempty"`
 }
 
 // AIUsageRequest asks for an account's allowance without reserving any.

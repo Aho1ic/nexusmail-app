@@ -742,7 +742,7 @@ func TestDraftAttachmentChangesFollowTheOutbox(t *testing.T) {
 		t.Fatalf("a push of the current version left %q", synced.RemoteSyncState)
 	}
 
-	if err := store.QueueDraftDelivery(ctx, draft.ID); err != nil {
+	if err := store.QueueDraftDelivery(ctx, draft.ID, 0); err != nil {
 		t.Fatal(err)
 	}
 	late := domain.DraftAttachment{DraftID: draft.ID, BlobID: blob.ID, Filename: "c.bin", ContentType: "application/octet-stream", SizeBytes: 8, CreatedAt: now}
