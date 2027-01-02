@@ -52,7 +52,7 @@ func ComposeGraphSavedDraft(sender string, draftJSON string) (string, error) {
 		}
 	}
 	if base64.StdEncoding.EncodedLen(len(raw)) > graphMaxDraftBody && len(message.Attachments) > 0 {
-		opened, closeAttachments, err := openSubmissionAttachments(message.Attachments)
+		opened, closeAttachments, err := openSubmissionAttachments(message.Attachments, maxDraftAttachments, maxDraftAttachmentBytes)
 		if err != nil {
 			return "", err
 		}

@@ -102,6 +102,111 @@ func TestSearchSurvivesHostileQueries(t *testing.T) {
 	}
 }
 
+// The words of a search may stand in different fields, as they may on the phone. A phrase in quotes stays one.
+func TestSearchFindsEachWordWhereverItStands(t *testing.T) {
+	store := openTestStore(t)
+	account, mailbox := seedAccountMailbox(t, store)
+	ctx := context.Background()
+	for uid, one := range []struct{ sender, subject string }{
+		{"张三 <zhang@example.com>", "十二月的发票"},
+		{"张三 <zhang@example.com>", "周末聚餐"},
+		{"李四 <li@example.com>", "发票抬头"},
+		{"Ann Lee <ann@example.com>", "Quarterly report for the board"},
+	} {
+		seedMessage(t, store, account.ID, mailbox.ID, uint32(uid+1), one.subject, "incoming", false, 1700000000+int64(uid))
+		if err := store.db.Exec("UPDATE messages SET sender = ? WHERE subject = ?", one.sender, one.subject).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]string{
+		"张三 发票":                    "十二月的发票",
+		"发票　张三":                    "十二月的发票",
+		"发票":                       "发票抬头|十二月的发票",
+		"ann report":               "Quarterly report for the board",
+		"board quarter":            "Quarterly report for the board",
+		`"quarterly report" ann`:   "Quarterly report for the board",
+		`"report quarterly"`:       "",
+		"report 张三":                "",
+		"quarterly report of year": "",
+	} {
+		page, err := store.ListMessages(ctx, ports.MessageFilter{AccountID: &account.ID, Query: query, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var subjects []string
+		for _, item := range page.Items {
+			subjects = append(subjects, item.Subject)
+		}
+		if got := strings.Join(subjects, "|"); got != want || page.UnreadTotal != len(subjects) {
+			t.Errorf("%q found %q (%d unread), want %q", query, got, page.UnreadTotal, want)
+		}
+	}
+}
+
+// The name of a file is often all somebody remembers of a message. It is found like a word of the text, and beside one.
+func TestSearchFindsTheNamesOfAttachedFiles(t *testing.T) {
+	store := openTestStore(t)
+	account, mailbox := seedAccountMailbox(t, store)
+	ctx := context.Background()
+	for uid, one := range []struct{ subject, filename, contentType, disposition string }{
+		{"合同请查收", "2027年房屋租赁合同_终稿.pdf", "application/pdf", "attachment"},
+		{"Numbers", "Budget_Q3-final.xlsx", "application/octet-stream", "attachment"},
+		// Apple Mail shows a document in the text and calls it inline.
+		{"From a Mac", "itinerary.pdf", "application/pdf", "inline"},
+		{"Newsletter", "image001.png", "image/png", "inline"},
+		{"A photo", "image002.png", "image/png", "attachment"},
+		{"Nothing attached", "", "", ""},
+		{"The budget, once more", "", "", ""},
+	} {
+		id := seedMessage(t, store, account.ID, mailbox.ID, uint32(uid+1), one.subject, "incoming", false, 1700000000+int64(uid))
+		if one.filename == "" {
+			continue
+		}
+		if err := store.db.Exec("UPDATE messages SET has_attachments = 1 WHERE id = ?", id).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := store.db.Exec("INSERT INTO attachments (message_id, part_id, filename, content_type, disposition, created_at, updated_at) VALUES (?, '2', ?, ?, ?, 1, 1)",
+			id, one.filename, one.contentType, one.disposition).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]string{
+		"租赁合同":           "合同请查收",
+		"终稿":             "合同请查收",
+		"q3":             "Numbers",
+		"budget":         "The budget, once more|Numbers",
+		"final.xlsx":     "Numbers",
+		"numbers budget": "Numbers",
+		"查收 租赁":          "合同请查收",
+		"合同 xlsx":        "",
+		"itinerary":      "From a Mac",
+		"image":          "A photo",
+		"image001":       "",
+		"2027年房屋租赁合同_终稿": "合同请查收",
+		// The characters a file name is full of are the person's text, not patterns.
+		"Budget%final": "",
+		"Budget_Q3-":   "Numbers",
+		`"final.xlsx"`: "Numbers",
+	} {
+		page, err := store.ListMessages(ctx, ports.MessageFilter{AccountID: &account.ID, Query: query, Limit: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var subjects []string
+		for _, item := range page.Items {
+			subjects = append(subjects, item.Subject)
+		}
+		if got := strings.Join(subjects, "|"); got != want || page.UnreadTotal != len(subjects) {
+			t.Errorf("%q found %q (%d unread), want %q", query, got, page.UnreadTotal, want)
+		}
+	}
+	// Marking what was found as read means the same mail.
+	ids, err := store.UnreadMessageIDs(ctx, ports.MessageFilter{AccountID: &account.ID, Query: "budget"}, 10)
+	if err != nil || len(ids) != 2 {
+		t.Errorf("mark read reaches %v (%v), want the two that are shown", ids, err)
+	}
+}
+
 // TestSearchMatchesWhatItQuotes is the positive half. The tests above establish that
 // nothing crashes, which a function returning a constant would also satisfy; these
 // establish that the quoting still finds mail. The apostrophe and quote cases are the

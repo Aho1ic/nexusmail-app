@@ -998,6 +998,518 @@ public struct MigrationRunner: Sendable {
             version: 51,
             name: "message_direct_recipients",
             upSQL: ["ALTER TABLE messages ADD COLUMN to_count INTEGER NOT NULL DEFAULT 0;"]
+        ),
+        // The address of a mailbox and whether it was signed in to on the provider's page, both also in its keychain item. A new
+        // iPhone gets this database with the backup of the old one, and never what is in the keychain: with these it can be
+        // signed in to again there. Empty and NULL until the item was read by a version that writes them.
+        Migration(
+            version: 52,
+            name: "account_address",
+            upSQL: [
+                "ALTER TABLE mail_accounts ADD COLUMN address TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_accounts ADD COLUMN oauth_grant INTEGER;"
+            ]
+        ),
+        // When a look at the read marks and stars of all the mail a folder has here last began (`SyncCoordinator.followMarks`).
+        Migration(
+            version: 53,
+            name: "folder_marks_checked",
+            upSQL: ["ALTER TABLE folders ADD COLUMN marks_checked_ms INTEGER NOT NULL DEFAULT 0;"]
+        ),
+        // What the arrival rules have to do with a mail and have not done yet. Written with the mark that says which mail was
+        // looked at (`folders.rules_uid`), so that a line that drops, or an app put to sleep, between the two loses none of it.
+        // `tries` counts what the server refused. Rows go with their message.
+        Migration(
+            version: 54,
+            name: "pending_rule_actions",
+            upSQL: [
+                """
+                CREATE TABLE pending_rule_actions (
+                    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL,
+                    tries INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (message_id, action)
+                );
+                """,
+                "CREATE INDEX idx_pending_rule_actions_account ON pending_rule_actions(account_id);"
+            ]
+        ),
+        // Mail the server has and refused to hand over (`RefusedMail`), by its number: `tries` counts the refusals, `ask_at_ms` says
+        // when it is asked for again and is NULL once it is not any more. `duties` is what the arrival rules and the notices
+        // have to do with it when it comes, 0 for mail that was not new.
+        Migration(
+            version: 55,
+            name: "refused_messages",
+            upSQL: [
+                """
+                CREATE TABLE refused_messages (
+                    folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+                    uid INTEGER NOT NULL,
+                    duties INTEGER NOT NULL,
+                    tries INTEGER NOT NULL,
+                    ask_at_ms INTEGER,
+                    refused_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (folder_id, uid)
+                ) WITHOUT ROWID;
+                """
+            ]
+        ),
+        // What the server puts between a folder and its parent, as it lists them: "github.com" is one name where that is "/".
+        // Empty until the mailbox's folders have been listed again.
+        Migration(
+            version: 56,
+            name: "folder_delimiter",
+            upSQL: ["ALTER TABLE folders ADD COLUMN delimiter TEXT NOT NULL DEFAULT '';"]
+        ),
+        // When the person last asked for a message to go, or the time it was scheduled for: how old a failed one is, which
+        // `updated_at_ms` does not say, since every attempt moves it. 0 for one sent before this was kept.
+        Migration(
+            version: 58,
+            name: "draft_queued_at",
+            upSQL: ["ALTER TABLE drafts ADD COLUMN queued_at_ms INTEGER NOT NULL DEFAULT 0;"]
+        ),
+        // For a draft the app took away by itself (a reply nothing was written in), the copy it knew: a later one was written
+        // on another device and stays. NULL takes every copy, as for a draft that was sent or that the person deleted.
+        Migration(
+            version: 59,
+            name: "draft_removal_known_copy",
+            upSQL: [
+                "ALTER TABLE draft_remote_removals ADD COLUMN uid_validity INTEGER;",
+                "ALTER TABLE draft_remote_removals ADD COLUMN uid INTEGER;"
+            ]
+        ),
+        // What the search over all mail needs of `messages` (`MailSearchIndex`): what the index has of each message, and the
+        // numbers of mail that left. When something a message was read from changes, or the original of a POP3 message arrives, it
+        // is to be read again: 0 or less, and another number each time, so that whoever is at work on it can tell. Only these
+        // plain tables are touched when mail comes and goes; the index itself is made, filled and mended beside that.
+        Migration(
+            version: 63,
+            name: "mail_search",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN search_state INTEGER NOT NULL DEFAULT 0;",
+                "CREATE INDEX idx_messages_unsearched ON messages(received_at_ms) WHERE search_state <= 0;",
+                "CREATE TABLE mail_search_removed (row INTEGER PRIMARY KEY);",
+                """
+                CREATE TRIGGER messages_search_removed AFTER DELETE ON messages BEGIN
+                    INSERT OR IGNORE INTO mail_search_removed (row) VALUES (OLD.rowid);
+                END;
+                """,
+                """
+                CREATE TRIGGER messages_search_changed AFTER UPDATE OF from_addr, subject, recipients, snippet ON messages
+                WHEN NEW.from_addr IS NOT OLD.from_addr OR NEW.subject IS NOT OLD.subject
+                    OR NEW.recipients IS NOT OLD.recipients OR NEW.snippet IS NOT OLD.snippet
+                BEGIN
+                    UPDATE messages SET search_state = MIN(search_state, 0) - 1 WHERE rowid = NEW.rowid;
+                END;
+                """,
+                """
+                CREATE TRIGGER pop3_messages_search_original AFTER UPDATE OF raw_stored ON pop3_messages
+                WHEN NEW.raw_stored != 0 AND OLD.raw_stored = 0
+                BEGIN
+                    UPDATE messages SET search_state = MIN(search_state, 0) - 1
+                    WHERE folder_id IN (SELECT id FROM folders WHERE account_id = NEW.account_id) AND uid = NEW.uid AND search_state < 2;
+                END;
+                """
+            ]
+        ),
+        // Which copy a snooze or a to-do waits for when other mail has its mail's Message-ID (`MailReminderLinks`): when its mail came
+        // (NULL for what waited before this was kept, and for a to-do that lost its mail some other way), and for to-dos, as snoozes have
+        // it, whether any copy will do.
+        Migration(
+            version: 64,
+            name: "waiting_mail_times",
+            upSQL: [
+                "ALTER TABLE mail_snoozes_waiting ADD COLUMN waiting_ms INTEGER;",
+                "ALTER TABLE mail_todos ADD COLUMN waiting_ms INTEGER;",
+                "ALTER TABLE mail_todos ADD COLUMN accepts_inbox INTEGER NOT NULL DEFAULT 1;"
+            ]
+        ),
+        // Mail that has left the screen and whose provider was not told yet: archived, deleted or moved, but still to be taken
+        // back, or waiting for the network. Written as the mail is hidden and gone with the undo, the provider's yes or its final
+        // no, so that an app that is closed in between loses none of it. `destination` is archive, trash, junk, inbox or folder,
+        // and `folder_id` is for the last alone. `tries` counts what the server refused. Rows go with their message.
+        Migration(
+            version: 65,
+            name: "pending_departures",
+            upSQL: [
+                """
+                CREATE TABLE pending_departures (
+                    message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    destination TEXT NOT NULL,
+                    folder_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
+                    tries INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL
+                );
+                """,
+                "CREATE INDEX idx_pending_departures_account ON pending_departures(account_id);"
+            ]
+        ),
+        // What was tapped on a notification, written down before anything is done about it: the system gives the app no time it
+        // promises. `message_key` and `message_digest` name the mail, which this device may not have yet; `words` are an answer's.
+        // `stage` says how far an answer is: "asked", or "built" once its draft was about to be saved. One whose draft is no
+        // longer there was deleted by the person or is on its way, and is never built again.
+        Migration(
+            version: 66,
+            name: "notice_actions",
+            upSQL: [
+                """
+                CREATE TABLE notice_actions (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_key TEXT NOT NULL,
+                    message_digest TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    words TEXT NOT NULL DEFAULT '',
+                    stage TEXT NOT NULL DEFAULT 'asked',
+                    created_at_ms INTEGER NOT NULL
+                );
+                """
+            ]
+        ),
+        // `moved_to_ms`: when the person last moved mail to a folder, for the ones they used last; 0 for one never chosen on this
+        // device. `is_found`: a search on the server brought the mail, or a look for starred mail, from before its folder was read back
+        // to, and an inbox's unread numbers leave it out (`PersonalMailStore.inReachSQL`). 0 for all that is here already: what counted
+        // goes on counting.
+        Migration(
+            version: 67,
+            name: "folder_moved_to_and_found_mail",
+            upSQL: [
+                "ALTER TABLE folders ADD COLUMN moved_to_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE messages ADD COLUMN is_found INTEGER NOT NULL DEFAULT 0;",
+                "CREATE INDEX idx_messages_found ON messages(folder_id, id) WHERE is_found != 0;"
+            ]
+        ),
+        // Read receipts. `messages.asks_receipt`: whom the mail asks to tell once it was read, one address a line; '' for nobody, NULL
+        // while that is not known. `receipt_sent`: its server says that somebody has answered that ("$MDNSent"), in whatever program.
+        // `report`: "receipt" or "delivery" for a read receipt or a bounce, '' for a letter, NULL while that is not known.
+        //
+        // `mail_receipts`: what the person decided about a mail that asks, and the queue of what is to go out, in one. It names the mail
+        // itself, as `mail_no_replies` does, and has the same `id` on every device, so that it can be synced without another
+        // migration. `state` is held, waiting, sending, sent, declined or failed, and is written before the step it names. `recipients`
+        // are whom it goes to, one a line; `from_address` is the alias the mail was sent to, or '' for the mailbox's own.
+        //
+        // `mail_reports`: the receipts and bounces that came. `message_key` is the report's own Message-ID, or the id of its row when it
+        // has none, so that what it says outlives a move to another folder. `kind` is receipt, delivery, or worded for what looks like
+        // a receipt and is one only if it answers something the person sent. `original_ids` may be the mail it is about, the likeliest
+        // first, one a line with a line end before and after each.
+        Migration(
+            version: 68,
+            name: "read_receipts",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN asks_receipt TEXT;",
+                "ALTER TABLE messages ADD COLUMN receipt_sent INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE messages ADD COLUMN report TEXT;",
+                """
+                CREATE TABLE mail_receipts (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    mailbox TEXT NOT NULL,
+                    header_message_id TEXT NOT NULL DEFAULT '',
+                    from_addr TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    decided_at_ms INTEGER NOT NULL,
+                    due_ms INTEGER NOT NULL DEFAULT 0,
+                    recipients TEXT NOT NULL DEFAULT '',
+                    from_address TEXT NOT NULL DEFAULT '',
+                    language TEXT NOT NULL DEFAULT '',
+                    message_id TEXT NOT NULL DEFAULT '',
+                    failure TEXT NOT NULL DEFAULT '',
+                    updated_at_ms INTEGER NOT NULL
+                );
+                """,
+                "CREATE INDEX idx_mail_receipts_received ON mail_receipts(received_at_ms);",
+                """
+                CREATE TABLE mail_reports (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_key TEXT NOT NULL,
+                    from_addr TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    outcome TEXT NOT NULL DEFAULT '',
+                    original_ids TEXT NOT NULL DEFAULT '',
+                    recipient TEXT NOT NULL DEFAULT '',
+                    at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, message_key, from_addr)
+                );
+                """
+            ]
+        ),
+        // Mail the person put into "待回复" themselves. It knows its mail as a mark of "不用回" does, and goes with its mailbox.
+        Migration(
+            version: 69,
+            name: "mail_replies_wanted",
+            upSQL: [
+                """
+                CREATE TABLE mail_replies_wanted (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    header_message_id TEXT NOT NULL DEFAULT '',
+                    from_addr TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    wanted_at_ms INTEGER NOT NULL
+                );
+                """
+            ]
+        ),
+        // "发送并归档": answers whose original leaves the inbox once the provider has taken them. A row goes with its draft.
+        Migration(
+            version: 70,
+            name: "mail_archive_after_send",
+            upSQL: ["CREATE TABLE mail_archive_after_send (draft_id TEXT PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE);"]
+        ),
+        // Writing (2026-12-31). In a draft: the original under an answer, apart from the person's words; whether it is marked as important;
+        // when it was to go, for one taken back to be changed. Of a mailbox: a signature of its own for answers, the pictures of both, and
+        // where answers to an alias go. The people the person named, or does not want offered again. What a draft said before much of it went.
+        Migration(
+            version: 71,
+            name: "writing",
+            upSQL: [
+                "ALTER TABLE drafts ADD COLUMN quote TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE drafts ADD COLUMN is_important INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE drafts ADD COLUMN wanted_at_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE mail_identities ADD COLUMN reply_to TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_accounts ADD COLUMN has_reply_signature INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE mail_accounts ADD COLUMN reply_signature TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_accounts ADD COLUMN reply_signature_rich TEXT NOT NULL DEFAULT '';",
+                """
+                CREATE TABLE signature_images (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    content_type TEXT NOT NULL,
+                    data BLOB NOT NULL
+                );
+                """,
+                """
+                CREATE TABLE contact_choices (
+                    address TEXT PRIMARY KEY COLLATE NOCASE,
+                    name TEXT NOT NULL DEFAULT '',
+                    is_hidden INTEGER NOT NULL DEFAULT 0,
+                    chosen_at_ms INTEGER NOT NULL
+                );
+                """,
+                """
+                CREATE TABLE draft_versions (
+                    id TEXT PRIMARY KEY,
+                    draft_id TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+                    saved_at_ms INTEGER NOT NULL,
+                    body_text TEXT NOT NULL,
+                    body_rich TEXT NOT NULL DEFAULT ''
+                );
+                """,
+                "CREATE INDEX draft_versions_draft ON draft_versions(draft_id, saved_at_ms);",
+                // A forward's files that are still on the server: the draft is open before they are in it, and does not go without them.
+                """
+                CREATE TABLE draft_files_to_come (
+                    draft_id TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+                    message_id TEXT NOT NULL,
+                    part INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (draft_id, part)
+                );
+                """
+            ]
+        ),
+        // Tidying up (2026-12-31).
+        //
+        // `messages.size_bytes`: what its server says of the whole message; 0 while that is not known. A POP3 mailbox's sizes are here
+        // already. `storage_*`: the room a mailbox takes, NULL where its provider does not tell, and when it was asked last.
+        //
+        // `mail_opened`: which mail of lists and machines was opened on this device (1), or only marked as read here (0). Apart from its
+        // message on purpose: that row goes when the mail is archived or deleted, and a newsletter that is read and deleted every day would
+        // count as never seen. `message_key` is the Message-ID, or the row's id without one. It stays on this device.
+        //
+        // `mail_collections_waiting`: mail in the person's own folders whose row went because it was archived or moved, until its copy is
+        // cached there (`MailReminderLinks`).
+        Migration(
+            version: 72,
+            name: "tidy",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0;",
+                "CREATE INDEX idx_messages_large ON messages(size_bytes DESC) WHERE size_bytes >= 1048576;",
+                """
+                UPDATE messages SET size_bytes = COALESCE(
+                    (SELECT p.size FROM pop3_messages p WHERE p.account_id = messages.account_id AND p.uid = messages.uid), 0)
+                WHERE account_id IN (SELECT id FROM mail_accounts WHERE receiving = 'pop3')
+                    AND folder_id NOT IN (SELECT id FROM folders WHERE special_use = 'vanished');
+                """,
+                "ALTER TABLE mail_accounts ADD COLUMN storage_used INTEGER;",
+                "ALTER TABLE mail_accounts ADD COLUMN storage_limit INTEGER;",
+                "ALTER TABLE mail_accounts ADD COLUMN storage_asked_ms INTEGER NOT NULL DEFAULT 0;",
+                """
+                CREATE TABLE mail_opened (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_key TEXT NOT NULL,
+                    from_addr TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    is_opened INTEGER NOT NULL,
+                    PRIMARY KEY (message_key, account_id)
+                ) WITHOUT ROWID;
+                """,
+                """
+                CREATE TABLE mail_collections_waiting (
+                    collection_id TEXT NOT NULL REFERENCES mail_collections(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+                    header_message_id TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    added_at_ms INTEGER NOT NULL,
+                    accepts_inbox INTEGER NOT NULL DEFAULT 1,
+                    tries INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (collection_id, account_id, header_message_id)
+                );
+                """,
+                // Journeys, stays and parcels, one row for each mail that speaks of one. Apart from the mail, by its Message-ID or its row's id
+                // without one: a ticket is archived long before it is used. `facts` is what the engine found, as JSON. It stays on this device.
+                """
+                CREATE TABLE mail_ways (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_key TEXT NOT NULL,
+                    way_key TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    is_hidden INTEGER NOT NULL DEFAULT 0,
+                    facts TEXT NOT NULL,
+                    PRIMARY KEY (account_id, message_key, way_key)
+                ) WITHOUT ROWID;
+                """,
+                // The sentence of the mail a to-do comes from. On this device alone: what is synced of a to-do does not have it.
+                "ALTER TABLE mail_todos ADD COLUMN quote TEXT NOT NULL DEFAULT '';",
+                // Whose words are to go out of the search index: with it the names of a mail's attachments follow it to its new folder.
+                // IGNORE stays: an entry that is still there belongs to the mail whose names the index has under that number.
+                "ALTER TABLE mail_search_removed ADD COLUMN account_id TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_search_removed ADD COLUMN header_message_id TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE mail_search_removed ADD COLUMN received_at_ms INTEGER NOT NULL DEFAULT 0;",
+                "DROP TRIGGER messages_search_removed;",
+                """
+                CREATE TRIGGER messages_search_removed AFTER DELETE ON messages BEGIN
+                    INSERT OR IGNORE INTO mail_search_removed (row, account_id, header_message_id, received_at_ms)
+                    VALUES (OLD.rowid, OLD.account_id, OLD.header_message_id, OLD.received_at_ms);
+                END;
+                """
+            ]
+        ),
+        // A mailbox that receives nothing for now, when its last mail came, the folder it archives into, whether its servers were typed in
+        // here (`chosen_ms`), and what each arrival rule has met. A hit is apart from its message, which goes when it is archived.
+        Migration(
+            version: 73,
+            name: "mailbox_page_and_rule_hits",
+            upSQL: [
+                "ALTER TABLE mail_accounts ADD COLUMN stopped_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE mail_accounts ADD COLUMN last_mail_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE mail_receiving_state ADD COLUMN chosen_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE folders ADD COLUMN takes_archive INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE pending_rule_actions ADD COLUMN rule_id TEXT NOT NULL DEFAULT '';",
+                """
+                CREATE TABLE rule_hits (
+                    rule_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    message_key TEXT NOT NULL,
+                    met_at_ms INTEGER NOT NULL,
+                    done_at_ms INTEGER,
+                    PRIMARY KEY (rule_id, account_id, message_key)
+                ) WITHOUT ROWID;
+                """,
+                "CREATE INDEX idx_rule_hits_time ON rule_hits(met_at_ms);",
+                // The best there is for mail from before: what lies in the inbox now.
+                """
+                UPDATE mail_accounts SET last_mail_ms = COALESCE((
+                    SELECT MAX(m.received_at_ms) FROM messages m JOIN folders f ON f.id = m.folder_id
+                    WHERE m.account_id = mail_accounts.id AND f.remote_folder = 'INBOX' COLLATE NOCASE
+                      AND m.received_at_ms <= CAST(strftime('%s', 'now') AS INTEGER) * 1000
+                ), 0);
+                """
+            ]
+        ),
+        // Mail that stays although it is past its days (`mail_kept`, see `PersonalMailStore.keptKeySQL`), and copying to another
+        // mailbox: the mark of a mail that was put there from elsewhere, and the work that is not done, which goes on after the app was left.
+        Migration(
+            version: 74,
+            name: "kept_mail_and_copies",
+            upSQL: [
+                """
+                CREATE TABLE mail_kept (
+                    message_key TEXT NOT NULL,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    kept_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (message_key, account_id)
+                ) WITHOUT ROWID;
+                """,
+                "ALTER TABLE messages ADD COLUMN is_copied INTEGER NOT NULL DEFAULT 0;",
+                """
+                CREATE TABLE mail_copy_jobs (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    folder TEXT NOT NULL,
+                    created_at_ms INTEGER NOT NULL
+                ) WITHOUT ROWID;
+                """,
+                """
+                CREATE TABLE mail_copy_items (
+                    job_id TEXT NOT NULL REFERENCES mail_copy_jobs(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    message_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    header_message_id TEXT NOT NULL,
+                    from_addr TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    received_at_ms INTEGER NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'waiting',
+                    PRIMARY KEY (job_id, position)
+                ) WITHOUT ROWID;
+                """,
+            ]
+        ),
+        // The time set aside for a to-do and how long it takes are two words of the person's, each with a time of its own (`MailTodoPlan`).
+        // Empty where it was said with the other, at `plan_changed_ms`.
+        Migration(
+            version: 75,
+            name: "todo_plan_times",
+            upSQL: [
+                "ALTER TABLE mail_todos ADD COLUMN planned_said_ms INTEGER;",
+                "ALTER TABLE mail_todos ADD COLUMN minutes_said_ms INTEGER;",
+            ]
+        ),
+        // Where mail was before it went to the Trash (`MailOrigins`). Without a folder: that one is gone.
+        Migration(
+            version: 76,
+            name: "mail_origins",
+            upSQL: [
+                """
+                CREATE TABLE mail_origins (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    header_message_id TEXT NOT NULL,
+                    folder_id TEXT REFERENCES folders(id) ON DELETE SET NULL,
+                    left_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (account_id, header_message_id)
+                ) WITHOUT ROWID;
+                """,
+                "CREATE INDEX idx_mail_origins_folder ON mail_origins(folder_id);",
+            ]
+        ),
+        // Where an answer goes, when a mail names another address than its sender's: the rules look at it (`MailRule.Field.replyTo`). And what
+        // a deleted to-do from a mail was called, so that it is not offered again under other words; it goes with its mailbox. Neither is told
+        // to other devices.
+        Migration(
+            version: 77,
+            name: "reply_to_and_dropped_todos",
+            upSQL: [
+                "ALTER TABLE messages ADD COLUMN reply_to TEXT NOT NULL DEFAULT '';",
+                """
+                CREATE TABLE mail_todos_dropped (
+                    account_id TEXT NOT NULL REFERENCES mail_accounts(id) ON DELETE CASCADE,
+                    header_message_id TEXT NOT NULL,
+                    offer TEXT NOT NULL,
+                    PRIMARY KEY (header_message_id, offer, account_id)
+                ) WITHOUT ROWID;
+                """,
+            ]
         )
     ]
 

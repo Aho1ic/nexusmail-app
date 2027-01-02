@@ -238,6 +238,9 @@ extension PersonalMailStore {
     /// The local mailboxes as synced entries, and whether that is all of them.
     struct SyncableAccounts {
         var accounts: [SyncableAccount]
+        /// The mailboxes whose login did not come along to this device (`SavedLogin`); the secret is no more than the mark of a
+        /// sign-in on the provider's page.
+        var missing: [SyncableAccount] = []
         /// False when the database could not be read or some mailbox's address or secret could not: the list is
         /// then not a statement of which mailboxes this device has, and nothing may be marked removed from it.
         var complete: Bool
@@ -251,26 +254,32 @@ extension PersonalMailStore {
             WHERE p.kind = ? AND p.is_active = 1 AND a.health != 'deleting_local' AND a.receiving != 'archive' ORDER BY a.id;
             """, bindings: [ProfileKind.localA.rawValue]) else { return SyncableAccounts(accounts: [], complete: false) }
         var complete = true
+        var missing: [SyncableAccount] = []
         let accounts: [SyncableAccount] = rows.compactMap { row in
             guard let id = row["id"] as? String, let provider = row["provider"] as? String,
-                  let reference = row["credential_ref"] as? String,
-                  let credential = try? credentialStore.load(reference: reference) else {
+                  let reference = row["credential_ref"] as? String, let db = try? openDatabase(),
+                  let saved = try? savedLogin(accountID: id, provider: provider, reference: reference, db: db) else {
                 complete = false
                 return nil
             }
+            let credential = saved.credential
             let address = credential.username.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !address.isEmpty, !credential.secret.isEmpty else {
+            guard !address.isEmpty, saved.isMissing || !credential.secret.isEmpty else {
                 complete = false
                 return nil
             }
-            return SyncableAccount(accountID: id, entry: SyncedAccount(
+            let account = SyncableAccount(accountID: id, entry: SyncedAccount(
                 key: "\(provider):\(address.lowercased())", provider: provider, address: address,
                 serverSettings: provider == MailServerSettings.customProvider ? (row["server_settings"] as? String ?? "") : "",
                 secret: credential.secret, updatedAtMs: nowMs, removed: false,
                 receiving: [MailReceiving.graph, MailReceiving.pop3, MailReceiving.ews].contains(row["receiving"] as? String ?? "") ? row["receiving"] as? String : nil
             ), renewsItself: PersonalAccountLogin.isOAuth(provider, credential: credential), signedInAtMs: credential.signedInAtMs ?? 0)
+            guard saved.isMissing else { return account }
+            complete = false
+            missing.append(account)
+            return nil
         }
-        return SyncableAccounts(accounts: accounts, complete: complete)
+        return SyncableAccounts(accounts: accounts, missing: missing, complete: complete)
     }
 
     /// Adds a mailbox another device synced, without signing in first: it shows at once, and its first sync (started
@@ -295,9 +304,9 @@ extension PersonalMailStore {
             sql: "SELECT id FROM profiles WHERE kind = ? AND is_active = 1 ORDER BY created_at_ms, id LIMIT 1;",
             bindings: [ProfileKind.localA.rawValue]
         ).first?["id"] as? String ?? UUID().uuidString.lowercased()
-        for row in try db.query(sql: "SELECT credential_ref FROM mail_accounts WHERE profile_id = ? AND receiving != 'archive';", bindings: [profileID]) {
-            guard let reference = row["credential_ref"] as? String,
-                  let credential = try credentialStore.load(reference: reference) else { continue }
+        for row in try db.query(sql: "SELECT id, provider, credential_ref FROM mail_accounts WHERE profile_id = ? AND receiving != 'archive';", bindings: [profileID]) {
+            guard let id = row["id"] as? String, let provider = row["provider"] as? String, let reference = row["credential_ref"] as? String,
+                  let credential = try savedLogin(accountID: id, provider: provider, reference: reference, db: db)?.credential else { continue }
             if credential.username.caseInsensitiveCompare(username) == .orderedSame {
                 throw PlatformError(code: .activeMailboxExists, message: "mailbox already here")
             }
@@ -325,13 +334,14 @@ extension PersonalMailStore {
         Task { [weak self] in await self?.refresh(accountID: id) }
     }
 
-    /// Takes a secret another device changed (a new authorization code, a re-sign-in) for a mailbox this device has.
+    /// Takes a secret another device changed (a new authorization code, a re-sign-in) for a mailbox this device has, or the one
+    /// from the copy for a mailbox that has none here.
     func replaceSyncedSecret(accountID: String, secret: String) async throws {
         let db = try openDatabase()
-        guard let reference = try db.query(sql: "SELECT credential_ref FROM mail_accounts WHERE id = ?;", bindings: [accountID])
-            .first?["credential_ref"] as? String,
-              let current = try credentialStore.load(reference: reference) else { return }
-        try credentialStore.replace(PersonalAccountCredential(username: current.username, secret: secret), reference: reference)
+        guard let row = try db.query(sql: "SELECT provider, credential_ref FROM mail_accounts WHERE id = ?;", bindings: [accountID]).first,
+              let provider = row["provider"] as? String, let reference = row["credential_ref"] as? String,
+              let saved = try savedLogin(accountID: accountID, provider: provider, reference: reference, db: db) else { return }
+        try keep(PersonalAccountCredential(username: saved.credential.username, secret: secret), insteadOf: saved, reference: reference, accountID: accountID)
         await OAuthTokenCache.shared.forget(reference: reference)
         await GraphTokenCache.shared.forget(reference: reference)
         loginChanged(accountID)
@@ -366,6 +376,12 @@ extension PersonalSettingsSync {
     /// device uses is the person's choice there, and decides more than the login: mail of a Gmail signed in with Google goes to
     /// no AI service, and an app password is shown once.
     private static func isSignIn(_ secret: String) -> Bool { secret.hasPrefix(PersonalAccountCredential.oauthGrantPrefix) }
+
+    /// The mailbox has other servers now: the copy gets them although its login is the same.
+    func serversChanged(of account: PersonalMailStore.AccountRow) {
+        if let key = Self.key(of: account) { knownAccounts[key] = nil }
+        requestSync()
+    }
 
     var knownAccounts: [String: String] {
         get { defaults.dictionary(forKey: Self.knownAccountsKey) as? [String: String] ?? [:] }
@@ -521,6 +537,8 @@ extension PersonalSettingsSync {
     /// - On a provider that takes both (`isSignIn`), a sign-in never replaces an app password: not the one in the copy, unless the
     ///   person changed from it on this device, and not the one a device has.
     /// - A mailbox in the synced copy that this device never had is added.
+    /// - A mailbox that came to this device without its login (a new iPhone, set up from the backup of the old one) takes the one
+    ///   in the copy. An app password does not take the place of a sign-in here either.
     /// - Of two secrets the one set later counts. After a deletion of the copy (`generation`), one missing from it is written
     ///   again.
     func syncAccounts(_ store: PersonalMailStore) async {
@@ -659,9 +677,22 @@ extension PersonalSettingsSync {
                 await take(synced.secret)
             }
         }
+        let here = Set(local.keys.map { Self.address(ofKey: $0) })
+        var regained: [String: Int64] = [:]
+        for mailbox in snapshot.missing where !here.contains(Self.address(ofKey: mailbox.entry.key)) {
+            guard let synced = entries[mailbox.entry.key], !synced.removed, !synced.secret.isEmpty, synced.isSamePlace(as: mailbox.entry),
+                  Self.isSignIn(synced.secret) || !Self.isSignIn(mailbox.entry.secret) else { continue }
+            do {
+                try await store.replaceSyncedSecret(accountID: mailbox.accountID, secret: synced.secret)
+                known[synced.key] = Self.digest(synced.secret)
+                regained[synced.key] = synced.updatedAtMs
+            } catch {
+                PersonalMailActionDiagnostics.record("accounts.sync.regain", error)
+            }
+        }
         // As the copy has them now; a secret that could not be taken is still the older one here.
         let before = times
-        times = [:]
+        times = regained
         for key in local.keys {
             if notTaken.contains(key) {
                 times[key] = before[key]
@@ -674,7 +705,6 @@ extension PersonalSettingsSync {
             }
         }
 
-        let here = Set(local.keys.map { Self.address(ofKey: $0) })
         let marked = entries.values.filter { $0.removedBy?.contains(deviceID) == true }
         let markedHere = Set(marked.map { Self.address(ofKey: $0.key) })
         rememberRemovals(in: entries.values.filter { local[$0.key] == nil })

@@ -83,6 +83,27 @@ func (s *Store) ConsumeDeviceInvite(ctx context.Context, secretHash []byte, now 
 	return inv, nil
 }
 
+func (s *Store) RevokeDeviceInvite(ctx context.Context, id string, now int64) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.sqlDB.ExecContext(ctx,
+		`UPDATE device_pair_invites SET revoked_at = ?
+		 WHERE id = ? AND consumed_at = 0 AND revoked_at = 0 AND expires_at > ?`,
+		now, id, now,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ports.NotFoundf("no open pairing invite with this id")
+	}
+	return nil
+}
+
 func (s *Store) CreatePairedDevice(ctx context.Context, device domain.PairedDevice) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()

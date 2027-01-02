@@ -4,6 +4,7 @@ import (
 	"mime"
 	"regexp"
 	"strings"
+	"unicode"
 
 	message "github.com/emersion/go-message"
 	"golang.org/x/net/html"
@@ -65,6 +66,58 @@ func (c bodyContent) asHTML() string {
 		return c.html
 	}
 	return "<div>" + strings.ReplaceAll(html.EscapeString(c.text), "\n", "<br>") + "</div>"
+}
+
+// showsSomething reports whether cleaned HTML puts anything on the page: words, or a picture that is more than a
+// counting pixel or a spacer. System and marketing mail comes with an HTML part of empty tags and line ends, or one
+// whose words were in what the cleaner took out.
+func showsSomething(cleaned string) bool {
+	tokenizer := html.NewTokenizer(strings.NewReader(cleaned))
+	for {
+		switch tokenizer.Next() {
+		case html.ErrorToken:
+			return false
+		case html.TextToken:
+			if strings.ContainsFunc(string(tokenizer.Text()), isPrinted) {
+				return true
+			}
+		case html.StartTagToken, html.SelfClosingTagToken:
+			token := tokenizer.Token()
+			if token.Data == "img" && !isSpacer(token) {
+				return true
+			}
+			for _, attribute := range token.Attr {
+				if attribute.Key == "data-nexusmail-remote-style-bg" || attribute.Key == "style" && strings.Contains(attribute.Val, "url(") {
+					return true
+				}
+			}
+		}
+	}
+}
+
+// isPrinted reports a character that leaves a mark: no space of any width, and none of the invisible ones that newsletters
+// fill their preview line with.
+func isPrinted(r rune) bool {
+	return !unicode.IsSpace(r) && !unicode.In(r, unicode.Cc, unicode.Cf) && r != '\u034F'
+}
+
+// isSpacer reports a picture said to be no wider or no higher than one point.
+func isSpacer(token html.Token) bool {
+	for _, side := range []string{"width", "height"} {
+		switch strings.TrimSpace(attributeValue(token, side)) {
+		case "0", "1":
+			return true
+		}
+	}
+	for _, one := range splitDeclarations(attributeValue(token, "style")) {
+		if one.property == "width" || one.property == "height" {
+			switch strings.TrimSpace(one.value) {
+			case "0", "0px", "1px":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // multipartLevel is a multipart whose parts are being read, with the body they gave so far.

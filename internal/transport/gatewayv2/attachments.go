@@ -77,13 +77,14 @@ func attachmentContentType(declared string) string {
 // disagree about which part is which.
 func extractAttachment(raw io.Reader, index int) ([]byte, error) {
 	parts, err := nexusmail.AttachmentBodies(raw)
+	if index >= 0 && index < len(parts) {
+		// Also when the message could not be read to its end: the summary listed this part all the same.
+		return parts[index], nil
+	}
 	if err != nil {
 		return nil, ports.Unavailablef("attachment content is unreadable")
 	}
-	if index < 0 || index >= len(parts) {
-		return nil, ports.NotFoundf("attachment not found")
-	}
-	return parts[index], nil
+	return nil, ports.NotFoundf("attachment not found")
 }
 
 // getAttachment streams one attachment of a message.

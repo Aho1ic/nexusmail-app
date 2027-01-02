@@ -182,6 +182,9 @@ public actor EWSMailSession: MailEngineSession {
         return (state.uidvalidity, state.uidnext)
     }
 
+    /// Without a look at its mail.
+    public func uidValidity(folder name: String) async throws -> UInt32 { Self.uidValidity(try await folder(name).id) }
+
     /// The folder's count and its UIDNEXT, as `GraphMailSession.folderState` gives them: the highest UID plus one for
     /// each new message in the newest page(s). Nothing is assigned here.
     public func folderState(name: String) async throws -> FolderStateDTO {
@@ -190,7 +193,7 @@ public actor EWSMailSession: MailEngineSession {
         let window = try await newestWindow(folder, top: 50)
         let known = try mapped(ids: window.map(\.id), folder: folder.id)
         let current = try counters(folder.id)
-        let below = Self.olderTail(window, known: Set(known.keys), newestMs: current?.newestMs)
+        let below = Self.olderTail(window, known: Set(known.keys), newestMs: current?.newestMs, readBackMs: try dates(folder.id).readBackMs())
         let fresh = Set(window.map(\.id)).subtracting(known.keys).subtracting(below).count
         let next = (current?.top ?? Self.firstUID - 1) + 1 + Int64(fresh)
         return FolderStateDTO(uidvalidity: Self.uidValidity(folder.id), uidnext: UInt32(clamping: next), messages: counts.total.map { UInt32(clamping: $0) })
@@ -223,18 +226,23 @@ public actor EWSMailSession: MailEngineSession {
             let page = try await findItems(in: folder.id, offset: offset, max: top)
             window += page.items
             offset += page.items.count
-            guard let current, window.count < Self.catchUpLimit, !page.items.isEmpty, !page.last else { break }
+            guard let current, current.isRead, window.count < Self.catchUpLimit, !page.items.isEmpty, !page.last else { break }
             let known = try mapped(ids: page.items.map(\.id), folder: folder.id)
             guard page.items.allSatisfy({ known[$0.id] == nil && $0.receivedMs >= current.newestMs }) else { break }
         }
         return window
     }
 
-    nonisolated static func olderTail(_ window: [EWSItem], known: Set<String>, newestMs: Int64?) -> Set<String> {
+    /// The older mail that came into view at the end of a window, past what a search found there (`GraphMailSession.olderTail`).
+    nonisolated static func olderTail(_ window: [EWSItem], known: Set<String>, newestMs: Int64?, readBackMs: Int64? = nil) -> Set<String> {
         guard let newestMs else { return [] }
         var tail = Set<String>()
         for item in window.reversed() {
-            guard !known.contains(item.id), item.receivedMs < newestMs else { break }
+            if known.contains(item.id) {
+                guard let readBackMs, item.receivedMs < readBackMs else { break }
+                continue
+            }
+            guard item.receivedMs < newestMs else { break }
             tail.insert(item.id)
         }
         return tail
@@ -245,7 +253,7 @@ public actor EWSMailSession: MailEngineSession {
     public func headers(folder name: String, uidvalidity: UInt32, before uid: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
         guard limit > 0 else { return [] }
         let folder = try await checked(name, uidvalidity)
-        guard let received = try anchorTime(uid, folder: folder.id) else { return [] }
+        guard let received = try dates(folder.id).date(of: Int64(uid)) else { return [] }
         let ceiling = (received + 999) / 1000 * 1000
         let restriction = """
             <m:Restriction><t:IsLessThanOrEqualTo>\(EWSSOAP.field("item:DateTimeReceived"))\
@@ -284,23 +292,35 @@ public actor EWSMailSession: MailEngineSession {
         return try headers(missing, folder: folder.id, placement: .found)
     }
 
-    private func anchorTime(_ uid: UInt32, folder: String) throws -> Int64? {
-        if let exact = try db.query(sql: "SELECT received_ms FROM ews_messages WHERE account_id = ? AND folder = ? AND uid = ?;",
-                                    bindings: [accountID, folder, Int64(uid)]).first?["received_ms"] as? Int64 {
-            return exact
-        }
-        return try db.query(sql: "SELECT received_ms FROM ews_messages WHERE account_id = ? AND folder = ? AND uid > ? ORDER BY uid LIMIT 1;",
-                            bindings: [accountID, folder, Int64(uid)]).first?["received_ms"] as? Int64
-    }
+    private func dates(_ folder: String) -> ReceivedDates { ReceivedDates(table: .exchange, folder: folder, accountID: accountID, db: db) }
 
-    /// Exchange's own search (AQS, `QueryString`), newest first.
-    public func search(folder name: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO] {
-        let terms = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Exchange's own search (AQS, `QueryString`), newest first: the words, and `participants:` for a person. The way it writes days
+    /// differs from server to server, so those, and unread mail, are the caller's to look at.
+    public func search(folder name: String, uidvalidity: UInt32, for search: MailServerSearch, limit: Int) async throws -> [MessageHeaderDTO] {
+        if limit > 0, let day = search.unreadSince {
+            let folder = try await checked(name, uidvalidity), since = Int64(day.timeIntervalSince1970) - 86_400
+            let restriction = """
+                <m:Restriction><t:And><t:IsEqualTo>\(EWSSOAP.field("message:IsRead"))\
+                <t:FieldURIOrConstant><t:Constant Value="false"/></t:FieldURIOrConstant></t:IsEqualTo>\
+                <t:IsGreaterThanOrEqualTo>\(EWSSOAP.field("item:DateTimeReceived"))\
+                <t:FieldURIOrConstant><t:Constant Value="\(EWSSOAP.date(since * 1000))"/></t:FieldURIOrConstant>\
+                </t:IsGreaterThanOrEqualTo></t:And></m:Restriction>
+                """
+            let page = try await findItems(in: folder.id, offset: 0, max: min(limit, Self.pageLimit), restriction: restriction)
+            return try headers(Array(page.items.prefix(limit)), folder: folder.id, placement: .found)
+        }
+        let terms = Self.terms(of: search)
         guard limit > 0, !terms.isEmpty, terms.count <= 256 else { return [] }
         let folder = try await checked(name, uidvalidity)
         let page = try await findItems(in: folder.id, offset: 0, max: min(limit, Self.pageLimit),
                                        query: "<m:QueryString>\(EWSSOAP.escape(terms))</m:QueryString>")
         return try headers(Array(page.items.prefix(limit)), folder: folder.id, placement: .found)
+    }
+
+    nonisolated static func terms(of search: MailServerSearch) -> String {
+        let person = (search.person ?? "").filter { $0 != "\"" && !$0.isWhitespace }
+        return [search.words.trimmingCharacters(in: .whitespacesAndNewlines), person.isEmpty ? "" : "participants:\"\(person)\""]
+            .filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     public func find(folder name: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO] {
@@ -520,6 +540,71 @@ public actor EWSMailSession: MailEngineSession {
         try await move(folder, uidvalidity, uids, to: .id(target.id))
     }
 
+    // MARK: Folders of the person's own
+
+    /// Names are joined with "/" here, so none may have one in it.
+    private static func checkedName(_ name: String) throws -> String {
+        guard !name.isEmpty, name.utf8.count <= 200, !name.contains("/") else {
+            throw PlatformError(code: .invalidRequest, message: "ews: the name cannot be used", reason: PlatformErrorReason.folderName)
+        }
+        return EWSSOAP.escape(name)
+    }
+
+    /// The one answer of a request about a folder.
+    private func folderAnswer(_ operation: String) async throws -> EWSResponseMessage {
+        guard let message = try await call(operation).messages.first else { throw EWSError.unreadable }
+        if message.succeeded { return message }
+        let reason = message.code == "ErrorFolderExists" ? PlatformErrorReason.folderExists : PlatformErrorReason.folderRefused
+        throw PlatformError(code: .invalidRequest, message: "ews: code=\(message.code)", reason: reason)
+    }
+
+    public func createFolder(named: String, in parent: String?) async throws -> String {
+        let name = try Self.checkedName(named)
+        let place: EWSSOAP.FolderRef = if let parent { .id(try await folder(parent).id) } else { .distinguished("msgfolderroot") }
+        let answer = try await folderAnswer("""
+            <m:CreateFolder><m:ParentFolderId>\(place.xml)</m:ParentFolderId><m:Folders><t:Folder><t:FolderClass>IPF.Note</t:FolderClass>\
+            <t:DisplayName>\(name)</t:DisplayName></t:Folder></m:Folders></m:CreateFolder>
+            """)
+        guard let id = answer.node.find("FolderId")?.attributes["Id"] else { throw EWSError.unreadable }
+        _ = try await listFolders()
+        guard let made = folderIndex.values.first(where: { $0.id == id }) else {
+            throw PlatformError(code: .resourceNotFound, message: "ews: the folder is not listed")
+        }
+        return made.name
+    }
+
+    public func renameFolder(_ name: String, to named: String, in parent: String?) async throws -> [FolderRenamed] {
+        let title = try Self.checkedName(named)
+        _ = try await listFolders()
+        let source = try await folder(name), before = Dictionary(folderIndex.values.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        guard source.role.isEmpty, parent != name, parent?.hasPrefix(name + "/") != true else {
+            throw PlatformError(code: .invalidRequest, message: "ews: this folder stays where it is", reason: PlatformErrorReason.folderRefused)
+        }
+        let own = String(name.split(separator: "/").last ?? ""), above = name.split(separator: "/").dropLast().joined(separator: "/")
+        var id = source.id
+        if (parent ?? "") != above {
+            let target: EWSSOAP.FolderRef = if let parent { .id(try await folder(parent).id) } else { .distinguished("msgfolderroot") }
+            let moved = try await folderAnswer(
+                "<m:MoveFolder><m:ToFolderId>\(target.xml)</m:ToFolderId><m:FolderIds>\(EWSSOAP.FolderRef.id(id).xml)</m:FolderIds></m:MoveFolder>"
+            )
+            id = moved.node.find("FolderId")?.attributes["Id"] ?? id
+        }
+        if own != named {
+            // Exchange changes a folder only for one who names the version it knows.
+            let known = try await folderAnswer(Self.getFolders([.id(id)], properties: []))
+            guard let key = known.node.find("FolderId")?.attributes["ChangeKey"] else { throw EWSError.unreadable }
+            _ = try await folderAnswer("""
+                <m:UpdateFolder><m:FolderChanges><t:FolderChange><t:FolderId Id="\(EWSSOAP.escape(id))" ChangeKey="\(EWSSOAP.escape(key))"/><t:Updates>\
+                <t:SetFolderField>\(EWSSOAP.field("folder:DisplayName"))<t:Folder><t:DisplayName>\(title)</t:DisplayName></t:Folder></t:SetFolderField>\
+                </t:Updates></t:FolderChange></m:FolderChanges></m:UpdateFolder>
+                """)
+        }
+        _ = try await listFolders()
+        var after = Dictionary(folderIndex.values.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        if id != source.id { after[source.id] = after[id] }
+        return FolderRenamed.changes(before, after)
+    }
+
     /// Read and star changes. One that is no longer there is done with.
     private func update(_ name: String, _ uidvalidity: UInt32, _ uids: [UInt32], field: String, value: String) async throws {
         let folder = try await checked(name, uidvalidity)
@@ -644,6 +729,8 @@ public actor EWSMailSession: MailEngineSession {
         var top: Int64
         var bottom: Int64
         var newestMs: Int64
+        /// Whether the newest page was ever read (`GraphMailSession.Counters`).
+        var isRead: Bool { newestMs > 0 }
     }
 
     private func counters(_ folder: String) throws -> Counters? {
@@ -662,17 +749,20 @@ public actor EWSMailSession: MailEngineSession {
             var unknown: [EWSItem] = []
             var ids = Set<String>()
             for item in items where uids[item.id] == nil && ids.insert(item.id).inserted { unknown.append(item) }
-            guard !unknown.isEmpty else { return uids }
             let current = try counters(folder)
+            var newest = current?.newestMs ?? 0
+            if placement == .window { newest = items.map(\.receivedMs).reduce(newest, max) }
+            guard !unknown.isEmpty || newest != current?.newestMs else { return uids }
             let below: Set<String>
             switch placement {
-            case .window: below = Self.olderTail(items, known: Set(uids.keys), newestMs: current?.newestMs)
+            case .window: below = Self.olderTail(items, known: Set(uids.keys), newestMs: current?.newestMs, readBackMs: try dates(folder).readBackMs())
             case .older: below = ids
-            case .found: below = Set(unknown.filter { item in current.map { item.receivedMs <= $0.newestMs } ?? false }.map(\.id))
+            case .found:
+                let newest = current.flatMap { $0.isRead ? $0.newestMs : nil }
+                below = Set(unknown.filter { item in newest.map { item.receivedMs <= $0 } ?? true }.map(\.id))
             }
             var top = current?.top ?? Self.firstUID - 1
             var bottom = current?.bottom ?? Self.firstUID
-            var newest = current?.newestMs ?? 0
             for item in unknown.filter({ !below.contains($0.id) }).sorted(by: { $0.receivedMs < $1.receivedMs }) {
                 top += 1
                 guard top < Int64(UInt32.max) else { throw PlatformError(code: .unknown, message: "ews: the folder ran out of UIDs") }
@@ -888,6 +978,9 @@ struct EWSItem: Sendable {
     var size: Int64 = 0
     /// Exchange files an out-of-office note, or a rule's reply, under a message class of its own.
     var isAutoReply = false
+    /// The same for a read receipt, and for a report that a mail did not arrive; nil says nothing of the rest, which can still turn out to
+    /// be one once it is read.
+    var report: String?
 
     /// Any item a mail folder holds (Message, MeetingRequest, PostItem…) that has an id.
     init?(_ node: EWSNode) {
@@ -906,6 +999,17 @@ struct EWSItem: Sendable {
         let itemClass = (node.value("ItemClass") ?? "").lowercased()
         isAutoReply = itemClass.hasPrefix("ipm.note.rules.")
             && (itemClass.contains("ooftemplate") || itemClass.contains("replytemplate"))
+        report = Self.report(itemClass)
+    }
+
+    /// "REPORT.IPM.Note.IPNRN": read, "…IPNNRN": deleted unread, "…NDR", "…DR" and "….Delayed": what became of a delivery.
+    static func report(_ itemClass: String) -> String? {
+        guard itemClass.hasPrefix("report."), let last = itemClass.split(separator: ".").last else { return nil }
+        switch last {
+        case "ipnrn", "ipnnrn": return MailReportDTO.Kind.receipt.rawValue
+        case "ndr", "dr", "delayed", "relayed", "expanded": return MailReportDTO.Kind.delivery.rawValue
+        default: return nil
+        }
     }
 
     /// `Name <address>`. A sender inside the organisation may come with an Exchange (X.500) address instead of an
@@ -924,7 +1028,7 @@ struct EWSItem: Sendable {
             flags: (isRead ? ["\\Seen"] : []) + (flagged ? ["\\Flagged"] : []) + (isDraft ? ["\\Draft"] : []),
             sizeBytes: size, hasAttachments: hasAttachments, isBulk: false,
             // Another system's automatic reply is an ordinary item here: nothing is said of the rest.
-            isAutoReply: isAutoReply ? true : nil
+            isAutoReply: isAutoReply ? true : nil, report: report
         )
     }
 }

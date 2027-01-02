@@ -2,6 +2,7 @@ package tempmail
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -38,6 +39,18 @@ type PolicyCondition struct {
 	Value    string `json:"value"`
 }
 
+// Blank reports a condition nobody filled in. Every text contains, starts and ends with nothing, so such a condition
+// would match all mail, and a forward action behind it would send all of it on. It is refused when a policy is
+// saved; EvaluateConditions says what one stored before that does. has_attachments and has_otp compare a yes or no,
+// where nothing written has always meant no.
+func (c PolicyCondition) Blank() bool {
+	switch strings.ToLower(c.Field) {
+	case "has_attachments", "has_otp":
+		return false
+	}
+	return strings.TrimSpace(c.Value) == ""
+}
+
 type ConditionResult struct {
 	Field    string `json:"field"`
 	Operator string `json:"operator"`
@@ -46,6 +59,9 @@ type ConditionResult struct {
 	Matched  bool   `json:"matched"`
 }
 
+// EvaluateConditions says whether a message meets the conditions, and how it does with each. A blank condition on its own
+// never matches. Beside one that was filled in, and with all of them to be met, it keeps the result it has always had. The
+// filled one decides then, and refusing here too would stop a policy that worked, without a trace in the log.
 func EvaluateConditions(conditions []PolicyCondition, mode string, msg domain.TempMessage) (bool, []ConditionResult) {
 	if len(conditions) == 0 {
 		return true, nil
@@ -54,9 +70,14 @@ func EvaluateConditions(conditions []PolicyCondition, mode string, msg domain.Te
 	results := make([]ConditionResult, 0, len(conditions))
 	allMatched := true
 	anyMatched := false
+	matchAny := strings.EqualFold(mode, "any")
+	filled := slices.ContainsFunc(conditions, func(cond PolicyCondition) bool { return !cond.Blank() })
 
 	for _, cond := range conditions {
 		actual, matched := evaluateSingleCondition(cond, msg)
+		if cond.Blank() && (matchAny || !filled) {
+			matched = false
+		}
 		res := ConditionResult{
 			Field:    cond.Field,
 			Operator: cond.Operator,
@@ -73,7 +94,7 @@ func EvaluateConditions(conditions []PolicyCondition, mode string, msg domain.Te
 		}
 	}
 
-	if strings.ToLower(mode) == "any" {
+	if matchAny {
 		return anyMatched, results
 	}
 	return allMatched, results

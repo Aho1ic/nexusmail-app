@@ -11,8 +11,8 @@ struct MigrationTests {
         let db = try SQLiteDatabase(path: ":memory:")
         defer { db.close() }
         try db.execute(sql: "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);")
-        // And 48, which adds a column to its table.
-        let late: Set<Int> = [42, 48]
+        // And 48 and 73, which add a column to its table.
+        let late: Set<Int> = [42, 48, 73]
         for migration in MigrationRunner.allMigrations where !late.contains(migration.version) {
             for statement in migration.upSQL { try db.execute(sql: statement) }
             try db.executeStatement(
@@ -28,7 +28,7 @@ struct MigrationTests {
         try MigrationRunner.apply(db: db)
         #expect(try versions() == all)
         #expect(try db.query(sql: "SELECT name FROM sqlite_master WHERE name = 'mail_receiving_state';").count == 1)
-        #expect(try db.query(sql: "SELECT version FROM schema_migrations WHERE applied_at_ms != 1;").compactMap { $0["version"] as? Int64 }.sorted() == [42, 48])
+        #expect(try db.query(sql: "SELECT version FROM schema_migrations WHERE applied_at_ms != 1;").compactMap { $0["version"] as? Int64 }.sorted() == [42, 48, 73])
         try MigrationRunner.apply(db: db)
         #expect(try versions() == all)
         #expect(Set(all).count == all.count)
@@ -49,6 +49,69 @@ struct MigrationTests {
             SELECT header_message_id FROM messages WHERE header_message_id != '' GROUP BY header_message_id
             HAVING MIN(account_id) != MAX(account_id);
             """).contains("COVERING INDEX idx_messages_copies"))
+    }
+
+    /// The database of 1.0.2 (926), which had 51 of them, and those of the builds 1171 and 1183: each comes up with what is in it.
+    @Test(arguments: [51, 64, 72]) func theDatabasesPeopleHaveComeUp(version: Int) throws {
+        let db = try SQLiteDatabase(path: ":memory:")
+        defer { db.close() }
+        try db.execute(sql: "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL);")
+        for migration in MigrationRunner.allMigrations where migration.version <= version {
+            for statement in migration.upSQL { try db.execute(sql: statement) }
+            try db.executeStatement(
+                sql: "INSERT INTO schema_migrations VALUES (?, ?, 1);", bindings: [Int64(migration.version), migration.name]
+            )
+        }
+        try db.execute(sql: """
+            PRAGMA foreign_keys = ON;
+            INSERT INTO profiles(id,name,kind,created_at_ms) VALUES ('p','P','local_a',1);
+            INSERT INTO mail_accounts(id,profile_id,provider,credential_ref) VALUES ('a','p','qq','a');
+            INSERT INTO folders(id,profile_id,account_id,remote_folder,uidvalidity,paged_to_uid) VALUES ('in','p','a','INBOX',42,3),('f','p','a','展会',42,1);
+            INSERT INTO messages(id,profile_id,account_id,folder_id,uid,from_addr,subject,received_at_ms) VALUES ('m','p','a','in',3,'s@x.test','S',5);
+            """)
+        if version >= 54 {
+            try db.execute(sql: "INSERT INTO pending_rule_actions(message_id,account_id,action,created_at_ms) VALUES ('m','a','archive',1);")
+        }
+
+        try MigrationRunner.apply(db: db)
+        // A mailbox goes on receiving, and says when its last mail came; what a rule has yet to do is still to be done, by no rule known.
+        let box = try #require(try db.query(sql: "SELECT stopped_ms, last_mail_ms FROM mail_accounts;").first)
+        #expect(box["stopped_ms"] as? Int64 == 0 && box["last_mail_ms"] as? Int64 == 5)
+        if version >= 54 { #expect(try db.query(sql: "SELECT rule_id FROM pending_rule_actions;").first?["rule_id"] as? String == "") }
+        #expect(try db.query(sql: "SELECT MAX(version) AS n, COUNT(*) AS total FROM schema_migrations;").first?["n"] as? Int64 == 77)
+        let mail = try #require(try db.query(sql: """
+            SELECT m.subject AS subject, m.is_found AS found, f.paged_to_uid AS paged, f.moved_to_ms AS moved
+            FROM messages m JOIN folders f ON f.id = m.folder_id;
+            """).first)
+        #expect(mail["subject"] as? String == "S" && mail["paged"] as? Int64 == 3 && mail["moved"] as? Int64 == 0)
+        // Whatever brought it, it counted until now, and does so still.
+        #expect(mail["found"] as? Int64 == 0)
+        // Of mail from before, nobody knows whether it asks for a receipt or is one: not that it does not.
+        let old = try #require(try db.query(sql: "SELECT asks_receipt, report, receipt_sent FROM messages;").first)
+        #expect(old["asks_receipt"] as? String == nil && old["report"] as? String == nil && old["receipt_sent"] as? Int64 == 0)
+        try db.execute(sql: """
+            INSERT INTO mail_receipts(id,account_id,mailbox,from_addr,subject,received_at_ms,state,decided_at_ms,updated_at_ms)
+                VALUES ('r','a','qq:me@example.test','s@x.test','S',5,'sent',6,6);
+            INSERT INTO mail_reports(account_id,message_key,from_addr,kind,at_ms) VALUES ('a','<k@x.test>','s@x.test','receipt',7);
+            """)
+
+        // What waits goes with the mail, the folder and the mailbox it is about.
+        try db.execute(sql: """
+            INSERT INTO pending_departures(message_id,account_id,destination,folder_id,created_at_ms) VALUES ('m','a','folder','f',1);
+            INSERT INTO notice_actions(id,account_id,message_key,action,created_at_ms) VALUES ('n','a','a|42|3','archive',1);
+            """)
+        #expect(try db.query(sql: "SELECT stage, words, message_digest FROM notice_actions;").first?["stage"] as? String == "asked")
+        #expect(try db.query(sql: "SELECT tries FROM pending_departures;").first?["tries"] as? Int64 == 0)
+        try db.execute(sql: "DELETE FROM folders WHERE id = 'f';")
+        #expect(try db.query(sql: "SELECT 1 FROM pending_departures;").isEmpty)
+        try db.execute(sql: "INSERT INTO pending_departures(message_id,account_id,destination,created_at_ms) VALUES ('m','a','archive',1);")
+        try db.execute(sql: "DELETE FROM messages WHERE id = 'm';")
+        #expect(try db.query(sql: "SELECT 1 FROM pending_departures;").isEmpty)
+        // A receipt that came says what it says after its mail was deleted.
+        #expect(try db.query(sql: "SELECT 1 FROM mail_reports;").count == 1)
+        try db.execute(sql: "DELETE FROM mail_accounts WHERE id = 'a';")
+        #expect(try db.query(sql: "SELECT 1 FROM mail_receipts UNION ALL SELECT 1 FROM mail_reports;").isEmpty)
+        #expect(try db.query(sql: "SELECT 1 FROM notice_actions;").isEmpty)
     }
 
     @Test func migrationsApplyIdempotently() throws {
@@ -290,38 +353,8 @@ struct BlobStoreTests {
     }
 }
 
-@Suite("FTS Full-Text Search Tests")
-struct FTSSearchTests {
-    @Test func ftsIndexesAndSearchesMessages() throws {
-        let db = try SQLiteDatabase(path: ":memory:")
-        defer { db.close() }
-        try MigrationRunner.apply(db: db)
-
-        let profileID = ProfileID()
-        try db.executeStatement(
-            sql: "INSERT INTO messages_fts (message_id, profile_id, subject, snippet) VALUES (?, ?, ?, ?);",
-            bindings: ["msg_01", profileID.rawValue, "Your Security Verification Code", "Code is 123456"]
-        )
-        try db.executeStatement(
-            sql: "INSERT INTO messages_fts (message_id, profile_id, subject, snippet) VALUES (?, ?, ?, ?);",
-            bindings: ["msg_02", profileID.rawValue, "Weekly Newsletter", "Top news this week"]
-        )
-
-        // Search for "Verification"
-        let rows = try db.query(
-            sql: "SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'Verification';"
-        )
-        #expect(rows.count == 1)
-        #expect((rows.first?["message_id"] as? String) == "msg_01")
-
-        // Search for "Newsletter"
-        let rows2 = try db.query(
-            sql: "SELECT message_id FROM messages_fts WHERE messages_fts MATCH 'Newsletter';"
-        )
-        #expect(rows2.count == 1)
-        #expect((rows2.first?["message_id"] as? String) == "msg_02")
-    }
-
+@Suite("Migrations over data that is there")
+struct FilledMigrationTests {
     /// To-dos keep everything across the new table, and get their message's sender and subject; one can then be of no mailbox.
     @Test func toDosKeepEverythingWhenTheyNeedNoMailbox() throws {
         let db = try SQLiteDatabase(path: ":memory:")

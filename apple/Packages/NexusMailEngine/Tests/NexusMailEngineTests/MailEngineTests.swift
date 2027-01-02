@@ -24,6 +24,16 @@ struct MailEngineProtocolTests {
     }
 
 
+    /// The reader tells a message that cannot be parsed from a connection that failed by this reason alone.
+    @Test func aMessageThatCannotBeParsedIsMarked() {
+        func mapped(_ text: String) -> PlatformError {
+            GoMailEngine.map(NSError(domain: "go", code: 1, userInfo: [NSLocalizedDescriptionKey: text]))
+        }
+        #expect(mapped("malformed: the message could not be parsed").reason == PlatformErrorReason.messageUnreadable)
+        #expect(mapped("network: reset").reason == nil)
+        #expect(mapped("too_large: message exceeds the parse limit").code == .messageTooLarge)
+    }
+
     @Test func dtoSerializationRoundtrip() throws {
         let header = MessageHeaderDTO(
             uid: 42,

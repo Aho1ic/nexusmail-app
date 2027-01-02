@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +44,8 @@ type submissionSMTPBackend struct {
 	// oauth makes the server offer only XOAUTH2 (accepting the token "secret"); xoauth2 is the last exchange.
 	oauth   bool
 	xoauth2 *xoauth2Server
+	// refused is the one recipient that code answers; empty for all of them.
+	refused string
 }
 
 func (b *submissionSMTPBackend) NewSession(conn *gosmtp.Conn) (gosmtp.Session, error) {
@@ -111,7 +115,7 @@ func (s *submissionLoginServer) Next([]byte) ([]byte, bool, error) {
 }
 func (s *submissionSMTPSession) Mail(string, *gosmtp.MailOptions) error { return nil }
 func (s *submissionSMTPSession) Rcpt(address string, _ *gosmtp.RcptOptions) error {
-	if s.backend.code > 0 {
+	if s.backend.code > 0 && (s.backend.refused == "" || s.backend.refused == address) {
 		return &gosmtp.SMTPError{Code: s.backend.code, Message: "DO_NOT_EXPOSE_SERVER_PAYLOAD"}
 	}
 	s.backend.mu.Lock()
@@ -274,6 +278,23 @@ func TestSubmitClassifiesSMTPRejectionsAndAmbiguousCommit(t *testing.T) {
 	}
 }
 
+// Of several recipients the refused one is named by its place, and nothing was submitted.
+func TestSubmitSaysWhichRecipientWasRefused(t *testing.T) {
+	message := outgoingFixture()
+	message.To, message.CC, message.BCC = "Ann <ann@example.test>, bob@example.test", "", "carol@example.test"
+	for address, place := range map[string]int{"ann@example.test": 1, "bob@example.test": 2, "carol@example.test": 3} {
+		backend := &submissionSMTPBackend{code: 550, refused: address}
+		cfg := submissionSMTP(t, backend, "implicit")
+		result, encoded := submitFixture(t, cfg, nil, true, message, nil)
+		if result.Outcome != "permanent" || result.Stage != "rcpt-to" || result.Recipient != place {
+			t.Fatalf("%s: got %#v, want place %d", address, result, place)
+		}
+		if strings.Contains(encoded, address) || backend.received != nil {
+			t.Fatal("the result names the address, or the message was handed over")
+		}
+	}
+}
+
 func TestSubmitRefusesUntrustedTLS(t *testing.T) {
 	backend := &submissionSMTPBackend{}
 	cfg := submissionSMTP(t, backend, "implicit")
@@ -366,13 +387,44 @@ func TestSubmitAppendsExactAcceptedMIMEToRealSentMailbox(t *testing.T) {
 		select {
 		case data := <-appended:
 			backend.mu.Lock()
-			equal := bytes.Equal(data, backend.received)
+			sent := backend.received
 			backend.mu.Unlock()
-			if !equal {
-				t.Fatal("Sent APPEND differed from accepted SMTP MIME")
+			// What was delivered names nobody it went to blindly; the person's own copy says so in a header of its own,
+			// and is otherwise the same document.
+			if bytes.Contains(sent, []byte("private-bcc")) || bytes.Contains(bytes.ToLower(sent), []byte("bcc:")) {
+				t.Fatal("the delivered message names a Bcc recipient")
+			}
+			if want := append([]byte("Bcc: <private-bcc@example.test>\r\n"), sent...); !bytes.Equal(data, want) {
+				t.Fatalf("Sent APPEND differed from accepted SMTP MIME with its Bcc header:\n%s", data)
 			}
 		case <-time.After(time.Second):
 			t.Fatal("Sent APPEND did not arrive")
+		}
+	}
+}
+
+// Some mailboxes are set to file what they send themselves, whatever the preset says: the copy they made is found, by the
+// server's search or, where that answers with nothing, among the newest messages.
+func TestSubmitLeavesACopyTheServerMadeItselfAlone(t *testing.T) {
+	others := make([]string, 0, 12)
+	for n := range 12 {
+		others = append(others, fmt.Sprintf("<other-%d@example.test>", n))
+	}
+	for _, headerSearch := range []bool{true, false} {
+		for _, saved := range []bool{true, false} {
+			filed := others
+			if saved {
+				filed = append(slices.Clone(others), "<stable-id@example.test>")
+			}
+			smtp := submissionSMTP(t, &submissionSMTPBackend{}, "implicit")
+			imap, user := sentCopyServerSearching(t, false, headerSearch, filed, sentCopySent)
+			result, _ := submitFixture(t, smtp, imap, false, outgoingFixture(), nil)
+			if result.Outcome != "sent" || result.SentArchiveFailed {
+				t.Fatalf("unexpected result %#v", result)
+			}
+			if got := mailboxCount(t, user, "Sent"); got != 13 {
+				t.Errorf("search %v, saved by the server %v: %d messages in Sent, want 13", headerSearch, saved, got)
+			}
 		}
 	}
 }

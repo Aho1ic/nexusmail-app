@@ -146,6 +146,33 @@ func TestOAuthCallbackReplayCreatesNoSecondAccount(t *testing.T) {
 	}
 }
 
+// Every failure came back as exchange_failed, and nothing was logged: an owner whose Azure application lacks a
+// permission could not find out which. Both ways of finishing name the same causes.
+func TestOAuthFailureNamesTheSettingToCheck(t *testing.T) {
+	for reason, tokenBody := range map[string]string{
+		"scope_missing":    `{"access_token":"a","token_type":"Bearer","refresh_token":"r","scope":"openid email","expires_in":3600}`,
+		"no_refresh_token": `{"access_token":"a","token_type":"Bearer","scope":"https://mail.google.com/","expires_in":3600}`,
+		"client_rejected":  `{"error":"invalid_client","error_description":"the secret has expired"}`,
+		"exchange_failed":  `{"error":"invalid_grant"}`,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			h := newHarness(t)
+			transport := &oauthStubTransport{tokenBody: tokenBody, userBody: `{"email":"user@gmail.com"}`}
+			response := callbackWith(h, transport, "/api/v1/oauth/gmail/callback?state="+configureOAuth(t, h)+"&code=auth-code")
+			if location := response.Header().Get("Location"); location != "/?oauth=error&reason="+reason {
+				t.Errorf("Location = %q, want reason %s", location, reason)
+			}
+			envelope := h.expectError(h.doOAuthCode(transport, "gmail", map[string]any{"state": configureOAuth(t, h), "code": "auth-code"}), 400, reason)
+			if strings.Contains(envelope.Error.Message, "expired") {
+				t.Errorf("message = %q carries the provider's text", envelope.Error.Message)
+			}
+			if emails := listAccountEmails(t, h); len(emails) != 0 {
+				t.Errorf("accounts = %v", emails)
+			}
+		})
+	}
+}
+
 func listAccountEmails(t *testing.T, h *harness) []string {
 	t.Helper()
 	accounts, err := h.repo.ListAccounts(h.server.appCtx)

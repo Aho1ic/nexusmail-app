@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,10 +21,17 @@ import (
 	"nexusmail/internal/storage"
 )
 
-type recordingWebhook struct{ cfgs []notify.WebhookActionConfig }
+type recordingWebhook struct {
+	cfgs []notify.WebhookActionConfig
+	// status is what the receiver answers, 200 when unset.
+	status int
+}
 
 func (f *recordingWebhook) Send(_ context.Context, cfg notify.WebhookActionConfig, _ string) (int, error) {
 	f.cfgs = append(f.cfgs, cfg)
+	if f.status != 0 {
+		return f.status, nil
+	}
 	return 200, nil
 }
 
@@ -130,6 +139,116 @@ func TestPolicyEngineInvalidJSONFailsClosed(t *testing.T) {
 	}
 	if invalid != 2 {
 		t.Fatalf("expected two invalid-policy logs, got %d (%+v)", invalid, logs.Items)
+	}
+}
+
+// The log showed a green ok for a receiver that answered 401 or 500, so a webhook that delivered nothing looked fine.
+func TestWebhookAnswerDecidesTheLoggedStatus(t *testing.T) {
+	for answer, want := range map[int]string{200: "ok", 204: "ok", 304: "failed", 401: "failed", 500: "failed"} {
+		repo, blobStore, _, _ := setupTestServices(t)
+		ctx := context.Background()
+		pe := NewPolicyEngine(repo, repo, repo, nil, blobStore, nil, nil, "inst", false)
+		pe.webhook = &recordingWebhook{status: answer}
+		policy := domain.MailPolicy{
+			Name: "hook", Enabled: true, ConditionMode: "all", ConditionsJSON: `[]`,
+			ActionsJSON: `[{"id":"a1","type":"webhook","config":{"url":"https://hook.example"}}]`,
+		}
+		if err := repo.CreateMailPolicy(ctx, &policy); err != nil {
+			t.Fatal(err)
+		}
+		pe.processMessage(ctx, domain.TempMessage{ID: 1, Recipients: "x@y.test", Subject: "s"})
+		logs, err := repo.ListGatewayLogs(ctx, ports.GatewayLogFilter{Module: "policy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(logs.Items) != 1 || logs.Items[0].Status != want || logs.Items[0].Message != fmt.Sprintf("HTTP %d", answer) {
+			t.Errorf("answer %d: logs = %+v, want one %s", answer, logs.Items, want)
+		}
+	}
+}
+
+// blockingWebhook holds its first call until released, so messages pile up behind it.
+type blockingWebhook struct {
+	entered chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+	// cut is the error of the context a call ended on, nil when it was let finish.
+	cut atomic.Pointer[error]
+}
+
+func (f *blockingWebhook) Send(ctx context.Context, _ notify.WebhookActionConfig, _ string) (int, error) {
+	f.calls.Add(1)
+	f.entered <- struct{}{}
+	select {
+	case <-f.release:
+		return 200, nil
+	case <-ctx.Done():
+		err := ctx.Err()
+		f.cut.Store(&err)
+		return 0, err
+	}
+}
+
+// Mail waiting for its policies when the server was stopped, for an image update say, was forgotten: stored,
+// acknowledged to the sender, and neither forwarded nor mentioned in the log.
+func TestPolicyQueueIsEmptiedWhenTheServerStops(t *testing.T) {
+	const messages = 7
+	run := func(t *testing.T, grace time.Duration, finish bool) (*blockingWebhook, []domain.GatewayLog) {
+		repo, blobStore, _, _ := setupTestServices(t)
+		policy := domain.MailPolicy{
+			Name: "hook", Enabled: true, ConditionMode: "all", ConditionsJSON: `[]`,
+			ActionsJSON: `[{"id":"a1","type":"webhook","config":{"url":"https://hook.example"}}]`,
+		}
+		if err := repo.CreateMailPolicy(context.Background(), &policy); err != nil {
+			t.Fatal(err)
+		}
+		hook := &blockingWebhook{entered: make(chan struct{}, messages), release: make(chan struct{})}
+		pe := NewPolicyEngine(repo, repo, repo, nil, blobStore, nil, nil, "inst", false)
+		pe.webhook, pe.grace = hook, grace
+		ctx, stop := context.WithCancel(context.Background())
+		defer stop()
+		pe.Start(ctx)
+		for id := int64(1); id <= messages; id++ {
+			pe.Enqueue(domain.TempMessage{ID: id, Recipients: "x@y.test"})
+		}
+		// Every worker is in the middle of a delivery and the rest are waiting.
+		for range 4 {
+			<-hook.entered
+		}
+		stop()
+		if finish {
+			close(hook.release)
+		}
+		pe.Stop()
+		// Mail that arrives while the listener is still closing.
+		pe.Enqueue(domain.TempMessage{ID: messages + 1, Recipients: "late@y.test"})
+		logs, err := repo.ListGatewayLogs(context.Background(), ports.GatewayLogFilter{Module: "policy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hook, logs.Items
+	}
+	count := func(logs []domain.GatewayLog, status string) (n int) {
+		for _, entry := range logs {
+			if entry.Status == status {
+				n++
+			}
+		}
+		return n
+	}
+
+	hook, logs := run(t, time.Minute, true)
+	if hook.calls.Load() != messages || hook.cut.Load() != nil {
+		t.Errorf("delivered %d of %d, cut off: %v", hook.calls.Load(), messages, hook.cut.Load())
+	}
+	if count(logs, "ok") != messages || count(logs, "dropped") != 1 {
+		t.Errorf("logs = %+v, want %d ok and the late one dropped", logs, messages)
+	}
+
+	// A receiver that does not answer: the shutdown ends, and nothing goes missing without a word.
+	_, logs = run(t, 50*time.Millisecond, false)
+	if count(logs, "failed") != 4 || count(logs, "dropped") != messages-4+1 {
+		t.Errorf("logs = %+v, want 4 failed and %d dropped", logs, messages-4+1)
 	}
 }
 

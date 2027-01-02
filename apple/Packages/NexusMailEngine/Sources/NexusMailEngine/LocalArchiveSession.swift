@@ -41,7 +41,7 @@ public actor LocalArchiveSession: MailEngineSession {
         return MessageHeaderDTO(
             uid: uid, messageId: parsed.messageId, from: parsed.from, subject: parsed.subject, dateMs: parsed.dateMs,
             flags: [], sizeBytes: Int64(raw.count), hasAttachments: parsed.hasAttachments, inReplyTo: parsed.inReplyTo,
-            to: parsed.to, cc: parsed.cc, isBulk: parsed.isBulk
+            to: parsed.to, cc: parsed.cc, isBulk: parsed.isBulk, asksReceipt: parsed.asksReceipt, report: parsed.report, replyTo: parsed.replyTo
         )
     }
 

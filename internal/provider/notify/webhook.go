@@ -30,6 +30,9 @@ type WebhookActionConfig struct {
 	Body      string          `json:"body"`
 	TimeoutMS int             `json:"timeout_ms"`
 	Sign      bool            `json:"sign"`
+	// DeliveryID goes along as X-Nexus-Delivery, the same each time the same action is tried for the same message: a
+	// receiver whose answer was lost knows by it that it has the message already.
+	DeliveryID string `json:"-"`
 }
 
 type WebhookSender struct {
@@ -94,6 +97,9 @@ func (w *WebhookSender) Send(ctx context.Context, cfg WebhookActionConfig, secre
 		req.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	}
 
+	if cfg.DeliveryID != "" {
+		req.Header.Set("X-Nexus-Delivery", cfg.DeliveryID)
+	}
 	for _, h := range cfg.Headers {
 		req.Header.Set(h.Key, h.Value)
 	}
@@ -117,6 +123,24 @@ func (w *WebhookSender) Send(ctx context.Context, cfg WebhookActionConfig, secre
 	return resp.StatusCode, nil
 }
 
+// MayPass reports whether a failed delivery is worth another try later: the other side was out of reach, busy or broken. What
+// it refused, and what this side refuses to do, will be refused again. status is the answer's, 0 without one.
+func MayPass(status int, err error) bool {
+	var refused StatusError
+	if errors.As(err, &refused) {
+		status, err = int(refused), nil
+	}
+	if err != nil {
+		var malformed *url.Error
+		return !errors.Is(err, ErrPrivateIPBlocked) && !errors.Is(err, errRedirectRefused) && !errors.Is(err, errTooManyRedirects) &&
+			!(errors.As(err, &malformed) && malformed.Op == "parse")
+	}
+	return status >= 500 || status == http.StatusRequestTimeout || status == http.StatusTooEarly || status == http.StatusTooManyRequests
+}
+
+// errTooManyRedirects ends a webhook that is sent in circles.
+var errTooManyRedirects = errors.New("webhook stopped after too many redirects")
+
 // errRedirectRefused is what a webhook gets for a redirect off its own origin.
 var errRedirectRefused = errors.New("webhook redirect to another origin refused")
 
@@ -132,7 +156,7 @@ const maxWebhookRedirects = 3
 // says the delivery did not happen.
 func sameOriginRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxWebhookRedirects {
-		return errors.New("webhook stopped after too many redirects")
+		return errTooManyRedirects
 	}
 	if !sameOrigin(via[0].URL, req.URL) {
 		return errRedirectRefused

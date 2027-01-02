@@ -16,7 +16,9 @@
 // from any other page that happens to hold a handle on this window — cannot
 // impersonate a completed authorization.
 
-export type OAuthResult = { status: 'success' | 'error'; reason?: string }
+// signedInAs is the address that gave the consent when it was not the account's own (reason wrong_account). The server
+// puts it in the fragment, which stays out of every request log.
+export type OAuthResult = { status: 'success' | 'error'; reason?: string; signedInAs?: string }
 
 const messageSource = 'nexusmail-oauth'
 
@@ -32,6 +34,8 @@ export function relayOAuthResultToOpener(): boolean {
   const result: OAuthResult = { status }
   const reason = params.get('reason')
   if (reason) result.reason = reason
+  const signedInAs = new URLSearchParams((location.hash ?? '').slice(1)).get('signed-in-as')
+  if (signedInAs) result.signedInAs = signedInAs
   window.opener.postMessage({ source: messageSource, ...result }, location.origin)
   window.close()
   return true
@@ -40,10 +44,10 @@ export function relayOAuthResultToOpener(): boolean {
 export function onOAuthResult(listener: (result: OAuthResult) => void): () => void {
   const handler = (event: MessageEvent) => {
     if (event.origin !== location.origin) return
-    const data = event.data as { source?: unknown; status?: unknown; reason?: unknown } | null
+    const data = event.data as { source?: unknown; status?: unknown; reason?: unknown; signedInAs?: unknown } | null
     if (!data || data.source !== messageSource) return
     if (data.status !== 'success' && data.status !== 'error') return
-    listener({ status: data.status, reason: typeof data.reason === 'string' ? data.reason : undefined })
+    listener({ status: data.status, reason: typeof data.reason === 'string' ? data.reason : undefined, signedInAs: typeof data.signedInAs === 'string' ? data.signedInAs : undefined })
   }
   window.addEventListener('message', handler)
   return () => window.removeEventListener('message', handler)

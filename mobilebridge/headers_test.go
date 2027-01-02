@@ -88,8 +88,8 @@ func TestFetchHeadersReadsRawHeaderNotEnvelope(t *testing.T) {
 	if !row.HasAttachments {
 		t.Error("multipart/mixed lost its attachment hint")
 	}
-	if row.DateMs == 0 {
-		t.Error("DateMs is zero")
+	if row.DateMs == 0 || row.ArrivedMs != 0 {
+		t.Errorf("DateMs = %d, ArrivedMs = %d: the first is the server's time, and there is no other", row.DateMs, row.ArrivedMs)
 	}
 }
 

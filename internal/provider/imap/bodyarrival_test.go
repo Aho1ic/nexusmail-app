@@ -4,6 +4,7 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -157,5 +158,44 @@ func TestForegroundBodyFetchDoesNotQueueBehindPrefetch(t *testing.T) {
 	}
 	if worst > 1 {
 		t.Errorf("the foreground fetch of message %d waited for %d background fetches, want at most 1", worstID, worst)
+	}
+}
+
+// The cache lets go of old sources. Reading one again brings the same bytes back and links them, so the next look needs no
+// provider.
+func TestFetchRawBringsBackWhatTheCacheLetGo(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := h.supervisor.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.supervisor.Stop)
+	raw := rawMessage("source again")
+	if _, err := h.user.Append("INBOX", literal{strings.NewReader(raw)}, &goimap.AppendOptions{Time: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	messageID := waitForMessage(t, h)
+	waitFor(t, 30*time.Second, func() bool {
+		message, _, err := h.repo.GetMessage(ctx, messageID)
+		return err == nil && message.BodyState == "ready"
+	})
+	before, _, err := h.repo.GetMessage(ctx, messageID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.repo.UpdateMessageBody(ctx, messageID, before.BodyText, before.BodyHTML, before.Snippet, nil); err != nil {
+		t.Fatal(err)
+	}
+	blob, err := h.supervisor.FetchRaw(ctx, messageID)
+	if err != nil || blob.SizeBytes != int64(len(raw)) {
+		t.Fatalf("FetchRaw = %d bytes, %v; want %d", blob.SizeBytes, err, len(raw))
+	}
+	after, _, err := h.repo.GetMessage(ctx, messageID)
+	if err != nil || after.RawBlobID == nil || *after.RawBlobID != blob.ID || after.BodyText != before.BodyText {
+		t.Fatalf("after = %+v (%v)", after, err)
+	}
+	if _, err := h.supervisor.FetchRaw(ctx, messageID+100); !errors.Is(err, ports.ErrNotFound) {
+		t.Fatalf("an unknown message = %v", err)
 	}
 }

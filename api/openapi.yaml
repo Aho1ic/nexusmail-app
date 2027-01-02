@@ -6,7 +6,8 @@ info:
     Single-user unified mail gateway. Browser clients use a session cookie and CSRF token; external clients use
     X-API-Key, or a personal API token (`Authorization: Bearer nmat_…`) that reaches only the operations its scopes
     list: each operation a token may call says which scope it needs in `x-token-scope`, and every other operation
-    answers a token 403 token_route_forbidden. A session cookie is refused three distinct ways: 401 unauthorized when the session does not exist or
+    answers a token 403 token_route_forbidden. While signing in to the web page asks for a code of an authenticator app,
+    X-API-Key is refused with 403 api_key_signs_in_only; tokens go on working. A session cookie is refused three distinct ways: 401 unauthorized when the session does not exist or
     has expired, 403 csrf_mismatch when the session is live but a write carries another CSRF token (or none), and
     503 session_check_failed when the session store could not answer.
 servers:
@@ -23,7 +24,9 @@ paths:
       description: >-
         The request body is limited to 4 KiB before it is decoded, for a declared Content-Length and a chunked body
         alike; larger bodies answer 413 payload_too_large. Session token and CSRF hashes are keyed to the API key in
-        effect, so rotating NEXUSMAIL_API_KEY ends every session created before the rotation.
+        effect, so rotating NEXUSMAIL_API_KEY ends every session created before the rotation. When the owner turned
+        sign-in codes on, the right key without `code` answers 401 sign_in_code_required, and a code that is not right 401
+        sign_in_code_wrong; too many of those answer 429 rate_limited.
       requestBody:
         required: true
         content:
@@ -33,6 +36,9 @@ paths:
               required: [api_key]
               properties:
                 api_key: { type: string, minLength: 32 }
+                code:
+                  type: string
+                  description: Six digits of the authenticator app, or a recovery code.
       responses:
         '201':
           description: Session created
@@ -65,6 +71,86 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
+  /api/v1/auth/sign-in-code:
+    get:
+      summary: Whether signing in to the web page asks for a code
+      description: Only for the web page's own session, as the rest of this path and the backup.
+      responses:
+        '200':
+          description: The state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [enabled, recovery_codes_left]
+                properties:
+                  enabled: { type: boolean }
+                  recovery_codes_left: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Turn it on with the first code of the new secret
+      description: >-
+        Ends every other web session. The recovery codes are in this answer and nowhere else. 409 sign_in_setup_expired when
+        no setup of the last ten minutes waits for a code.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        '200':
+          description: It is on
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recovery_codes]
+                properties:
+                  recovery_codes: { type: array, items: { type: string } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    delete:
+      summary: Turn it off with a code or a recovery code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string }
+      responses:
+        '204': { description: It is off }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /api/v1/auth/sign-in-code/setup:
+    post:
+      summary: Make a secret for an authenticator app
+      description: Nothing is asked for until POST /api/v1/auth/sign-in-code got a code made with it.
+      responses:
+        '200':
+          description: The secret
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secret, otpauth_url]
+                properties:
+                  secret: { type: string }
+                  otpauth_url: { type: string }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/v1/accounts:
     get:
       x-token-scope: mail.read
@@ -106,6 +192,11 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '409':
+          description: >-
+            `account_exists`: the address is already connected. Its credential is
+            replaced through `POST /api/v1/accounts/{id}/credential`.
+          content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
   /api/v1/oauth/{provider}/authorize:
     post:
       summary: Start an OAuth flow and return the consent URL to the caller
@@ -124,6 +215,13 @@ paths:
               type: object
               properties:
                 display_name: { type: string }
+                account_id:
+                  type: integer
+                  format: int64
+                  description: >-
+                    Sign in again to this connected account instead of adding a new
+                    one. 404 when it does not exist, 400 when it belongs to another
+                    provider.
       responses:
         '200':
           description: Consent URL and the state that pairs with it
@@ -139,6 +237,7 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
   /api/v1/oauth/{provider}/callback:
     get:
       security: []
@@ -148,9 +247,16 @@ paths:
         here is the consent popup the client is waiting on, and it reads the outcome
         from the query string before closing itself. Success redirects to
         `/?oauth=success`. Every failure redirects to `/?oauth=error&reason=<cause>`,
-        where the cause is the provider's own error code, `exchange_failed` when the
-        state is unknown or expired or the code exchange fails, or
-        `account_rejected` when the address is already connected.
+        where the cause is the provider's own error code, `scope_missing` when the
+        consent does not cover the mailbox, `no_refresh_token` when it cannot be
+        renewed, `client_rejected` when the provider refused the client id or secret,
+        `exchange_failed` when the state is unknown or expired or the code exchange
+        fails for another reason, `wrong_account` when
+        an account was being signed in to again and another address gave the consent,
+        or `account_rejected` when the account could not be stored. `wrong_account`
+        names that address in the fragment, as `#signed-in-as=<address>`, and leaves
+        the account as it was. A consent for an address that is already connected
+        replaces that account's refresh token.
       parameters:
         - { $ref: '#/components/parameters/Provider' }
         - { in: query, name: state, required: true, schema: { type: string } }
@@ -167,7 +273,12 @@ paths:
         whose query string is parsed server-side. `state` comes from the authorize
         call and is single-use — an expired state, a rejected code or a failed
         exchange all consume it and answer 400, so the client must call authorize
-        again for a fresh one. 409 means the address is already connected.
+        again for a fresh one. The code is `invalid_request` for the state, otherwise
+        `scope_missing`, `no_refresh_token`, `client_rejected` or `exchange_failed` as
+        on the callback. An address that is already connected gets the new
+        refresh token and answers 200. 409 `wrong_account` means the authorize call
+        named an account and another address gave the consent; details.signed_in_as
+        is that address, and nothing was changed.
       parameters: [ { $ref: '#/components/parameters/Provider' } ]
       requestBody:
         required: true
@@ -180,6 +291,9 @@ paths:
                 state: { type: string, description: State returned by the authorize call }
                 code: { type: string, description: Bare authorization code or the full redirect URL carrying it }
       responses:
+        '200':
+          description: Connected account signed in again
+          content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } }
         '201':
           description: Account connected
           content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } }
@@ -250,6 +364,42 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+  /api/v1/accounts/{id}/credential:
+    post:
+      summary: Give a connected account a new credential in place
+      description: >-
+        For an authorization code or app password that was replaced, and for a
+        consent that expired or was withdrawn. The account keeps its mail, folders
+        and drafts. A password account signs in once with the new credential before
+        it is stored: 400 `credential_rejected` means the provider refused it, 503
+        `provider_unavailable` that the provider could not be asked; the stored one
+        is unchanged in both. An oauth2 account ignores the body and answers 202
+        with the consent URL, as adding one does.
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password: { type: string, writeOnly: true, description: New authorization code or app password }
+      responses:
+        '200':
+          description: Credential stored and the account connecting again
+          content: { application/json: { schema: { $ref: '#/components/schemas/Account' } } }
+        '202':
+          description: OAuth authorization required
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { authorization_url: { type: string, format: uri } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
   /api/v1/accounts/{id}/mailboxes:
     get:
       x-token-scope: mail.read
@@ -276,8 +426,10 @@ paths:
         - { in: query, name: is_read, schema: { type: boolean } }
         - { in: query, name: is_starred, description: Only starred (favourited) messages; the starred view spans every account and folder, schema: { type: boolean } }
         - { in: query, name: has_attachments, description: Only mail with (true) or without (false) attachments; a scope like is_starred, so unread_total honours it, schema: { type: boolean } }
+        - { in: query, name: since, description: 'Only mail received at or after this time, in milliseconds; a scope like is_starred', schema: { type: integer, format: int64, minimum: 1 } }
+        - { in: query, name: until, description: Only mail received at or before this time, schema: { type: integer, format: int64, minimum: 1 } }
         - { in: query, name: sender, description: Narrow to one sender mailbox address (case-insensitive substring match on from_json/sender); used by the sender-stack pane, schema: { type: string } }
-        - { in: query, name: query, schema: { type: string } }
+        - { in: query, name: query, description: "Words that all have to be found, each anywhere in the subject, sender, recipients, body or the name of an attached file (not of a picture the body shows); double quotes keep a phrase together", schema: { type: string } }
         - { in: query, name: cursor, schema: { type: string } }
         - in: query
           name: limit
@@ -322,6 +474,8 @@ paths:
         - { in: query, name: has_attachments, schema: { type: boolean } }
         - { in: query, name: query, description: Same full-text term as the feed; restricts the pass to the matching messages, schema: { type: string } }
         - { in: query, name: sender, description: Same sender filter as the feed, schema: { type: string } }
+        - { in: query, name: since, description: Same as the feed, schema: { type: integer, format: int64, minimum: 1 } }
+        - { in: query, name: until, description: Same as the feed, schema: { type: integer, format: int64, minimum: 1 } }
       responses:
         '200':
           description: Number of messages marked read
@@ -337,11 +491,72 @@ paths:
         '503': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
+  /api/v1/messages/batch:
+    post:
+      summary: Change or move many messages at once
+      description: >-
+        What PATCH /api/v1/messages/{id} does to one message, done to each of ids in turn, with the same rules for the
+        body. A message the provider refuses does not stop the rest: it is named in failed and left as it was. The work
+        goes on when the client disconnects, so a page that is closing can hand over what is left in one request. One
+        MESSAGE_UPDATED event with bulk true follows. Not open to API tokens.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids: { type: array, minItems: 1, maxItems: 500, items: { type: integer, format: int64 } }
+                is_read: { type: boolean }
+                is_starred: { type: boolean }
+                archive: { type: boolean }
+                junk: { type: boolean }
+                trash: { type: boolean }
+                mailbox_id: { type: integer, format: int64, minimum: 1 }
+      responses:
+        '200':
+          description: What became of each message
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [done, failed]
+                properties:
+                  done: { type: array, items: { type: integer, format: int64 } }
+                  failed:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, code]
+                      properties:
+                        id: { type: integer, format: int64 }
+                        code: { type: string, description: The machine code an error of this kind has, example: provider_unavailable }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/messages/{id}/raw:
+    get:
+      summary: Download a message as the provider sent it
+      description: >-
+        From the copy kept here, or from the provider again when the cache has let it go. Always an attachment, never a
+        page. 404 for a local sent copy, which has no source at the provider. Not open to API tokens.
+      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      responses:
+        '200':
+          description: Raw EML
+          content:
+            message/rfc822: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
   /api/v1/messages/{id}:
     get:
       x-token-scope: mail.read
       summary: Read a message; queues body retrieval when necessary
-      parameters: [ { $ref: '#/components/parameters/ID' } ]
+      parameters:
+        - { $ref: '#/components/parameters/ID' }
+        - { in: query, name: earlier, description: "fold puts the history a reply quotes into one closed <details data-nexusmail-earlier> in body_html, its value the number of letters in it or empty; left out, body_html comes unfolded", schema: { type: string, enum: [fold] } }
       responses:
         '200': { $ref: '#/components/responses/MessageDetail' }
         '202': { $ref: '#/components/responses/MessageDetail' }
@@ -706,7 +921,9 @@ paths:
       summary: Create a personal API token
       description: >-
         The token is in this answer only (Cache-Control no-store); the server keeps its SHA-256. Every token expires.
-        At most 20 tokens (409 api_token_limit).
+        At most 20 tokens (409 api_token_limit). account_ids and temp_mailbox_ids make it one for these mailboxes only: lists
+        leave the others out, and anything else of theirs is answered like something that does not exist. Empty or absent is
+        every mailbox, those added later included.
       requestBody:
         required: true
         content:
@@ -719,6 +936,8 @@ paths:
                 name: { type: string, minLength: 1, maxLength: 40 }
                 scopes: { type: array, minItems: 1, items: { $ref: '#/components/schemas/APITokenScope' } }
                 expires_in_days: { type: integer, enum: [7, 30, 90, 365] }
+                account_ids: { type: array, maxItems: 50, items: { type: integer, format: int64 }, description: The accounts the mail scopes reach }
+                temp_mailbox_ids: { type: array, maxItems: 50, items: { type: integer, format: int64 }, description: The temporary mailboxes temp.read reaches }
       responses:
         '201':
           description: The new token, shown once
@@ -755,6 +974,109 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
+  /api/v1/diagnostics:
+    get:
+      summary: A report to send along when something does not work
+      description: |
+        Plain text: the version and system, counts, how each account does (by its number), and the latest warnings. It has no
+        address, name, folder, subject, server of the owner's or credential in it. API tokens cannot ask for it.
+      responses:
+        '200':
+          description: The report
+          content: { text/plain: { schema: { type: string } } }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /api/v1/backup:
+    get:
+      summary: How much a backup made now would hold
+      responses:
+        '200':
+          description: Counts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accounts: { type: integer }
+                  oauth_clients: { type: integer }
+                  domains: { type: integer }
+                  policies: { type: integer }
+                  push_targets: { type: integer }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+    post:
+      summary: Write the accounts and settings into a file under a passphrase
+      description: |
+        With credentials, so it asks for the API key again. Mail, drafts, API tokens, shares, paired devices and the sign-in
+        code are not in it. 409 backup_secrets_unreadable when a stored credential does not open with this server's master key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [api_key, passphrase]
+              properties:
+                api_key: { type: string }
+                passphrase: { type: string, minLength: 10 }
+                preferences:
+                  type: object
+                  description: The asking browser's settings, returned as they are by a restore.
+      responses:
+        '200':
+          description: The backup
+          content: { application/octet-stream: { schema: { type: string, format: binary } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /api/v1/backup/preview:
+    post:
+      summary: What restoring a backup would do
+      description: Changes nothing. 400 backup_passphrase_wrong, backup_unknown_file or backup_too_new.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, passphrase]
+              properties:
+                file: { type: string, format: binary }
+                passphrase: { type: string }
+      responses:
+        '200':
+          description: The plan
+          content: { application/json: { schema: { $ref: '#/components/schemas/BackupPlan' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+  /api/v1/backup/restore:
+    post:
+      summary: Add what is in a backup and missing here
+      description: What is there already stays as it is, so doing it again is the same as once.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, passphrase]
+              properties:
+                file: { type: string, format: binary }
+                passphrase: { type: string }
+      responses:
+        '200':
+          description: What was done
+          content: { application/json: { schema: { $ref: '#/components/schemas/BackupPlan' } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
   /api/v1/inbound/webhook:
     post:
       security: []
@@ -1503,6 +1825,19 @@ components:
               otp_code:
                 type: string
                 description: Verification code detected in the subject or body; absent when none was found. Derived on read, never stored.
+              phishing:
+                type: array
+                description: >-
+                  Signs that the message pretends to be from somebody else, danger first; absent when there are none, and on
+                  mail the account sent. Found from the message alone, on the server: no DNS, no request. Derived on read,
+                  never stored. Clients word each kind themselves and leave out kinds they do not know.
+                items: { $ref: '#/components/schemas/PhishingSignal' }
+              sender_verified:
+                type: boolean
+                description: >-
+                  True when the account's own provider found the message to be from the address it names, no phishing
+                  signal was found and it is not in the junk folder or the trash; absent otherwise. Only some providers
+                  write such results. Derived on read, never stored.
     Queued:
       description: Accepted for asynchronous delivery
       content:
@@ -1600,13 +1935,45 @@ components:
         mail.read lists accounts, folders and messages and reads them; mail.attachments downloads attachments;
         mail.organize marks read and starred, archives and moves (not to Trash, Junk, Drafts or Sent); mail.drafts
         writes plain-text drafts (not attachments, deleting or sending); temp.read reads temporary mailboxes.
+    BackupCount:
+      type: object
+      required: [added, kept, left_out]
+      properties:
+        added: { type: integer }
+        kept: { type: integer, description: Here already and left as they are. }
+        left_out: { type: integer, description: Not possible here. }
+    BackupPlan:
+      type: object
+      required: [created_at, accounts, oauth_clients, domains, policies, push_targets, has_preferences]
+      properties:
+        created_at: { type: integer, format: int64 }
+        accounts:
+          type: array
+          items:
+            type: object
+            properties:
+              backup_id: { type: integer, format: int64, description: The account's number in the backup. }
+              id: { type: integer, format: int64, description: Its number here; 0 before it was added. }
+              email: { type: string }
+              name: { type: string }
+              provider: { type: string }
+              added: { type: boolean }
+              sign_in_again: { type: boolean, description: Its OAuth client is not this server's. }
+        oauth_clients: { $ref: '#/components/schemas/BackupCount' }
+        domains: { $ref: '#/components/schemas/BackupCount' }
+        policies: { $ref: '#/components/schemas/BackupCount' }
+        push_targets: { $ref: '#/components/schemas/BackupCount' }
+        has_preferences: { type: boolean }
+        preferences: { type: object, description: Only from a restore. }
     APIToken:
       type: object
-      required: [id, name, scopes, created_at, expires_at, last_used_at, expired]
+      required: [id, name, scopes, account_ids, temp_mailbox_ids, created_at, expires_at, last_used_at, expired]
       properties:
         id: { type: string }
         name: { type: string }
         scopes: { type: array, items: { $ref: '#/components/schemas/APITokenScope' } }
+        account_ids: { type: array, items: { type: integer, format: int64 }, description: The accounts it is for; empty for all }
+        temp_mailbox_ids: { type: array, items: { type: integer, format: int64 }, description: The temporary mailboxes it is for; empty for all }
         created_at: { type: integer, format: int64 }
         expires_at: { type: integer, format: int64 }
         last_used_at: { type: integer, format: int64, description: 0 when never used; written at most once a minute }
@@ -1655,7 +2022,19 @@ components:
         - type: object
           properties:
             body_text: { type: string }
-            body_html: { type: string, description: Server-sanitized HTML }
+            body_html: { type: string, description: 'Server-sanitized HTML. Addresses of remote pictures wait in data-nexusmail-remote-src and data-nexusmail-remote-style-bg; of a picture that is only there to be counted nothing is left but <img data-nexusmail-tracker>.' }
+    PhishingSignal:
+      type: object
+      required: [kind, level]
+      properties:
+        kind:
+          type: string
+          enum: [hidden-characters, lookalike-letters, near-brand-domain, brand-display-name, display-name-address, link-text-mismatch, ip-link]
+        level: { type: string, enum: [danger, caution] }
+        brand: { type: string, description: The brand it is about, where there is one }
+        shown: { type: string, description: 'What the message shows: a display name, a link''s text' }
+        actual: { type: string, description: 'What is really there: the sender''s domain, the host a link goes to' }
+        href: { type: string, description: The link itself, for the two link kinds }
     Attachment:
       type: object
       properties:
@@ -1821,7 +2200,7 @@ components:
         subject: { type: string }
         snippet: { type: string }
         body_text: { type: string }
-        body_html: { type: string }
+        body_html: { type: string, description: 'Sanitized as body_html of a Message is, trackers left out too.' }
         otp_code: { type: [string, 'null'] }
         attachments_json:
           type: string
@@ -1836,12 +2215,20 @@ components:
         loop_detected: { type: boolean }
         received_at: { type: integer, format: int64 }
         created_at: { type: integer, format: int64 }
+        sign_in_link: { type: string, description: 'The one link that signs in or confirms an address; only on GET /api/v1/gateway/messages/{id}, absent when there is none or more than one' }
+        password_link: { type: string, description: The one link that sets a new password; as sign_in_link }
     PolicyCondition:
       type: object
       properties:
         field: { type: string, enum: [from, from_domain, to, domain, subject, content, has_attachments, has_otp] }
         operator: { type: string, enum: [contains, equals, starts_with, ends_with, regex] }
-        value: { type: string }
+        value:
+          type: string
+          description: >-
+            Must not be blank, except for has_attachments and has_otp where blank means false: saving a policy
+            with such a condition is refused with 400 `policy_invalid`. One stored earlier never matches, unless
+            condition_mode is all and another condition has a value: it is then evaluated as written, and the
+            others decide.
     PolicyAction:
       type: object
       properties:
@@ -1851,7 +2238,9 @@ components:
           type: object
           additionalProperties: true
           description: >-
-            For webhook: url, method, headers ([WebhookHeader]), body_type, body, timeout_ms, sign. A header with
+            For webhook: url, method, headers ([WebhookHeader]), body_type, body, timeout_ms, sign. A public url must
+            use https: a new or changed one that does not is refused with 400 `webhook_url_insecure` (details.host).
+            A url stored earlier keeps working. A header with
             secret=true is a reference: its value is sealed with the policy's secrets (submit it inline once, or
             through secrets.<id>.header_secrets) and comes back as an empty string. Removing the header or unmarking
             it drops the sealed value. Redirects are followed only within the configured origin (scheme, host, port),

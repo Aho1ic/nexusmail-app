@@ -174,31 +174,38 @@ func (s *Supervisor) moveToMailbox(ctx context.Context, client *imapclient.Clien
 	// behind on the server is one the user archived here and still sees in the
 	// provider's own web client. QQ advertises neither MOVE nor UIDPLUS on some
 	// connections, which is exactly the path that has to remove it.
+	//
+	// Without UIDPLUS only a plain EXPUNGE removes the source, and it removes every
+	// \Deleted message in the mailbox. When another client has deletes pending, the
+	// move is refused before anything is written: refused after the COPY, as it used
+	// to be, it left a duplicate in the destination (2026-12-01 R03).
 	uidPlus := client.Caps().Has(goimap.CapUIDPlus)
-	if !uidPlus {
-		// Without UIDPLUS only a plain EXPUNGE removes the source, and it removes
-		// every \Deleted message in the mailbox. When another client has deletes
-		// pending, the move is refused before anything is written: refused after
-		// the COPY, as it used to be, it left a duplicate in the destination
-		// (2026-12-01 R03).
-		safe, err := noPendingDeletes(client, 0)
-		if err != nil {
-			return err
-		}
-		if !safe {
-			return ports.Conflictf("cannot move the message: the mailbox has other messages marked deleted and the provider lacks UIDPLUS")
-		}
-	}
-	copyData, err := client.Copy(uidSet, destination.RemoteName).Wait()
+	left, err := s.sortLeftovers(ctx, client, location, destination)
 	if err != nil {
 		return err
 	}
-	if _, err = client.Store(uidSet, &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Collect(); err != nil {
+	var copyData *goimap.CopyData
+	if !left.copied {
+		if copyData, err = client.Copy(uidSet, destination.RemoteName).Wait(); err != nil {
+			return err
+		}
+	}
+	// takeBack ends the move after a step from here on. While the server still
+	// answers, the mark is taken off again: one that stays is in the way of every
+	// later move out of this mailbox.
+	takeBack := func(err error) error {
+		var answer *goimap.Error
+		if errors.As(err, &answer) {
+			_ = markDeleted(client, goimap.StoreFlagsDel, uidSet)
+		}
 		return err
+	}
+	if err = markDeleted(client, goimap.StoreFlagsAdd, uidSet); err != nil {
+		return takeBack(err)
 	}
 	if uidPlus {
 		if _, err = client.UIDExpunge(uidSet).Collect(); err != nil {
-			return err
+			return takeBack(err)
 		}
 	} else {
 		// Asked again just before the EXPUNGE: another client may have marked mail
@@ -207,16 +214,16 @@ func (s *Supervisor) moveToMailbox(ctx context.Context, client *imapclient.Clien
 		// move reported as not done; the copy already made stays in the
 		// destination. One round trip of exposure remains, which no command short
 		// of UIDPLUS or MOVE can close.
-		safe, err := noPendingDeletes(client, uint32(location.UID))
+		others, known, err := pendingDeletes(client, append(left.finish, goimap.UID(location.UID))...)
 		if err != nil {
-			return err
+			return takeBack(err)
 		}
-		if !safe {
-			_, _ = client.Store(uidSet, &goimap.StoreFlags{Op: goimap.StoreFlagsDel, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Collect()
+		if !known || len(others) > 0 {
+			_ = markDeleted(client, goimap.StoreFlagsDel, uidSet)
 			return ports.Conflictf("move left the message in place: another client marked messages deleted meanwhile and the provider lacks UIDPLUS")
 		}
 		if _, err = client.Expunge().Collect(); err != nil {
-			return err
+			return takeBack(err)
 		}
 	}
 	var destinationUID *uint32
@@ -256,42 +263,6 @@ func (s *Supervisor) findMoved(ctx context.Context, client *imapclient.Client, m
 	}
 	uid := uint32(slices.Max(uids))
 	return &uid
-}
-
-// noPendingDeletes reports whether the selected mailbox currently holds no
-// message flagged \Deleted, which is the precondition for a plain EXPUNGE being
-// equivalent to expunging one UID.
-//
-// It is deliberately conservative: only a search that came back and was empty
-// answers true. An error, or a response whose set cannot be read as UIDs, answers
-// false, because losing another client's pending deletes is worse than leaving one
-// archived message on the server.
-//
-// own, when not zero, is a UID this caller flagged itself and is allowed in the set.
-func noPendingDeletes(client *imapclient.Client, own uint32) (bool, error) {
-	data, err := client.UIDSearch(&goimap.SearchCriteria{Flag: []goimap.Flag{goimap.FlagDeleted}}, nil).Wait()
-	if err != nil {
-		return false, err
-	}
-	if data.All == nil {
-		return true, nil
-	}
-	set, ok := data.All.(goimap.UIDSet)
-	if !ok {
-		return false, nil
-	}
-	// A dynamic set ("*") is a server bug that AllUIDs would panic on; treat it as
-	// unknown rather than empty.
-	uids, ok := set.Nums()
-	if !ok {
-		return false, nil
-	}
-	for _, uid := range uids {
-		if uint32(uid) != own || own == 0 {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // archiveCandidateNames are the mailbox names tried when creating an archive

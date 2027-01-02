@@ -26,7 +26,18 @@ type stateEntry struct {
 	Provider    string
 	Verifier    string
 	DisplayName string
-	ExpiresAt   time.Time
+	// AccountID is the account a consent signs in to again, 0 for a new one. It is kept here and not in the
+	// callback's address, so nothing the browser sends can point a consent at another account.
+	AccountID int64
+	ExpiresAt time.Time
+}
+
+// Grant is what a completed consent gave: whose mailbox it opens, and the token that keeps opening it.
+type Grant struct {
+	Email        string
+	DisplayName  string
+	RefreshToken string
+	AccountID    int64
 }
 
 type cachedToken struct {
@@ -125,6 +136,16 @@ func (m *Manager) transportContext(ctx context.Context) context.Context {
 // to hand out — it is a CSRF nonce, not a credential, and the PKCE verifier that
 // makes the code redeemable never leaves this process.
 func (m *Manager) Start(provider, displayName string) (authURL, state string, err error) {
+	return m.start(provider, stateEntry{DisplayName: displayName})
+}
+
+// StartAgain is Start for an account that is already connected: the completed consent replaces its refresh token.
+// login_hint has the provider's page offer that address first.
+func (m *Manager) StartAgain(account domain.Account) (authURL, state string, err error) {
+	return m.start(account.Provider, stateEntry{DisplayName: account.DisplayName, AccountID: account.ID}, oauth2.SetAuthURLParam("login_hint", account.Email))
+}
+
+func (m *Manager) start(provider string, entry stateEntry, options ...oauth2.AuthCodeOption) (authURL, state string, err error) {
 	oauthConfig, err := m.providerConfig(provider)
 	if err != nil {
 		return "", "", err
@@ -133,23 +154,23 @@ func (m *Manager) Start(provider, displayName string) (authURL, state string, er
 	if err != nil {
 		return "", "", err
 	}
-	verifier := oauth2.GenerateVerifier()
+	entry.Provider, entry.Verifier, entry.ExpiresAt = provider, oauth2.GenerateVerifier(), time.Now().Add(10*time.Minute)
 	m.mu.Lock()
-	for key, entry := range m.states {
-		if time.Now().After(entry.ExpiresAt) {
+	for key, pending := range m.states {
+		if time.Now().After(pending.ExpiresAt) {
 			delete(m.states, key)
 		}
 	}
-	m.states[state] = stateEntry{Provider: provider, Verifier: verifier, DisplayName: displayName, ExpiresAt: time.Now().Add(10 * time.Minute)}
+	m.states[state] = entry
 	m.mu.Unlock()
-	options := []oauth2.AuthCodeOption{oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier)}
+	options = append(options, oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(entry.Verifier))
 	if provider == "gmail" {
 		options = append(options, oauth2.SetAuthURLParam("prompt", "consent"))
 	}
 	return oauthConfig.AuthCodeURL(state, options...), state, nil
 }
 
-func (m *Manager) Exchange(ctx context.Context, provider, state, code string) (email, displayName, refreshToken string, err error) {
+func (m *Manager) Exchange(ctx context.Context, provider, state, code string) (Grant, error) {
 	ctx = m.transportContext(ctx)
 	m.mu.Lock()
 	entry, ok := m.states[state]
@@ -161,27 +182,27 @@ func (m *Manager) Exchange(ctx context.Context, provider, state, code string) (e
 		// usual cause is a user finishing an authorization the callback already
 		// consumed, or one they left open too long. Both are retried by asking for a
 		// fresh authorization URL.
-		return "", "", "", ports.Invalidf("invalid or expired OAuth state")
+		return Grant{}, ports.Invalidf("invalid or expired OAuth state")
 	}
 	oauthConfig, err := m.providerConfig(provider)
 	if err != nil {
-		return "", "", "", err
+		return Grant{}, err
 	}
 	token, err := oauthConfig.Exchange(ctx, code, oauth2.VerifierOption(entry.Verifier))
 	if err != nil {
-		return "", "", "", fmt.Errorf("exchange OAuth code: %w", err)
+		return Grant{}, fmt.Errorf("exchange OAuth code: %w", err)
 	}
 	if token.RefreshToken == "" {
-		return "", "", "", errors.New("provider did not return a refresh token; revoke consent and try again")
+		return Grant{}, fmt.Errorf("%w; revoke consent and try again", ErrNoRefreshToken)
 	}
 	if err := verifyMailScope(provider, token); err != nil {
-		return "", "", "", err
+		return Grant{}, fmt.Errorf("%w: %w", ErrMailScopeMissing, err)
 	}
-	email, err = fetchEmail(ctx, oauthConfig.Client(ctx, token), provider)
+	email, err := fetchEmail(ctx, oauthConfig.Client(ctx, token), provider)
 	if err != nil {
-		return "", "", "", err
+		return Grant{}, err
 	}
-	return email, entry.DisplayName, token.RefreshToken, nil
+	return Grant{Email: email, DisplayName: entry.DisplayName, RefreshToken: token.RefreshToken, AccountID: entry.AccountID}, nil
 }
 
 func (m *Manager) AccessToken(ctx context.Context, account domain.Account, refreshToken string) (string, error) {
@@ -278,6 +299,29 @@ func classifyRefreshError(err error) error {
 // showing a failed authorization. It wraps ErrInvalidInput so any caller that only
 // classifies by the ports sentinels still answers 400.
 var ErrClientNotConfigured = fmt.Errorf("%w: OAuth client is not configured", ports.ErrInvalidInput)
+
+// What a completed consent can still lack. Both are settings of the deployment's own OAuth application, so the page
+// names them instead of reporting a failed exchange.
+var (
+	ErrNoRefreshToken   = errors.New("provider did not return a refresh token")
+	ErrMailScopeMissing = errors.New("consent does not cover the mailbox")
+)
+
+// FailureReason is the stable code for a failed Exchange, for the page that has to say what to do about it. The error
+// itself carries provider detail and belongs in the log.
+func FailureReason(err error) string {
+	var retrieve *oauth2.RetrieveError
+	switch {
+	case errors.Is(err, ErrMailScopeMissing):
+		return "scope_missing"
+	case errors.Is(err, ErrNoRefreshToken):
+		return "no_refresh_token"
+	case errors.As(err, &retrieve) && (retrieve.ErrorCode == "invalid_client" || retrieve.ErrorCode == "unauthorized_client"):
+		// A wrong secret, or one that ran out: Azure's end after two years at the latest.
+		return "client_rejected"
+	}
+	return "exchange_failed"
+}
 
 // providerEndpoints holds the per-provider halves of the OAuth config that do not
 // depend on which client credentials are in force. Splitting them out is what lets

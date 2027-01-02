@@ -3,6 +3,7 @@ package message
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"nexusmail/internal/domain"
@@ -465,5 +466,74 @@ func TestPatchRefusesToTrashALocalSentCopy(t *testing.T) {
 	}
 	if len(remote.trashCalls) != 0 || store.patchedID != 0 {
 		t.Fatal("refused trash had side effects")
+	}
+}
+
+// stubborn refuses to archive some messages and answers for the rest.
+type stubborn struct {
+	fakeRemote
+	refuses  map[int64]error
+	archived []int64
+}
+
+func (s *stubborn) Archive(_ context.Context, id int64) error {
+	if err := s.refuses[id]; err != nil {
+		return err
+	}
+	s.archived = append(s.archived, id)
+	return nil
+}
+
+// One message the provider refuses is no reason to leave the others where they are, and the caller learns which it was.
+func TestPatchManyGoesOnPastARefusal(t *testing.T) {
+	refused := ports.Unavailablef("no")
+	remote := &stubborn{refuses: map[int64]error{5: refused}}
+	events := &recorder{}
+	done, failed, err := New(&fakeStore{}, remote, events).PatchMany(context.Background(), []int64{4, 5, 6, 4}, ports.MessagePatch{}, Relocation{Archive: true})
+	if err != nil || !slices.Equal(done, []int64{4, 6}) || !slices.Equal(remote.archived, []int64{4, 6}) {
+		t.Fatalf("done = %v (%v), the provider was asked for %v", done, err, remote.archived)
+	}
+	if len(failed) != 1 || failed[0].ID != 5 || !errors.Is(failed[0].Err, refused) {
+		t.Fatalf("failed = %+v", failed)
+	}
+	if len(events.events) != 1 || events.events[0].Data.(map[string]any)["count"] != 2 {
+		t.Fatalf("events = %+v, want one for both", events.events)
+	}
+}
+
+func TestPatchManyStopsAskingWhenItsTimeIsUp(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	remote, events := &stubborn{}, &recorder{}
+	done, failed, err := New(&fakeStore{}, remote, events).PatchMany(ctx, []int64{1, 2}, ports.MessagePatch{}, Relocation{Archive: true})
+	if err != nil || len(done) != 0 || len(failed) != 2 || len(remote.archived) != 0 || len(events.events) != 0 {
+		t.Fatalf("done = %v, failed = %v, asked for %v, %d events (%v)", done, failed, remote.archived, len(events.events), err)
+	}
+}
+
+func TestPatchManyRefusesWhatItCannotMean(t *testing.T) {
+	service := New(&fakeStore{}, &stubborn{}, &recorder{})
+	many := make([]int64, BatchLimit+1)
+	for name, call := range map[string]func() error{
+		"nothing to do": func() error {
+			_, _, err := service.PatchMany(context.Background(), []int64{1}, ports.MessagePatch{}, Relocation{})
+			return err
+		},
+		"two places": func() error {
+			_, _, err := service.PatchMany(context.Background(), []int64{1}, ports.MessagePatch{}, Relocation{Archive: true, Trash: true})
+			return err
+		},
+		"no message": func() error {
+			_, _, err := service.PatchMany(context.Background(), nil, ports.MessagePatch{}, Relocation{Archive: true})
+			return err
+		},
+		"too many": func() error {
+			_, _, err := service.PatchMany(context.Background(), many, ports.MessagePatch{}, Relocation{Archive: true})
+			return err
+		},
+	} {
+		if err := call(); !errors.Is(err, ports.ErrInvalidInput) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

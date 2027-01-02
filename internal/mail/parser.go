@@ -127,6 +127,8 @@ type Parsed struct {
 	// RawText is the first text/plain part with its line ends normalized and nothing trimmed. Drafts are read back
 	// from it, since their formatting record counts every character; readers use Text.
 	RawText string
+	// Marked are the reservations, parcels and orders an HTML part names in its own markup (markedUp), which the cleaner takes out.
+	Marked []map[string]any
 }
 
 // maxCalendarBytes bounds the one calendar part read. Invitations are a few kilobytes; a recurring series with
@@ -182,8 +184,10 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 		InReplyTo:  strings.TrimSpace(entity.Header.Get("In-Reply-To")),
 		References: strings.Fields(entity.Header.Get("References")),
 	}
-	result.From, _ = parseAddressList(entity.Header.Get("From"))
-	result.ReplyTo, _ = parseAddressList(entity.Header.Get("Reply-To"))
+	// As the list reads them (ParseHeader): a sender written against the rules is the one not to lose. "service@paypal.com <x@evil.example>"
+	// without quotes is one, and read strictly it left a letter with no sender, and so with no warning.
+	result.From = lenientAddressList(entity.Header.Get("From"))
+	result.ReplyTo = lenientAddressList(entity.Header.Get("Reply-To"))
 	result.To, _ = parseAddressList(entity.Header.Get("To"))
 	result.CC, _ = parseAddressList(entity.Header.Get("Cc"))
 	result.BCC, _ = parseAddressList(entity.Header.Get("Bcc"))
@@ -193,6 +197,7 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 	// multipart onto its stack unconditionally.
 	var body bodyContent
 	var walkErr error
+	leaves := 0
 	levels := []*multipartLevel{}
 	closeLevel := func() {
 		closed := levels[len(levels)-1]
@@ -224,13 +229,17 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 		// returning, so it pairs nil only with EOF or a hard error, and both are
 		// handled here.
 		if err != nil && !isAdvisory(err) {
+			// The multipart ends here for us: its closing boundary is missing, or a part
+			// in it cannot be read. What stands around it goes on.
+			//
 			// A message cut off at the ceiling is reported by the multipart reader as a
 			// structural error, which it is — but the truncation is ours, so what was
 			// already parsed is returned instead of discarded.
-			if !capped.capped {
+			if walkErr == nil && !capped.capped {
 				walkErr = &ParseError{Stage: "part", err: fmt.Errorf("read MIME part: %w", err)}
 			}
-			break
+			closeLevel()
+			continue
 		}
 		if inner := openMultipart(part); inner != nil {
 			if len(levels) >= maxParsedMIMEDepth {
@@ -242,6 +251,7 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 			levels = append(levels, inner)
 			continue
 		}
+		leaves++
 		adopt := adopted < maxBodyParts && level.takes(part)
 		content := result.readTextPart(part, capped, limits, adopt)
 		// HTML that comes to nothing was cleaned all the same.
@@ -250,11 +260,10 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 		}
 		level.add(content, limits.PartBytes)
 	}
-	for len(levels) > 0 {
-		closeLevel()
-	}
 	result.Text, result.HTML = body.text, body.html
-	if walkErr != nil {
+	// Mail without its closing boundary is common enough, and refused as a whole it could never be opened, however often
+	// it was fetched again. Only one of which not a single part could be read is an error.
+	if walkErr != nil && leaves == 0 {
 		return result, walkErr
 	}
 	if result.Text == "" && result.HTML != "" {
@@ -267,21 +276,26 @@ func parse(reader io.Reader, limits Limits) (Parsed, error) {
 // readTextPart reads one leaf part and returns its text or HTML, or nothing when it is not body text. With adopt
 // false the part is only measured.
 func (result *Parsed) readTextPart(part *message.Entity, capped *cappedReader, limits Limits, adopt bool) bodyContent {
-	contentType, params, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
-	disposition, dispositionParams, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+	contentType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
+	disposition, _, _ := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+	filename := declaredFilename(part.Header)
 	// A calendar part is read even when it is an attachment: invitations often carry the event only as invite.ics.
-	if isCalendarPart(contentType, dispositionParams["filename"]+params["name"]) {
+	if isCalendarPart(contentType, filename) || isCalendarPart(contentType, headerParameter(part.Header.Get("Content-Type"), "name")) {
 		result.adoptCalendar(part, capped)
 		return bodyContent{}
 	}
 	// An attachment's body is never read here: it is fetched on demand by part path,
 	// and slurping it would both hold megabytes in memory and let a text/plain
-	// attachment stand in for the message body.
-	if disposition == "attachment" || dispositionParams["filename"] != "" || params["name"] != "" {
+	// attachment stand in for the message body. What counts as one is inspectAttachment's rule.
+	if disposition == "attachment" || filename != "" {
 		return bodyContent{}
 	}
 	limited := io.LimitReader(part.Body, limits.PartBytes+1)
 	body, readErr := io.ReadAll(limited)
+	// Base64 that stops within a group of four has lost its last letters, not its text.
+	if errors.Is(readErr, io.ErrUnexpectedEOF) {
+		readErr = nil
+	}
 	// capped means the message ceiling cut this body short, so what was read is a
 	// prefix of the real one rather than the whole part.
 	if readErr != nil || int64(len(body)) > limits.PartBytes || capped.capped {
@@ -301,15 +315,21 @@ func (result *Parsed) readTextPart(part *message.Entity, capped *cappedReader, l
 	// turned every non-ASCII Chinese body into mojibake — the main path for QQ and
 	// 163 mail. The one case it looked like it was handling, a charset go-message
 	// cannot decode, it could not have fixed either: that decoder is the same one.
+	// What is left as bytes that are not UTF-8 had no charset, or a wrong one, and readableText works out which.
 	switch strings.ToLower(contentType) {
 	case "text/plain", "":
-		raw := normalizeLineEnds(string(body))
+		raw := normalizeLineEnds(readableText(string(body)))
 		if result.RawText == "" {
 			result.RawText = raw
 		}
 		return bodyContent{text: strings.TrimSpace(raw)}
 	case "text/html":
-		return bodyContent{html: sanitizeHTML(string(body))}
+		// A page with nothing on it must not stand in front of the plain text beside it.
+		page := readableHTML(string(body))
+		result.Marked = append(result.Marked, markedUp(page)...)
+		if cleaned := sanitizeHTML(page); showsSomething(cleaned) {
+			return bodyContent{html: cleaned}
+		}
 	}
 	return bodyContent{}
 }
@@ -343,7 +363,7 @@ func (result *Parsed) adoptCalendar(part *message.Entity, capped *cappedReader) 
 	if !strings.Contains(strings.ToUpper(head), "BEGIN:VCALENDAR") {
 		return
 	}
-	result.Calendar = strings.ToValidUTF8(calendarFold.ReplaceAllString(text, ""), "\uFFFD")
+	result.Calendar = readableText(calendarFold.ReplaceAllString(text, ""))
 }
 
 // calendarFold is a break that folds a long line. Some calendars fold by bytes, in the middle of a character (RFC 5545
@@ -388,6 +408,7 @@ var mailPolicy = sync.OnceValue(func() *bluemonday.Policy {
 	policy.AllowAttrs("class").OnElements("pre", "code")
 	policy.AllowURLSchemes("cid")
 	allowPresentationalLayout(policy)
+	policy.AllowAttrs(quoteAttribute).Matching(quoteValue).OnElements("div", "blockquote")
 	// Inline attachments arrive as data URIs, so the scheme cannot simply be dropped,
 	// but allowing it outright also allows data:text/html on a link — script execution
 	// the rest of the policy does not cover. bluemonday's own AllowDataURIImages is
@@ -518,7 +539,8 @@ func allowInlineRasterImage(target *url.URL) bool {
 // without allowing the initial render to leak the user's IP or tracking token.
 // It covers both <img src> and CSS background-image: the latter is how Craft and
 // several other newsletters ship content art, and dropping those URLs at sanitize
-// time left permanent empty boxes with no opt-in path.
+// time left permanent empty boxes with no opt-in path. An address inside the
+// reader's own network (leadsInside) is dropped: no opt-in is meant for that.
 func blockRemoteImages(input string) string {
 	tokenizer := html.NewTokenizer(strings.NewReader(input))
 	var output strings.Builder
@@ -550,6 +572,9 @@ func blockRemoteImages(input string) string {
 						continue
 					}
 					if isMedia && attr.Key == "src" && isRemoteURL(attr.Val) {
+						if leadsInside(attr.Val) {
+							continue
+						}
 						attr.Key = "data-nexusmail-remote-src"
 					}
 					if attr.Key == "style" {
@@ -606,7 +631,9 @@ func deferStyleBackgroundURLs(style, colour string) (string, string) {
 		parked := false
 		rest := mapPictures(one.value, func(picture, address string) string {
 			if isRemoteURL(address) {
-				remotes, parked = append(remotes, address), true
+				if parked = true; !leadsInside(address) {
+					remotes = append(remotes, address)
+				}
 				return ""
 			}
 			if allowStyleURL(strings.ToLower(address)) {
@@ -642,13 +669,16 @@ func isRemoteURL(value string) bool {
 // urlNoise maps the characters the WHATWG parser ignores or reads as a slash.
 var urlNoise = strings.NewReplacer("\t", "", "\n", "", "\r", "", `\`, "/")
 
+// decodeHeader decodes the encoded words of a header value. Text that stands there as raw bytes is made readable
+// (readableText), before the words are looked for and in them: some name another charset than they are in.
 func decodeHeader(input string) string {
+	input = readableText(input)
 	decoder := &mime.WordDecoder{CharsetReader: messagecharset.Reader}
 	decoded, err := decoder.DecodeHeader(input)
 	if err != nil {
 		return input
 	}
-	return decoded
+	return readableText(decoded)
 }
 
 func parseAddressList(input string) ([]*mail.Address, error) {
@@ -656,11 +686,12 @@ func parseAddressList(input string) ([]*mail.Address, error) {
 		return nil, nil
 	}
 	parser := &mail.AddressParser{WordDecoder: &mime.WordDecoder{CharsetReader: messagecharset.Reader}}
-	list, err := parser.ParseList(input)
+	// The parser refuses a name with bytes that are not UTF-8, and the message would have no sender.
+	list, err := parser.ParseList(readableText(input))
 	for _, address := range list {
 		// Many Chinese senders put the encoded word inside quotes ("=?utf-8?B?...?=" <a@b>). RFC 2047 says that is
 		// literal text and the parser keeps it, but every mail client shows the name it stands for.
-		if strings.Contains(address.Name, "=?") {
+		if strings.Contains(address.Name, "=?") || !utf8.ValidString(address.Name) {
 			address.Name = decodeHeader(address.Name)
 		}
 	}

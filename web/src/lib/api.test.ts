@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { api, isAuthenticated, onSessionInvalidated } from './api'
 
 const csrfKey = 'nexusmail.csrf'
@@ -276,5 +276,38 @@ describe('API session transport', () => {
     const stop = onSessionInvalidated(listener)
     expect(listener).toHaveBeenCalledTimes(1)
     stop()
+  })
+})
+
+describe('patchMessages', () => {
+  const ids = Array.from({ length: 120 }, (_, index) => index + 1)
+  const asked: number[][] = []
+  const answer = (limit: number) => vi.fn(async (_: RequestInfo | URL, init?: RequestInit) => {
+    const part = (JSON.parse(String(init!.body)) as { ids: number[] }).ids
+    asked.push(part)
+    if (asked.length > limit) return new Response('{"error":{"code":"provider_unavailable","message":"offline"}}', { status: 503, headers: { 'content-type': 'application/json' } })
+    return new Response(JSON.stringify({ done: part, failed: [] }), { headers: { 'content-type': 'application/json' } })
+  })
+  beforeEach(() => { asked.length = 0 })
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('asks for many in parts, and for all at once when the page is going away', async () => {
+    vi.stubGlobal('fetch', answer(9))
+    expect((await api.patchMessages(ids, { archive: true })).done).toEqual(ids)
+    expect(asked.map(part => part.length)).toEqual([50, 50, 20])
+    asked.length = 0
+    await api.patchMessages(ids, { archive: true }, true)
+    expect(asked.map(part => part.length)).toEqual([120])
+  })
+
+  it('keeps what was done when a later part fails', async () => {
+    vi.stubGlobal('fetch', answer(1))
+    const result = await api.patchMessages(ids, { archive: true })
+    expect(result.done).toHaveLength(50)
+    expect(result.failed).toHaveLength(70)
+    expect(result.failed[0]).toEqual({ id: 51, code: 'provider_unavailable' })
+    asked.length = 0
+    vi.stubGlobal('fetch', answer(0))
+    await expect(api.patchMessages(ids, { archive: true })).rejects.toThrow('offline')
   })
 })

@@ -1,16 +1,23 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
+	"nexusmail/internal/domain"
+	"nexusmail/internal/ports"
 	"nexusmail/internal/provider"
+	providerauth "nexusmail/internal/provider/auth"
+	"nexusmail/internal/provider/oauth"
+	accountservice "nexusmail/internal/service/account"
 	sessionservice "nexusmail/internal/service/session"
 
 	"github.com/gin-gonic/gin"
@@ -42,12 +49,17 @@ func (s *Server) createSession(c *gin.Context) {
 	}
 	var input struct {
 		APIKey string `json:"api_key"`
+		Code   string `json:"code"`
 	}
 	if err := json.Unmarshal(body, &input); err != nil || input.APIKey == "" {
 		fail(c, 400, "invalid_request", "api_key is required", nil)
 		return
 	}
 	throttle := loginThrottleKey(c)
+	// The code is asked for only once the key is right: a wrong key must not tell whether there is one.
+	if s.sessions.CheckAPIKey(input.APIKey) && !s.passSignInCode(c, input.Code) {
+		return
+	}
 	token, csrf, expires, err := s.sessions.Create(c.Request.Context(), input.APIKey)
 	if err != nil {
 		// Only failed attempts are counted, which is the policy the X-API-Key channel
@@ -143,27 +155,134 @@ func (s *Server) oauthCallback(c *gin.Context) {
 		c.Redirect(http.StatusFound, "/?oauth=error&reason="+url.QueryEscape(oauthError))
 		return
 	}
-	email, displayName, refreshToken, err := s.oauth.Exchange(c.Request.Context(), providerName, c.Query("state"), c.Query("code"))
+	grant, err := s.oauth.Exchange(c.Request.Context(), providerName, c.Query("state"), c.Query("code"))
 	if err != nil {
 		// Both failure paths redirect, because the browser that lands here is a
 		// popup the SPA is waiting on: a JSON body would strand it on an error page
 		// it cannot close itself. The reason is the machine-readable cause only —
 		// err carries provider and state detail that does not belong in a URL the
-		// user can see and share.
-		c.Redirect(http.StatusFound, "/?oauth=error&reason=exchange_failed")
+		// user can see and share, and goes to the log.
+		slog.Warn("oauth exchange failed", "request_id", c.GetString("request_id"), "provider", providerName, "error", err)
+		c.Redirect(http.StatusFound, "/?oauth=error&reason="+oauth.FailureReason(err))
 		return
 	}
-	account, err := s.accounts.AddOAuth(c.Request.Context(), providerName, email, displayName, refreshToken)
-	if err != nil {
+	if _, _, err := s.connectOAuth(c.Request.Context(), providerName, grant); err != nil {
 		// Same reasoning as the exchange failure, and the same popup waiting on it.
-		// The usual cause is re-authorizing an address that is already connected,
-		// which the UNIQUE (provider, email) index refuses.
+		if errors.Is(err, accountservice.ErrOtherAddress) {
+			// The page has to say which mailbox was signed in to, or the person repeats the same mistake. The address
+			// travels in the fragment, which no server or proxy log ever sees.
+			c.Redirect(http.StatusFound, "/?oauth=error&reason=wrong_account#signed-in-as="+url.QueryEscape(grant.Email))
+			return
+		}
 		slog.Warn("oauth account rejected", "request_id", c.GetString("request_id"), "provider", providerName, "error", err)
 		c.Redirect(http.StatusFound, "/?oauth=error&reason=account_rejected")
 		return
 	}
-	s.sync.StartAccount(s.appCtx, account)
 	c.Redirect(http.StatusFound, "/?oauth=success")
+}
+
+// connectOAuth stores what a completed consent gave and has the account sync. A consent for an account that is
+// already connected - asked for as such, or given again through 连接邮箱 - replaces its refresh token and keeps the
+// account, its mail and its drafts. The bool reports whether the account is new.
+func (s *Server) connectOAuth(ctx context.Context, providerName string, grant oauth.Grant) (domain.Account, bool, error) {
+	if grant.AccountID == 0 {
+		account, err := s.accounts.AddOAuth(ctx, providerName, grant.Email, grant.DisplayName, grant.RefreshToken)
+		if err == nil {
+			s.sync.StartAccount(s.appCtx, account)
+			return account, true, nil
+		}
+		if !errors.Is(err, ports.ErrAccountExists) {
+			return domain.Account{}, false, err
+		}
+	}
+	account, err := s.accounts.WithRefreshToken(ctx, grant.AccountID, providerName, grant.Email, grant.RefreshToken)
+	if err != nil {
+		return domain.Account{}, false, err
+	}
+	account, err = s.replaceCredential(ctx, account)
+	return account, false, err
+}
+
+// renewAccount gives a connected account a new credential in place. It used to take deleting the account and
+// adding it again, which deletes its drafts with it. A password account is signed in to once first, so a mistyped
+// code changes nothing; an OAuth one answers with the consent page to open, as createAccount does.
+func (s *Server) renewAccount(c *gin.Context) {
+	id, ok := idParam(c, "id")
+	if !ok {
+		return
+	}
+	var input struct {
+		Password string `json:"password"`
+	}
+	// No body at all is an OAuth account's request.
+	if err := c.ShouldBindJSON(&input); err != nil && !errors.Is(err, io.EOF) {
+		fail(c, 400, "invalid_request", err.Error(), nil)
+		return
+	}
+	ctx := c.Request.Context()
+	current, err := s.repo.GetAccount(ctx, id)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if current.AuthType == "oauth2" {
+		authURL, _, err := s.oauth.StartAgain(current)
+		if err != nil {
+			writeOAuthError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"authorization_url": authURL})
+		return
+	}
+	account, err := s.accounts.WithPassword(ctx, id, input.Password)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	if err := s.sync.CheckLogin(ctx, account); err != nil {
+		if errors.Is(err, providerauth.ErrCredentialRejected) {
+			// The provider's own words go to the log: they are the evidence, and the page says what to do about them.
+			slog.Warn("new credential refused", "request_id", c.GetString("request_id"), "account_id", id, "error", err)
+			fail(c, http.StatusBadRequest, "credential_rejected", "the mail provider refused this credential; the stored one was not changed", nil)
+			return
+		}
+		writeError(c, err)
+		return
+	}
+	account, err = s.replaceCredential(ctx, account)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, account)
+}
+
+// replaceCredential stores the account's new credential and starts its connections again with it. They are stopped
+// first: a loop still holding the old refresh token could store its successor over the new one, and a parked one
+// would wait out its quarter of an hour before trying again.
+func (s *Server) replaceCredential(ctx context.Context, account domain.Account) (domain.Account, error) {
+	// Once they are stopped this has to finish: the browser may close the consent window at any moment, and a
+	// cancelled request would leave the account without any connection until the next restart.
+	ctx = context.WithoutCancel(ctx)
+	s.sync.StopAccount(account.ID)
+	err := s.accounts.SaveCredential(ctx, account)
+	if err == nil {
+		// The cached token belongs to the replaced credential, and AccessToken would refresh with its refresh token.
+		if s.oauth != nil {
+			s.oauth.DropAccountTokens(account.ID)
+		}
+		// The refusal on record is about the old credential, and the account list is read again at once.
+		if statusErr := s.repo.UpdateAccountStatus(ctx, account.ID, "connecting", nil); statusErr != nil {
+			slog.Warn("clear account status after a new credential", "account_id", account.ID, "error", statusErr)
+		}
+	}
+	stored, readErr := s.repo.GetAccount(ctx, account.ID)
+	if readErr != nil {
+		return domain.Account{}, errors.Join(err, readErr)
+	}
+	// With the old credential when the new one could not be stored.
+	s.sync.StartAccount(s.appCtx, stored)
+	return stored, err
 }
 
 func (s *Server) listAccounts(c *gin.Context) {
@@ -171,6 +290,9 @@ func (s *Server) listAccounts(c *gin.Context) {
 	if err != nil {
 		writeError(c, err)
 		return
+	}
+	if only := tokenAccounts(c); only != nil {
+		items = slices.DeleteFunc(items, func(item domain.Account) bool { return !slices.Contains(only, item.ID) })
 	}
 	c.JSON(200, gin.H{"items": items})
 }

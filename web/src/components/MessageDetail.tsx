@@ -1,14 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Archive, CalendarPlus, ChevronDown, File, FileDown, FolderInput, Forward, Languages, LoaderCircle, Mail, MailOpen, MoreVertical, Reply, ReplyAll, Share2, Star, ShieldAlert, Trash2 } from 'lucide-react'
-import { decodeEncodedWords, displaySender, formatBytes, formatFullDate, messageOf } from '../lib/format'
-import { inlineImageRefs, messageDocument, prepareMessageHTML } from '../lib/messagehtml'
+import { Archive, CalendarPlus, ChevronDown, CodeXml, FileDown, FolderInput, Forward, Languages, LoaderCircle, Mail, MailOpen, MoreVertical, Reply, ReplyAll, Share2, Star, ShieldAlert, Trash2, Type } from 'lucide-react'
+import { displaySender, formatFullDate, messageOf } from '../lib/format'
+import { countTrackers, inlineImageRefs, messageDocument, prepareMessageHTML, withoutCookies } from '../lib/messagehtml'
 import { copyText } from '../lib/notifications'
 import { buildCalendarICS, exportMessagePDF, isMacLike, openSystemCalendar, shareMessage } from '../lib/messageActions'
 import { api, APIError } from '../lib/api'
+import { defaultTextSize, textSizes } from '../lib/preferences'
+import { senderEmail } from '../lib/sender'
 import { grantTranslateConsent, revokeTranslateConsent, translateConsentFor } from '../lib/translateConsent'
 import type { Mailbox, Message, MessageDetails, TranslateDisclosure } from '../types'
+import { Attachments } from './Attachments'
+import { OriginalMailDialog } from './OriginalMailDialog'
+import { PictureLine } from './PictureLine'
+import { useRecipients } from './RecipientsLine'
 import { Avatar } from './shared'
 import { OtpChip } from './OtpChip'
+import { PhishingWarning } from './PhishingWarning'
 
 type Props = {
   selected: Message
@@ -32,20 +39,31 @@ type Props = {
   currentMailboxID?: number | null
   canTrash?: boolean
   onNotice: (text: string) => void
-  // Escalation path from the per-message opt-in: persist the global preference
-  // without forcing the user to hunt through Settings after the first Craft mail.
-  onEnableAutoLoadRemoteImages?: () => void
+  // The reader's own addresses, and the one of the mailbox this message is in.
+  own?: string[]
+  mailbox?: string
+  // Stop at a page that shows a link's whole address before it opens.
+  askBeforeLinks?: boolean
+  textSize?: number
+  onTextSize?: (size: number) => void
+  // Addresses whose pictures are shown without asking, as long as the provider vouches for the sender.
+  pictureSenders?: string[]
+  onRememberPictures?: (address: string, remember: boolean) => void
 }
 
 // noInlineSources is a shared empty map so the pre-resolution render and the
 // message-change reset both settle on one identity, which lets setState bail out
 // instead of scheduling a render that changes nothing.
 const noInlineSources: Map<string, string> = new Map()
+const nobody: string[] = []
 
-export function MessageDetail({ selected, details, loadError, autoLoadRemoteImages, onBack, onStar, onArchive, onJunk, onReply, onReplyAll, onForward, onTrash, onToggleRead, onMove, tag, accountColor, currentMailboxID, canTrash = true, onNotice, onEnableAutoLoadRemoteImages }: Props) {
+export function MessageDetail({ selected, details, loadError, autoLoadRemoteImages, onBack, onStar, onArchive, onJunk, onReply, onReplyAll, onForward, onTrash, onToggleRead, onMove, tag, accountColor, currentMailboxID, canTrash = true, onNotice, own = nobody, mailbox, askBeforeLinks = false, textSize = defaultTextSize, onTextSize, pictureSenders = nobody, onRememberPictures }: Props) {
   const message = details?.message ?? selected
   const bodyHTML = message.body_html ?? ''
-  const [loadRemoteImages, setLoadRemoteImages] = useState(autoLoadRemoteImages)
+  // Pictures are blocked again for every message, so a yes to one sender never tells the next that their mail is read.
+  // The yes is kept with its message rather than taken back in an effect, which would come one drawing late.
+  const [picturesAskedFor, setPicturesAskedFor] = useState<number | null>(null)
+  const [showSource, setShowSource] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [translation, setTranslation] = useState<{ id: number; text: string } | null>(null)
   const [translating, setTranslating] = useState(false)
@@ -62,10 +80,7 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   const translateGeneration = useRef(0)
   const menuRef = useRef<HTMLDivElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
-  // Remote images are re-blocked per message unless the setting opts in, so
-  // trusting one sender never silently leaks the next sender a read receipt.
-  useEffect(() => setLoadRemoteImages(autoLoadRemoteImages), [message.id, autoLoadRemoteImages])
-  useEffect(() => { setMenuOpen(false); setTranslation(null); setTranslating(false); setConsentPrompt(null); setShowMove(false) }, [message.id])
+  useEffect(() => { setMenuOpen(false); setTranslation(null); setTranslating(false); setConsentPrompt(null); setShowMove(false); setShowSource(false) }, [message.id])
   useEffect(() => { setMoveTargets(null) }, [message.account_id])
   // Leaving the message (or the reader) cancels a translation in flight: the
   // fetch is aborted, and the server cancels its request to the translator.
@@ -155,7 +170,12 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
     })()
     return () => { live = false; abort.abort() }
   }, [inlineRefs])
-  const renderedHTML = useMemo(() => prepareMessageHTML(bodyHTML, inlineSources, loadRemoteImages), [bodyHTML, inlineSources, loadRemoteImages])
+  const address = senderEmail(message)
+  const canRemember = details?.sender_verified === true && onRememberPictures !== undefined
+  const isRemembered = pictureSenders.includes(address)
+  const showing = autoLoadRemoteImages ? 'always' : canRemember && isRemembered ? 'remembered' : picturesAskedFor === message.id ? 'asked' : 'no'
+  const loadRemoteImages = showing !== 'no'
+  const renderedHTML = useMemo(() => prepareMessageHTML(bodyHTML, inlineSources, loadRemoteImages, askBeforeLinks), [bodyHTML, inlineSources, loadRemoteImages, askBeforeLinks])
   // messageDocument() allocates a fresh string every call. React treats a new
   // srcDoc prop as a navigation, so every parent re-render (MESSAGE_UPDATED
   // details refetch, menu open, toast, …) reloaded the sandbox frame and reset
@@ -163,6 +183,12 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   // on the rendered body keeps srcDoc referentially stable for one message.
   const frameDoc = useMemo(() => messageDocument(renderedHTML), [renderedHTML])
   const hasRemoteImages = bodyHTML.includes('data-nexusmail-remote-src') || bodyHTML.includes('data-nexusmail-remote-style-bg')
+  const trackers = useMemo(() => countTrackers(bodyHTML), [bodyHTML])
+  // The line about pictures parts the head from the text where it stands, and a rule does where it does not.
+  const saysPictures = trackers > 0 || hasRemoteImages && showing !== 'always'
+  const recipients = useRecipients(message, own, mailbox)
+  // The size is the frame's and not the document's: another document would load anew and lose its place.
+  const scale = textSize / defaultTextSize
   // The chip is both the Safari path (no notification buttons there) and the way
   // back to a code whose notification was dismissed or missed on a reconnect.
   const otpCode = details?.otp_code ?? ''
@@ -249,24 +275,33 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
   return <>
     {/* pb is tighter than pt so the divider sits closer to the toolbar, and the
         menu's top-full lands on that border rather than floating above it. */}
-    <header ref={menuRef} className="relative flex items-center justify-between border-b border-black/10 px-5 pb-2 pt-3.5">
+    <header ref={menuRef} className="relative flex items-center justify-between border-b border-black/10 px-3 pb-2 pt-3.5 sm:px-5">
       <button onClick={leaveReader} aria-label="返回列表" className="md:hidden icon-button"><ChevronDown className="rotate-90" size={19} /></button>
-      <div className="flex gap-1">
+      <div className="flex sm:gap-1">
         <button onClick={onArchive} className="icon-button" title="归档 (e)"><Archive size={18} /></button>
         {onTrash && canTrash && <button onClick={onTrash} className="icon-button" title="移到废纸篓 (#)" aria-label="移到废纸篓"><Trash2 size={18} /></button>}
         <button onClick={onStar} className="icon-button" title="星标"><Star size={18} className={message.is_starred ? 'fill-amber-400 text-amber-400' : ''} /></button>
         {onToggleRead && <button onClick={onToggleRead} className="icon-button" title={message.is_read ? '标为未读 (u)' : '标为已读 (u)'} aria-label={message.is_read ? '标为未读' : '标为已读'}>{message.is_read ? <Mail size={18} /> : <MailOpen size={18} />}</button>}
         <button ref={moreButtonRef} onClick={() => setMenuOpen(open => !open)} className={`icon-button ${menuOpen ? 'bg-sage text-pine' : ''}`} aria-label="更多操作" aria-haspopup="menu" aria-expanded={menuOpen} title="更多操作"><MoreVertical size={18} /></button>
       </div>
-      <div className="flex gap-1.5">
+      <div className="flex items-center sm:gap-1.5">
         {onReplyAll && <button onClick={onReplyAll} className="icon-button" title="全部回复 (a)" aria-label="全部回复"><ReplyAll size={18} /></button>}
         {onForward && <button onClick={onForward} className="icon-button" title="转发 (f)" aria-label="转发"><Forward size={18} /></button>}
-        <button onClick={onReply} className="button-secondary"><Reply size={16} />回复</button>
+        <button onClick={onReply} className="button-secondary shrink-0 whitespace-nowrap !px-3 sm:!px-4"><Reply size={16} />回复</button>
       </div>
       {menuOpen && <div role="menu" className="menu-pop absolute left-5 top-full z-40 w-[13.5rem]">
+        {onTextSize && <div role="group" aria-label="正文字号" className="flex items-center border-b border-black/5 py-2 pl-3.5 pr-2 text-sm text-black/75">
+          <Type size={15} className="mr-2.5" />字号<span className="flex-1" />
+          <span className="flex h-[30px] items-center rounded-full bg-[#eef2ee] font-semibold text-pine">
+            <button type="button" role="menuitem" aria-label="小一号" disabled={textSize <= textSizes.least} onClick={() => onTextSize(textSize - 1)} className="h-full w-9 rounded-full text-xs hover:bg-sage disabled:opacity-30">A</button>
+            <span aria-live="polite" className="w-5 text-center text-xs font-normal text-black/55">{textSize}</span>
+            <button type="button" role="menuitem" aria-label="大一号" disabled={textSize >= textSizes.most} onClick={() => onTextSize(textSize + 1)} className="h-full w-9 rounded-full text-[17px] leading-none hover:bg-sage disabled:opacity-30">A</button>
+          </span>
+        </div>}
         <MenuButton icon={<Share2 size={15} />} label="分享" onClick={handleShare} />
         {isMacLike() && <MenuButton icon={<CalendarPlus size={15} />} label="添加到日历" onClick={handleCalendar} />}
         <MenuButton icon={<FileDown size={15} />} label="导出 PDF" onClick={handlePDF} />
+        {message.direction === 'incoming' && <MenuButton icon={<CodeXml size={15} />} label="查看原始邮件" onClick={() => { setMenuOpen(false); setShowSource(true) }} />}
         <MenuButton icon={<Languages size={15} />} label={translating ? '翻译中…' : '一键翻译'} onClick={handleTranslate} />
         {onMove && message.direction === 'incoming' && <>
           <div className="border-t border-black/5" />
@@ -306,7 +341,8 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
           The size ramp waits for xl for the same reason as the padding — 36px type in
           a 266px column wrapped every four characters. */}
       <div className="flex min-h-full w-full flex-col"><p className="text-[10px] font-bold uppercase tracking-[.2em] text-pine/40">{formatFullDate(message.received_at)}</p><h1 className="mt-3 break-words font-serif text-3xl leading-tight xl:text-4xl">{message.subject || '（无主题）'}</h1>
-        <div className="mt-7 flex items-center gap-3 border-b border-black/5 pb-6"><Avatar label={displaySender(message.sender)} /><div className="min-w-0"><div className="truncate font-serif text-lg">{displaySender(message.sender)}</div><div className="flex min-w-0 items-center gap-1.5"><span className="truncate text-xs text-black/40">发给 {decodeEncodedWords(message.recipients) || '我'}</span>{tag && <span style={accountColor ? { color: accountColor, borderColor: `${accountColor}55` } : undefined} className="shrink-0 rounded-full border px-1.5 py-px text-[9px] font-bold">{tag}</span>}</div></div></div>
+        <div className={`mt-7 ${details && saysPictures ? '' : 'border-b border-black/5 pb-6'}`}><div className="flex items-center gap-3"><Avatar label={displaySender(message.sender)} /><div className="min-w-0"><div className="truncate font-serif text-lg">{displaySender(message.sender)}</div><div className="flex min-w-0 items-center gap-1.5">{recipients.line}{tag && <span style={accountColor ? { color: accountColor, borderColor: `${accountColor}55` } : undefined} className="shrink-0 rounded-full border px-1.5 py-px text-[9px] font-bold">{tag}</span>}</div></div></div>{recipients.list}</div>
+        <PhishingWarning signals={details?.phishing} />
         {otpCode && <OtpChip code={otpCode} onNotice={onNotice} />}
         {consentPrompt && <div role="dialog" aria-label="确认翻译服务" className="mt-6 max-w-3xl rounded-card border border-amber-300/70 bg-amber-50 p-4 text-sm text-amber-950">
           <p className="font-semibold">翻译会把这封邮件发给{consentPrompt.local ? '本机上的' : '外部'}翻译服务</p>
@@ -339,22 +375,8 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
             and it is the only move left once the prefetch has written this state. */}
         {details && message.body_state === 'error' && <div className="my-10 max-w-3xl rounded-card bg-amber-50 p-5 text-sm text-amber-800 shadow-lift-1">正文获取失败，重新打开这封邮件可以再试一次。</div>}
         {details && message.body_state !== 'ready' && message.body_state !== 'error' && <div className="my-10 max-w-3xl rounded-card bg-sage/50 p-5 text-sm text-pine shadow-lift-1">正文正在从邮件服务商异步获取，稍后会自动刷新。</div>}
-        {/* Remote images stay blocked until asked. Craft-style newsletters ship
-            content art as CSS background-image, so a bare grey box read as a
-            layout bug rather than a privacy choice — the banner is the path out,
-            and "以后自动加载" writes the global preference without a Settings hunt. */}
-        {details && hasRemoteImages && !loadRemoteImages && <div role="status" className="mt-6 rounded-card border border-amber-200/80 bg-amber-50/95 p-4 shadow-lift-1">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-amber-950">本邮件包含已阻止的远程图片</p>
-              <p className="mt-1 text-xs leading-5 text-amber-900/75">默认不加载外部图片，避免发件人通过图片追踪阅读。可只加载本封，或以后自动加载。</p>
-            </div>
-            <div className="flex shrink-0 flex-wrap gap-2">
-              <button type="button" onClick={() => setLoadRemoteImages(true)} className="inline-flex min-h-10 items-center justify-center rounded-2xl bg-amber-800 px-3.5 py-2 text-xs font-semibold text-white shadow-lift-1 transition hover:-translate-y-px hover:bg-amber-900">点击临时加载</button>
-              <button type="button" onClick={() => { onEnableAutoLoadRemoteImages?.(); setLoadRemoteImages(true); onNotice('已开启自动加载远程图片') }} className="inline-flex min-h-10 items-center justify-center rounded-2xl border border-amber-300/80 bg-white px-3.5 py-2 text-xs font-semibold text-amber-900 shadow-lift-1 transition hover:-translate-y-px hover:bg-amber-50">以后自动加载</button>
-            </div>
-          </div>
-        </div>}
+        {details && <PictureLine key={`pictures-${message.id}`} trackers={trackers} hasPictures={hasRemoteImages} showing={showing} canRemember={canRemember} isRemembered={isRemembered} sender={displaySender(message.sender)}
+          onShow={() => setPicturesAskedFor(message.id)} onRemember={() => onRememberPictures?.(address, true)} onForget={() => { onRememberPictures?.(address, false); setPicturesAskedFor(null) }} />}
         {/* Only the HTML frame takes the full pane measure: the sender controls that
             layout and needs the room. Plain text wraps to whatever it is given, so it
             keeps a measure of its own — inheriting the full pane would set an
@@ -372,12 +394,11 @@ export function MessageDetail({ selected, details, loadError, autoLoadRemoteImag
             would otherwise leave the frame nothing. Below md the taller floor stays:
             a phone scrolls the article, and a frame that scrolls inside a scrolling
             page is worse on touch than a long page. */}
-        {details && message.body_html ? <iframe key={message.id} title="邮件正文" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" srcDoc={frameDoc} className="mt-8 min-h-[520px] w-full flex-1 border-0 md:min-h-[200px]" /> : details && <pre className="mt-8 max-w-3xl whitespace-pre-wrap font-sans text-[15px] leading-7 text-black/75">{message.body_text || message.snippet}</pre>}
-        {/* A 1024px column fits four chips at 2xl, so the grid gains columns instead
-            of stretching the ones it has. */}
-        {!!details?.attachments?.length && <div className="mt-10 border-t border-black/5 pt-5"><h2 className="text-xs font-bold uppercase tracking-wider text-black/40">附件</h2><div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">{details.attachments.map(att => <a key={att.id} href={`/api/v1/messages/${message.id}/attachments/${att.id}`} className="card-lift flex items-center gap-3 rounded-card border border-black/5 bg-white p-3 hover:bg-paper"><span className="grid h-9 w-9 place-items-center rounded-xl bg-sage"><File size={17} /></span><span className="min-w-0"><span className="block truncate text-xs font-semibold">{att.filename}</span><span className="text-[10px] text-black/35">{formatBytes(att.size_bytes)}</span></span></a>)}</div></div>}
+        {details && message.body_html ? <div className="relative mt-8 min-h-[520px] w-full flex-1 overflow-hidden md:min-h-[200px]"><iframe key={message.id} title="邮件正文" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" {...withoutCookies} srcDoc={frameDoc} className="absolute left-0 top-0 h-full w-full origin-top-left border-0" style={scale === 1 ? undefined : { width: `${100 / scale}%`, height: `${100 / scale}%`, transform: `scale(${scale})` }} /></div> : details && <pre className="mt-8 max-w-3xl whitespace-pre-wrap font-sans text-[15px] leading-7 text-black/75" style={scale === 1 ? undefined : { fontSize: 15 * scale, lineHeight: 28 / 15 }}>{message.body_text || message.snippet}</pre>}
+        {!!details?.attachments?.length && <Attachments key={`files-${message.id}`} messageID={message.id} attachments={details.attachments} />}
       </div>
     </article>
+    {showSource && <OriginalMailDialog message={message} onClose={() => setShowSource(false)} onNotice={onNotice} />}
   </>
 }
 

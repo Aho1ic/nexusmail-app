@@ -22,7 +22,15 @@ export type MessagePage = { items: Message[]; next_cursor?: string; unread_total
 export type Attachment = { id: number; message_id: number; filename: string; content_type: string; content_id?: string; size_bytes: number; fetch_state: string }
 // otp_code is derived by the server on read, so it only ever appears on the detail
 // payload and never on a feed row.
-export type MessageDetails = { message: Message; attachments: Attachment[]; otp_code?: string }
+// sender_verified: the person's own provider found the mail to be from the address it names. Absent otherwise, and on
+// older servers.
+export type MessageDetails = { message: Message; attachments: Attachment[]; otp_code?: string; phishing?: PhishingSignal[]; sender_verified?: boolean }
+// What a batch did: done names the messages that changed, failed those left as they were and the machine code why.
+export type BatchResult = { done: number[]; failed: { id: number; code: string }[] }
+export type MessagePatch = { is_read?: boolean; is_starred?: boolean; archive?: boolean; junk?: boolean; trash?: boolean; mailbox_id?: number }
+// One sign that the message pretends to be from somebody else, found by the server from the message alone. Absent on
+// servers older than this field.
+export type PhishingSignal = { kind: string; level: string; brand?: string; shown?: string; actual?: string; href?: string }
 // capped means more unread mail remained than one call may touch; partial means
 // some accounts failed while the reported messages were still applied.
 export type MarkReadResult = { updated: number; capped?: boolean; partial?: boolean }
@@ -42,6 +50,19 @@ export type EventEnvelope = { type: string; sequence: number; occurred_at: numbe
 // never returned, so `configured` is the only way to know a secret exists at all,
 // and `source` says which of the two places it came from: a page-stored row wins
 // over the environment. `updated_at` only exists for the stored row.
+export type SignInCodeStatus = { enabled: boolean; recovery_codes_left: number }
+export type SignInCodeSetup = { secret: string; otpauth_url: string }
+
+export type BackupSummary = { accounts: number; oauth_clients: number; domains: number; policies: number; push_targets: number }
+export type BackupCount = { added: number; kept: number; left_out: number }
+// What restoring a backup will do, or did. id is the account's number here, 0 before it was added.
+export type BackupPlan = {
+  created_at: number
+  accounts: { backup_id: number; id: number; email: string; name: string; provider: string; added: boolean; sign_in_again: boolean }[]
+  oauth_clients: BackupCount; domains: BackupCount; policies: BackupCount; push_targets: BackupCount
+  has_preferences: boolean; preferences?: unknown
+}
+
 export type OAuthClientStatus = {
   provider: string; configured: boolean; source: 'database' | 'environment' | 'none';
   client_id: string; redirect_uri: string; env_client_id_key: string; env_client_secret_key: string;
@@ -81,6 +102,8 @@ export type TempMessage = {
   body_text?: string; body_html?: string; otp_code?: string; attachments_json: string;
   has_attachments: boolean; size_bytes: number; ingress: 'webhook' | 'deliver' | 'lmtp';
   is_read: boolean; loop_detected: boolean; received_at: number; created_at: number;
+  // The one link that signs in, confirms or sets a password, on the detail only.
+  sign_in_link?: string; password_link?: string;
 }
 
 export type TempMessagePage = { items: TempMessage[]; next_cursor?: string }
@@ -178,5 +201,8 @@ export type PushTargetList = { items: PushTarget[]; limit: number; allow_private
 export type APITokenScope = 'mail.read' | 'mail.attachments' | 'mail.organize' | 'mail.drafts' | 'temp.read'
 export type APIToken = {
   id: string; name: string; scopes: APITokenScope[]; created_at: number; expires_at: number; last_used_at: number; expired: boolean;
+  // The mailboxes it is for, empty for all. Absent from a gateway that cannot limit a token.
+  account_ids?: number[]; temp_mailbox_ids?: number[];
 }
+export type NewAPIToken = { name: string; scopes: APITokenScope[]; expires_in_days: number; account_ids?: number[]; temp_mailbox_ids?: number[] }
 export type APITokenList = { items: APIToken[]; scopes: APITokenScope[]; expiry_days: number[] }

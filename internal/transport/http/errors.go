@@ -56,12 +56,25 @@ func fail(c *gin.Context, status int, code, message string, details any) {
 // Anything unclassified is an internal failure by definition: it gets 500 and its
 // text is dropped rather than being guessed at.
 func writeError(c *gin.Context, err error) {
-	status, code := 500, "internal_error"
+	status, code := errorClass(err)
+	message := err.Error()
+	if status == 500 {
+		slog.Error("request failed", "request_id", c.GetString("request_id"), "path", c.FullPath(), "error", err)
+		message = "internal server error"
+	}
+	fail(c, status, code, message, nil)
+}
+
+// errorClass is the status and the machine code of a failure's class.
+func errorClass(err error) (status int, code string) {
+	status, code = 500, "internal_error"
 	switch {
 	case errors.Is(err, ports.ErrNotFound):
 		status, code = 404, "not_found"
 	case errors.Is(err, ports.ErrDraftIncomplete):
 		status, code = 409, "draft_incomplete"
+	case errors.Is(err, ports.ErrAccountExists):
+		status, code = 409, "account_exists"
 	case errors.Is(err, ports.ErrConflict):
 		status, code = 409, "conflict"
 	case errors.Is(err, ports.ErrInvalidInput):
@@ -77,10 +90,5 @@ func writeError(c *gin.Context, err error) {
 	case errors.Is(err, ports.ErrTooLarge):
 		status, code = 413, "message_too_large"
 	}
-	message := err.Error()
-	if status == 500 {
-		slog.Error("request failed", "request_id", c.GetString("request_id"), "path", c.FullPath(), "error", err)
-		message = "internal server error"
-	}
-	fail(c, status, code, message, nil)
+	return status, code
 }

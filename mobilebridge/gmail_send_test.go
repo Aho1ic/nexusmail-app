@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,6 +124,28 @@ func TestSubmitSendsThroughTheGmailAPIWhenSMTPCannotConnect(t *testing.T) {
 		!bytes.Contains(request.body, []byte("Message-ID: <stable-id@example.test>")) ||
 		!bytes.Contains(request.body, []byte("In-Reply-To: <parent@example.test>")) {
 		t.Fatalf("unexpected MIME:\n%s", request.body)
+	}
+}
+
+// The API is the better second way, so the other SMTP port is not tried before it. Where the API may not be used, it is.
+func TestSubmitGoesToTheGmailAPIBeforeTheOtherPort(t *testing.T) {
+	api := useFakeGmailAPI(t, gmailAccepts)
+	dialled := standardPorts(t, nil)
+	preferIPv4.Store(true) // makes Submit dial through directDial, which the test watches
+	t.Cleanup(func() { preferIPv4.Store(false) })
+	smtp := blockedSMTP(t)
+	smtp.Port = 465
+	if result, _ := submitWithFallback(t, smtp, blockedSMTP(t), true, true); result.Outcome != "sent" || result.Via != viaGmailAPI {
+		t.Fatalf("unexpected result %#v", result)
+	}
+	if got := dialled(); !slices.Equal(got, []string{"465"}) || api.count() != 1 {
+		t.Fatalf("dialled %q, %d API requests", got, api.count())
+	}
+	if result, _ := submitWithFallback(t, smtp, blockedSMTP(t), true, false); result.Outcome != "retryable" || result.Stage != "connect" {
+		t.Fatalf("unexpected result %#v", result)
+	}
+	if got := dialled(); !slices.Equal(got, []string{"465", "465", "587"}) || api.count() != 1 {
+		t.Fatalf("dialled %q, %d API requests", got, api.count())
 	}
 }
 

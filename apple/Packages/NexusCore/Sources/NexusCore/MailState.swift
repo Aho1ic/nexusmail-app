@@ -70,6 +70,12 @@ public enum OutboxState: Hashable, Sendable, Codable {
             return true
         case (.scheduled, .sending), (.scheduled, .draftSaved):
             return true
+        // Sent at once after all, or at another time.
+        case (.scheduled, .queued), (.scheduled, .scheduled):
+            return true
+        // Stopped before a server had any of it.
+        case (.sending, .draftSaved):
+            return true
         case (.sending, .sent):
             return true
         case (.sending, .retryWaiting):

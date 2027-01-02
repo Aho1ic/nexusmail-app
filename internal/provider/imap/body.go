@@ -15,6 +15,7 @@ import (
 	"nexusmail/internal/ports"
 
 	goimap "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 // Body and attachment fetching, including the background prefetch workers.
@@ -141,15 +142,10 @@ func (s *Supervisor) fetchBody(ctx context.Context, messageID int64, background 
 	if err := selectForStoredUID(client, location.Mailbox, &goimap.SelectOptions{ReadOnly: true}); err != nil {
 		return otpNotice{}, err
 	}
-	section := &goimap.FetchItemBodySection{Peek: true}
-	items, err := client.Fetch(goimap.UIDSetNum(goimap.UID(location.UID)), &goimap.FetchOptions{UID: true, BodySection: []*goimap.FetchItemBodySection{section}}).Collect()
-	if err != nil || len(items) == 0 {
-		if err == nil {
-			err = errors.New("message body not found")
-		}
+	body, err := fetchWhole(client, location)
+	if err != nil {
 		return otpNotice{}, err
 	}
-	body := items[0].FindBodySection(section)
 	parsed, err := mailparser.Parse(bytes.NewReader(body))
 	if err != nil {
 		return otpNotice{}, err
@@ -169,6 +165,53 @@ func (s *Supervisor) fetchBody(ctx context.Context, messageID int64, background 
 		return otpNotice{}, nil
 	}
 	return otpNotice{Code: code, Subject: message.Subject}, nil
+}
+
+// fetchWhole reads a message as the provider has it. The caller has selected its mailbox.
+func fetchWhole(client *imapclient.Client, location ports.MessageLocation) ([]byte, error) {
+	section := &goimap.FetchItemBodySection{Peek: true}
+	items, err := client.Fetch(goimap.UIDSetNum(goimap.UID(location.UID)), &goimap.FetchOptions{UID: true, BodySection: []*goimap.FetchItemBodySection{section}}).Collect()
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, errors.New("message body not found")
+	}
+	return items[0].FindBodySection(section), nil
+}
+
+// FetchRaw reads a message's source from the provider again and keeps it as FetchBody does, for a message whose copy the
+// cache has let go. The text that is stored is renewed with it: both come from the same bytes.
+func (s *Supervisor) FetchRaw(ctx context.Context, messageID int64) (domain.BlobObject, error) {
+	select {
+	case s.bodySlots <- struct{}{}:
+		defer func() { <-s.bodySlots }()
+	case <-ctx.Done():
+		return domain.BlobObject{}, ctx.Err()
+	}
+	var blob domain.BlobObject
+	err := s.onMessageConn(ctx, messageID, func(_ *runtime, client *imapclient.Client, location ports.MessageLocation) error {
+		if err := selectForStoredUID(client, location.Mailbox, &goimap.SelectOptions{ReadOnly: true}); err != nil {
+			return err
+		}
+		body, err := fetchWhole(client, location)
+		if err != nil {
+			return err
+		}
+		if len(body) == 0 {
+			return ports.NotFoundf("message source not found")
+		}
+		if blob, err = s.blobs.Put(ctx, bytes.NewReader(body), "cache"); err != nil {
+			return err
+		}
+		parsed, err := mailparser.Parse(bytes.NewReader(body))
+		if err != nil {
+			// The source can be shown all the same. It stays unlinked, and the cache clears it away.
+			return nil
+		}
+		return s.repo.UpdateMessageBody(ctx, messageID, parsed.Text, parsed.HTML, parsed.Snippet, &blob.ID)
+	})
+	return blob, err
 }
 
 // withinOTPWindow reports whether a message is recent enough that surfacing its

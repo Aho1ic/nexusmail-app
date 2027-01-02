@@ -45,6 +45,8 @@ type fakeProvider struct {
 
 	started      []domain.Account
 	stopped      []int64
+	loginChecks  []domain.Account
+	loginErr     error
 	mailboxCalls []int64
 	mailboxErr   error
 
@@ -58,6 +60,9 @@ type fakeProvider struct {
 	attachBlob  domain.BlobObject
 	attachMeta  domain.Attachment
 	attachErr   error
+	rawCalls    []int64
+	rawBlob     domain.BlobObject
+	rawErr      error
 
 	flagCalls    []int64
 	flagErr      error
@@ -69,6 +74,7 @@ type fakeProvider struct {
 	trashed      []int64
 	moved        [][2]int64
 	archiveErr   error
+	archiveErrOf map[int64]error
 	syncedDraft  []int64
 	deletedRemo  []int64
 	deleteRemErr error
@@ -78,6 +84,13 @@ func (f *fakeProvider) StartAccount(_ context.Context, account domain.Account) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.started = append(f.started, account)
+}
+
+func (f *fakeProvider) CheckLogin(_ context.Context, account domain.Account) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loginChecks = append(f.loginChecks, account)
+	return f.loginErr
 }
 
 func (f *fakeProvider) StopAccount(id int64) {
@@ -127,6 +140,13 @@ func (f *fakeProvider) FetchAttachment(_ context.Context, messageID, attachmentI
 	return f.attachBlob, f.attachMeta, f.attachErr
 }
 
+func (f *fakeProvider) FetchRaw(_ context.Context, id int64) (domain.BlobObject, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rawCalls = append(f.rawCalls, id)
+	return f.rawBlob, f.rawErr
+}
+
 // SetFlags optionally waits before answering, and honours the context while it
 // does. A real STORE waits for the account's command connection, which the 5s
 // inbox probe and the periodic sync hold for seconds at a time; that wait is where
@@ -161,6 +181,9 @@ func (f *fakeProvider) Archive(_ context.Context, id int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.archived = append(f.archived, id)
+	if err := f.archiveErrOf[id]; err != nil {
+		return err
+	}
 	return f.archiveErr
 }
 
@@ -437,6 +460,8 @@ type seedOptions struct {
 	bodyText  string
 	bodyHTML  string
 	attached  bool
+	from      string // JSON address array
+	direction string
 }
 
 func (h *harness) seedMessage(accountID, mailboxID int64, uid uint32, opts seedOptions) int64 {
@@ -447,11 +472,17 @@ func (h *harness) seedMessage(accountID, mailboxID int64, uid uint32, opts seedO
 	if opts.received == 0 {
 		opts.received = time.Now().UnixMilli()
 	}
+	if opts.from == "" {
+		opts.from = "[]"
+	}
+	if opts.direction == "" {
+		opts.direction = "incoming"
+	}
 	digest := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s", mailboxID, uid, opts.subject)))
 	message := domain.Message{
-		AccountID: accountID, Direction: "incoming", DedupeKey: digest[:], Subject: opts.subject,
+		AccountID: accountID, Direction: opts.direction, DedupeKey: digest[:], Subject: opts.subject,
 		Sender: "Sender <sender@example.com>", Recipients: "me@example.com",
-		FromJSON: "[]", ToJSON: "[]", CCJSON: "[]", BCCJSON: "[]", ReplyToJSON: "[]", ReferencesJSON: "[]",
+		FromJSON: opts.from, ToJSON: "[]", CCJSON: "[]", BCCJSON: "[]", ReplyToJSON: "[]", ReferencesJSON: "[]",
 		Snippet: "snippet", BodyText: opts.bodyText, BodyHTML: opts.bodyHTML, BodyState: opts.bodyState,
 		IsRead: opts.read, IsStarred: opts.starred, HasAttachments: opts.attached,
 		ReceivedAt: opts.received, CreatedAt: opts.received, UpdatedAt: opts.received,

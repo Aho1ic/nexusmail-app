@@ -44,13 +44,16 @@ func TestSubmitSavingCopyWritesTheAcceptedDocumentAndBccsTheAccountOnTheEnvelope
 	}
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
-	if !bytes.Equal(saved, backend.received) {
-		t.Fatal("the copy is not the document the server accepted")
+	if !bytes.Equal(saved, append([]byte("Bcc: <private-bcc@example.test>\r\n"), backend.received...)) {
+		t.Fatalf("the copy is not the document the server accepted with its Bcc header:\n%s", saved)
+	}
+	if bytes.Contains(backend.received, []byte("private-bcc")) || bytes.Contains(bytes.ToLower(backend.received), []byte("bcc:")) {
+		t.Fatal("the delivered message names a Bcc recipient")
 	}
 	if got := strings.Join(backend.recipients, ","); got != "to@example.test,cc@example.test,private-bcc@example.test,Self@Example.test" {
 		t.Fatalf("recipients %s", got)
 	}
-	if bytes.Contains(bytes.ToLower(saved), []byte("self@example.test")) || bytes.Contains(bytes.ToLower(saved), []byte("bcc:")) {
+	if bytes.Contains(bytes.ToLower(saved), []byte("self@example.test")) {
 		t.Fatal("the account's own copy is named in a header")
 	}
 }

@@ -47,7 +47,7 @@ function stubAPI() {
     if (method !== 'GET') writes.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : null })
     if (url === '/api/v1/accounts') return json({ items: [account] })
     if (url.includes('/mailboxes')) return json({ items: [] })
-    const detail = url.match(/^\/api\/v1\/messages\/(\d+)$/)
+    const detail = url.match(/^\/api\/v1\/messages\/(\d+)(?:\?earlier=fold)?$/)
     if (detail && method === 'GET') return json({ message: inbox.find(item => item.id === Number(detail[1])), attachments: [] })
     if (detail) return json(message(Number(detail[1]), '第一封'))
     if (url.startsWith('/api/v1/messages')) return json({ items: inbox, unread_total: 0 })
@@ -137,12 +137,14 @@ describe('keyboard shortcuts', () => {
 
     // e needs a selection: there is nothing to archive otherwise.
     fireEvent.keyDown(window, { key: 'e' })
-    expect(writes.filter(write => write.method === 'PATCH')).toHaveLength(0)
+    expect(writes).toHaveLength(0)
 
     fireEvent.click(screen.getByRole('button', { name: /第二封/ }))
     await waitFor(() => expect(reading()).toBe('第二封'))
     fireEvent.keyDown(window, { key: 'e' })
-    await waitFor(() => expect(writes.some(write => write.url === '/api/v1/messages/2' && (write.body as { archive?: boolean }).archive)).toBe(true))
+    expect(screen.queryByRole('button', { name: /第二封/ })).not.toBeInTheDocument()
+    window.dispatchEvent(new Event('pagehide'))
+    await waitFor(() => expect(writes.at(-1)).toMatchObject({ url: '/api/v1/messages/batch', body: { ids: [2], archive: true } }))
   })
 
   it('ignores an unbound key', async () => {
@@ -529,9 +531,42 @@ describe('message html preparation', () => {
     expect(loaded).not.toContain('data-nexusmail-blocked')
   })
 
+  // An address may carry a user name and password. The apps leave such a picture out, so does this page.
+  it('leaves a picture blocked whose address would sign in somewhere', () => {
+    for (const source of ['https://user:secret@t.example/p.gif', 'https://user@t.example/p.gif', '//user:secret@t.example/p.gif', 'ftp://t.example/p.gif', 'https://']) {
+      const html = prepareMessageHTML(`<img data-nexusmail-remote-src="${source}">`, noSources, true)
+      expect(html, source).toMatch(/^<img data-nexusmail-remote-src="[^"]*" data-nexusmail-blocked="">$/)
+    }
+    // Of a stack of backgrounds the others still come back.
+    const stack = prepareMessageHTML('<div data-nexusmail-remote-style-bg="https://user:secret@t.example/a.png|||https://t.example/b.png"></div>', noSources, true)
+    expect(stack).toContain('style="background-image: url(&quot;https://t.example/b.png&quot;);"')
+    expect(stack).not.toContain('data-nexusmail-blocked')
+    const none = prepareMessageHTML('<div data-nexusmail-remote-style-bg="https://user:secret@t.example/a.png"></div>', noSources, true)
+    expect(none).not.toContain('style=')
+    expect(none).toContain('data-nexusmail-blocked')
+  })
+
+  it('loads a picture whose address lacks only the scheme over https', () => {
+    expect(prepareMessageHTML('<img data-nexusmail-remote-src="//t.example/p.gif">', noSources, true)).toMatch(realSrc)
+  })
+
   it('does not mark an element that already carries a loadable src', () => {
     const html = prepareMessageHTML('<img src="/api/v1/messages/1/attachments/7" data-nexusmail-remote-src="https://t.example/p.gif">', noSources, false)
     expect(html).not.toContain('data-nexusmail-blocked')
+  })
+
+  it('takes the address off a link that would open this app', () => {
+    const html = (href: string) => prepareMessageHTML(`<a href="${href}">text</a>`, noSources, false)
+    for (const href of ['/unsubscribe?id=1', 'page.html', './x', '?q=1', '']) {
+      expect(html(href), href).toBe('<a>text</a>')
+    }
+    for (const href of ['https://example.com/a', 'HTTP://example.com', 'mailto:a@example.com', 'tel:+861', '#part2']) {
+      expect(html(href), href).toBe(`<a href="${href}">text</a>`)
+    }
+    // Without a scheme, but it names its host: a shop's own link. A browser reads the backslashes as slashes.
+    expect(html('//shop.example.com/order/1')).toBe('<a href="https://shop.example.com/order/1">text</a>')
+    expect(html(' /\\shop.example.com')).toBe('<a href="https://shop.example.com">text</a>')
+    expect(html('//')).toBe('<a>text</a>')
   })
 
   it('leaves a remote marker with no value unloaded', () => {

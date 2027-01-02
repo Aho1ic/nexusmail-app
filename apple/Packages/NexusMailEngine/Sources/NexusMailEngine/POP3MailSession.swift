@@ -144,6 +144,13 @@ public actor POP3MailSession: MailEngineSession {
         return FolderStateDTO(uidvalidity: uidvalidity, uidnext: UInt32(clamping: top + 1), messages: UInt32(clamping: count))
     }
 
+    public func ownNumbers(folder name: String) async throws -> [UInt32]? {
+        try ensureOpen()
+        return try db.query(
+            sql: "SELECT uid FROM pop3_messages WHERE account_id = ? AND folder = ? AND purged = 0 AND header_json != '';", bindings: [accountID, try folderName(name)]
+        ).compactMap { UInt32(exactly: $0["uid"] as? Int64 ?? -1) }
+    }
+
     // MARK: Headers
 
     public func latestHeaders(folder name: String, limit: Int) async throws -> [MessageHeaderDTO] {
@@ -179,7 +186,7 @@ public actor POP3MailSession: MailEngineSession {
     }
 
     /// POP3 has no server search; the app searches what this device holds.
-    public func search(folder: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO] {
+    public func search(folder: String, uidvalidity: UInt32, for search: MailServerSearch, limit: Int) async throws -> [MessageHeaderDTO] {
         throw PlatformError(code: .capabilityNotAllowed, message: "pop3: no server search")
     }
 
@@ -213,9 +220,10 @@ public actor POP3MailSession: MailEngineSession {
         let dateMs = stored.dateMs > 0 ? stored.dateMs : row["first_seen_ms"] as? Int64 ?? 0
         return MessageHeaderDTO(
             uid: UInt32(clamping: uid), messageId: stored.messageId, from: stored.from, subject: stored.subject,
-            dateMs: dateMs, flags: flags, sizeBytes: row["size"] as? Int64 ?? stored.sizeBytes,
+            dateMs: dateMs, arrivedMs: stored.arrivedMs, flags: flags, sizeBytes: row["size"] as? Int64 ?? stored.sizeBytes,
             hasAttachments: stored.hasAttachments, inReplyTo: stored.inReplyTo, to: stored.to, cc: stored.cc,
-            isBulk: stored.isBulk, category: stored.category, isAutoReply: stored.isAutoReply
+            isBulk: stored.isBulk, category: stored.category, isAutoReply: stored.isAutoReply, asksReceipt: stored.asksReceipt, report: stored.report,
+            replyTo: stored.replyTo
         )
     }
 
@@ -487,7 +495,7 @@ public actor POP3MailSession: MailEngineSession {
             let header = MessageHeaderDTO(
                 uid: UInt32(top), messageId: messageID, from: parsed.from, subject: parsed.subject,
                 dateMs: parsed.dateMs > 0 ? parsed.dateMs : ms, sizeBytes: Int64(data.count), hasAttachments: parsed.hasAttachments,
-                inReplyTo: parsed.inReplyTo, to: parsed.to, cc: parsed.cc
+                inReplyTo: parsed.inReplyTo, to: parsed.to, cc: parsed.cc, asksReceipt: parsed.asksReceipt, report: parsed.report
             )
             try db.executeStatement(sql: """
                 INSERT INTO pop3_state (account_id, top_uid, bottom_uid, first_sync_done) VALUES (?, ?, ?, ?)
@@ -703,21 +711,27 @@ public actor POP3MailSession: MailEngineSession {
             """, bindings: [accountID, message.uidl, uid, message.size, millis(), millis()])
     }
 
-    /// Reads the header of every message here that has none yet and is still on the server.
+    /// Reads the header of every message here that has none yet and is still on the server. Once more too where an earlier version
+    /// could not read the subject or lost the sender (`SyncCoordinator.isBetter`): those did not write down `isUnavailable`. What
+    /// is kept of such a message stays until the server gives its header, and a refusal may be one of the moment: it is asked for
+    /// at the next checks too, `keptTries` times in all.
     private func fillHeaders(listing: [POP3Listing], connection: any POP3Connection) async throws {
         let missing = try db.query(sql: """
-            SELECT uidl, uid FROM pop3_messages WHERE account_id = ? AND header_json = '' AND purged = 0;
+            SELECT uidl, uid, header_json != '' AS is_kept FROM pop3_messages WHERE account_id = ? AND purged = 0 AND (header_json = ''
+                OR (instr(header_json, char(65533)) > 0 OR instr(header_json, '"from":""') > 0) AND instr(header_json, '"isUnavailable"') = 0);
             """, bindings: [accountID])
         guard !missing.isEmpty else { return }
+        let kept = Set(missing.filter { $0["is_kept"] as? Int64 == 1 }.compactMap { $0["uid"] as? Int64 })
         let byUIDL = Dictionary(listing.map { ($0.uidl, $0) }, uniquingKeysWith: { first, _ in first })
         let requests = missing.compactMap { row -> POP3HeaderRequest? in
             guard let uidl = row["uidl"] as? String, let uid = row["uid"] as? Int64, let message = byUIDL[uidl] else { return nil }
             return POP3HeaderRequest(n: message.n, uidl: uidl, uid: UInt32(clamping: uid), size: message.size)
         }
         for chunk in stride(from: 0, to: requests.count, by: 100).map({ Array(requests[$0..<min($0 + 100, requests.count)]) }) {
-            var headers: [MessageHeaderDTO] = []
+            var headers: [MessageHeaderDTO] = [], refused: [Int64] = []
             for header in try await connection.headers(chunk) {
                 guard header.isBlank, let request = chunk.first(where: { $0.uid == header.uid }) else { headers.append(header); continue }
+                guard !kept.contains(Int64(header.uid)) else { refused.append(Int64(header.uid)); continue }
                 headers.append(try await refusedHeader(request, connection: connection))
             }
             let encoder = JSONEncoder()
@@ -729,9 +743,22 @@ public actor POP3MailSession: MailEngineSession {
                         """, bindings: [json, header.messageId ?? "", accountID, Int64(header.uid)])
                     try Self.hideSentTwin(db: db, accountID: accountID, messageID: header.messageId ?? "")
                 }
+                for uid in refused {
+                    // Counted in the header itself, where no reader looks. After the last it says what the headers read by now say.
+                    try db.executeStatement(sql: """
+                        UPDATE pop3_messages SET header_json = CASE WHEN COALESCE(json_extract(header_json, '$.refusals'), 0) + 1 < ?1
+                            THEN json_set(header_json, '$.refusals', COALESCE(json_extract(header_json, '$.refusals'), 0) + 1)
+                            ELSE json_set(header_json, '$.isUnavailable', json('false')) END
+                        WHERE account_id = ?2 AND uid = ?3;
+                        """, bindings: [Int64(Self.keptTries), accountID, uid])
+                }
             }
         }
     }
+
+    static let keptTries = 6
+    /// The title of a message whose header the server does not give.
+    static var unreadTitle: String { String(localized: "（读不到这封邮件的标题）") }
 
     /// The header of a message whose header the server refuses to give: from the message itself, should it give that, else one
     /// that says so. Either way it is written down, or every later check would ask for it again.
@@ -744,14 +771,14 @@ public actor POP3MailSession: MailEngineSession {
                 if error == nil, let read = try? JSONDecoder().decode(BridgeMessage.self, from: Data(json.utf8)).dto, !read.isBlank {
                     return MessageHeaderDTO(
                         uid: request.uid, messageId: read.messageId, from: read.from, subject: read.subject, dateMs: read.dateMs,
-                        sizeBytes: request.size, hasAttachments: read.hasAttachments, inReplyTo: read.inReplyTo, to: read.to, cc: read.cc,
-                        isBulk: read.isBulk, category: read.category, isAutoReply: read.isAutoReply
+                        arrivedMs: read.arrivedMs, sizeBytes: request.size, hasAttachments: read.hasAttachments, inReplyTo: read.inReplyTo, to: read.to, cc: read.cc,
+                        isBulk: read.isBulk, category: read.category, isAutoReply: read.isAutoReply, asksReceipt: read.asksReceipt,
+                        report: read.report, replyTo: read.replyTo
                     )
                 }
             } catch let error as PlatformError where error.code == .revisionConflict || Self.isRefused(error) {}
         }
-        return MessageHeaderDTO(uid: request.uid, messageId: nil, from: "", subject: String(localized: "（读不到这封邮件的标题）"),
-                                dateMs: 0, sizeBytes: request.size)
+        return MessageHeaderDTO(uid: request.uid, messageId: nil, from: "", subject: Self.unreadTitle, dateMs: 0, sizeBytes: request.size)
     }
 
     /// The server will not give this one message (`mobilebridge.CodeRefused`); the others are not concerned.

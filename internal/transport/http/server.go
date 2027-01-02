@@ -18,12 +18,15 @@ import (
 	"nexusmail/internal/realtime"
 	accountservice "nexusmail/internal/service/account"
 	apitokenservice "nexusmail/internal/service/apitoken"
+	"nexusmail/internal/service/backup"
 	devicepairservice "nexusmail/internal/service/devicepair"
+	"nexusmail/internal/service/diagnostics"
 	draftservice "nexusmail/internal/service/draft"
 	messageservice "nexusmail/internal/service/message"
 	oauthclientservice "nexusmail/internal/service/oauthclient"
 	pushnotifyservice "nexusmail/internal/service/pushnotify"
 	sessionservice "nexusmail/internal/service/session"
+	"nexusmail/internal/service/signincode"
 	"nexusmail/internal/service/tempmail"
 	"nexusmail/internal/transport/gatewayv2"
 
@@ -40,9 +43,13 @@ type Hub interface {
 // something that dials a real mail server.
 type Syncer interface {
 	StartAccount(context.Context, domain.Account)
+	// CheckLogin signs in once with the credential the account carries, without storing or starting anything.
+	CheckLogin(context.Context, domain.Account) error
 	RequestMailbox(context.Context, int64) error
 	FetchBody(context.Context, int64) error
 	FetchAttachment(context.Context, int64, int64) (domain.BlobObject, domain.Attachment, error)
+	// FetchRaw reads a message's source from the provider again.
+	FetchRaw(context.Context, int64) (domain.BlobObject, error)
 	StopAccount(int64)
 }
 
@@ -69,6 +76,12 @@ type GatewayDeps struct {
 	// Nil leaves their settings endpoints answering 404 and refuses every token.
 	Push      *pushnotifyservice.Service
 	APITokens *apitokenservice.Service
+	// SignInCode is the second step of signing in to the web page. Nil leaves it at the API key.
+	SignInCode *signincode.Service
+	// Backup writes the accounts and settings into a sealed file and restores one. Nil answers 404.
+	Backup *backup.Service
+	// Diagnostics writes the report for when something does not work. Nil answers 404.
+	Diagnostics *diagnostics.Service
 	// Ingress is the signed v2 ingress receiver. It is nil unless the operator has
 	// configured an inbound secret, which is what keeps an unconfigured deployment
 	// from exposing an unauthenticated delivery endpoint.
@@ -169,9 +182,14 @@ func (s *Server) routes() *gin.Engine {
 	protected := api.Group("")
 	protected.Use(s.authenticate())
 	protected.DELETE("/auth/session", s.deleteSession)
+	protected.GET("/auth/sign-in-code", s.getSignInCode)
+	protected.POST("/auth/sign-in-code/setup", s.beginSignInCode)
+	protected.POST("/auth/sign-in-code", s.enableSignInCode)
+	protected.DELETE("/auth/sign-in-code", s.disableSignInCode)
 	protected.POST("/accounts", s.createAccount)
 	protected.GET("/accounts", s.listAccounts)
 	protected.GET("/accounts/:id/mailboxes", s.listMailboxes)
+	protected.POST("/accounts/:id/credential", s.renewAccount)
 	protected.DELETE("/accounts/:id", s.deleteAccount)
 	protected.GET("/oauth/clients", s.listOAuthClients)
 	protected.PUT("/oauth/clients/:provider", s.putOAuthClient)
@@ -182,6 +200,8 @@ func (s *Server) routes() *gin.Engine {
 	protected.POST("/messages/mark-read", s.markMessagesRead)
 	protected.GET("/messages/:id", s.getMessage)
 	protected.PATCH("/messages/:id", s.patchMessage)
+	protected.POST("/messages/batch", s.patchMessages)
+	protected.GET("/messages/:id/raw", s.downloadMessageRaw)
 	protected.GET("/translate/disclosure", s.getTranslateDisclosure)
 	protected.POST("/messages/:id/translate", s.translateMessage)
 	protected.GET("/messages/:id/calendar", s.messageCalendar)
@@ -205,6 +225,11 @@ func (s *Server) routes() *gin.Engine {
 	protected.POST("/api-tokens", s.createAPIToken)
 	protected.GET("/api-tokens/self", s.apiTokenSelf)
 	protected.DELETE("/api-tokens/:id", s.deleteAPIToken)
+	protected.GET("/diagnostics", s.diagnostics)
+	protected.GET("/backup", s.backupSummary)
+	protected.POST("/backup", s.createBackup)
+	protected.POST("/backup/preview", s.previewBackup)
+	protected.POST("/backup/restore", s.restoreBackup)
 	// The v2 ingress carries its own signature authentication, so it is mounted
 	// outside the session-protected group on purpose: the caller is a service, not
 	// a user, and it must not be able to present a user session.
@@ -268,6 +293,7 @@ func (s *Server) routes() *gin.Engine {
 	deviceOwner := router.Group("/api/device/v1")
 	deviceOwner.Use(s.authenticate())
 	deviceOwner.POST("/pair/invites", s.createDeviceInvite)
+	deviceOwner.DELETE("/pair/invites/:id", s.revokeDeviceInvite)
 	deviceOwner.GET("/devices", s.listPairedDevices)
 	deviceOwner.DELETE("/devices/:id", s.revokePairedDevice)
 	router.POST("/api/device/v1/pair/redeem", s.redeemDevicePairing)

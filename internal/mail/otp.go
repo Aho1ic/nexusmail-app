@@ -1,8 +1,9 @@
 package mail
 
 import (
-	"errors"
-	"io"
+	"cmp"
+	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -85,7 +86,11 @@ var otpKeywords = []string{
 // the wrong number in a notification the user copies blindly is worse than
 // showing no notification at all.
 func DetectOTP(subject, text, htmlBody string) (string, bool) {
-	for _, segment := range otpSegments(subject, text, htmlBody) {
+	return detectOTPInSegments(otpSegments(subject, text, htmlBody))
+}
+
+func detectOTPInSegments(segments []string) (string, bool) {
+	for _, segment := range segments {
 		if code, ok := detectOTPInSegment(segment); ok {
 			return code, true
 		}
@@ -98,10 +103,18 @@ func DetectOTP(subject, text, htmlBody string) (string, bool) {
 // parser fills Text with a tag-stripped copy (parser.go) that glues adjacent
 // cells together, so "<td>123456</td><td>10 分钟</td>" arrives as "12345610" —
 // an 8-digit run that would pass for a code.
+//
+// History a reply quotes is not scanned, nor are addresses (textForCodes, codeScan).
 func otpSegments(subject, text, htmlBody string) []string {
-	segments := make([]string, 0, 3)
-	for _, candidate := range []string{subject, htmlToText(htmlBody), text} {
-		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+	fromHTML, fromText := textForCodes(subject, text, htmlBody)
+	return codeSegments(subject, fromHTML, fromText)
+}
+
+// codeSegments are the texts that say something, as the extractor reads them (codeScan).
+func codeSegments(texts ...string) []string {
+	segments := make([]string, 0, len(texts))
+	for _, candidate := range texts {
+		if trimmed := strings.TrimSpace(codeScan(candidate)); trimmed != "" {
 			segments = append(segments, truncateUTF8(trimmed, maxOTPScanBytes))
 		}
 	}
@@ -112,13 +125,14 @@ func otpSegments(subject, text, htmlBody string) []string {
 // message: the subject, then the HTML flattened at block boundaries, or the
 // text part when there is no HTML. It is never the raw markup (CSS colours and
 // attribute values read as codes) and never the parser's tag-stripped fallback,
-// which glues table cells into one run. The result fits maxOTPScanBytes.
+// which glues table cells into one run. Quoted history and addresses are left out
+// as they are for DetectOTP. The result fits maxOTPScanBytes.
 func OTPScanText(subject, text, htmlBody string) string {
-	body := htmlToText(htmlBody)
+	body, plain := textForCodes(subject, text, htmlBody)
 	if strings.TrimSpace(body) == "" {
-		body = text
+		body = plain
 	}
-	return truncateUTF8(strings.TrimSpace(subject)+"\n"+strings.TrimSpace(body), maxOTPScanBytes)
+	return truncateUTF8(strings.TrimSpace(codeScan(subject))+"\n"+strings.TrimSpace(codeScan(body)), maxOTPScanBytes)
 }
 
 func detectOTPInSegment(segment string) (string, bool) {
@@ -147,6 +161,115 @@ func detectOTPInSegment(segment string) (string, bool) {
 		}
 	}
 	return best, bestRank > 0
+}
+
+// codesInSegment returns every run near a keyword that can be a code, the likeliest shapes first and the upper ones of a
+// shape before the lower: a reply has the newest letter on top. "Code:" and "code is" are said of products and errors too, so
+// they speak only for the one run detectOTPInSegment would choose, and not for the quantity and the price beside it.
+func codesInSegment(segment string) []string {
+	type candidate struct {
+		alnumRun
+		score int
+		taken bool
+	}
+	var candidates []candidate
+	for _, run := range alnumRuns(segment) {
+		if score := otpScore(run, segment); score > 0 && !isYearOrOffset(run, segment) {
+			candidates = append(candidates, candidate{alnumRun: run, score: score})
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	for _, keyword := range otpKeywords {
+		loose := keyword == "code:" || keyword == "code is"
+		for _, match := range indexAllKeyword(segment, keyword) {
+			best, bestRank := -1, 0
+			for i := range candidates {
+				distance, near := keywordDistance(candidates[i].alnumRun, match.start, match.end)
+				if !near {
+					continue
+				}
+				if rank := candidates[i].score*1000 - distance; rank > bestRank {
+					best, bestRank = i, rank
+				}
+				candidates[i].taken = candidates[i].taken || !loose
+			}
+			if best >= 0 {
+				candidates[best].taken = true
+			}
+		}
+	}
+	candidates = slices.DeleteFunc(candidates, func(one candidate) bool { return !one.taken })
+	slices.SortFunc(candidates, func(a, b candidate) int { return cmp.Or(b.score-a.score, a.start-b.start) })
+	var codes []string
+	for _, one := range candidates {
+		if !slices.Contains(codes, one.value) {
+			codes = append(codes, one.value)
+		}
+	}
+	return codes
+}
+
+// codeWord is the bare word, which otpKeywords leaves out.
+var codeWord = regexp.MustCompile(`(?i)\bcodes?\b|\bcódigos?\b|代码|代碼|コード|코드`)
+
+// codesBelowTheirWords returns what looks like a code and stands alone on the line below one that speaks of a code. That is not
+// sure enough to offer, and enough to hide: half of Steam's codes have one digit or none, and GitHub says "entering the code below:".
+func codesBelowTheirWords(segment string) []string {
+	var codes []string
+	above := ""
+	for line := range strings.SplitSeq(segment, "\n") {
+		line = strings.Trim(line, " \t\r\u00a0>*")
+		if !strings.ContainsFunc(line, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) {
+			continue
+		}
+		if code := loneCode(line); code != "" && (codeWord.MatchString(above) ||
+			slices.ContainsFunc(otpKeywords, func(keyword string) bool { return indexAllKeyword(above, keyword) != nil })) {
+			codes = append(codes, code)
+		}
+		above = line
+	}
+	return codes
+}
+
+// loneCode returns the line in one piece when it is five to eight capitals and digits and nothing else. Four could be a year, which
+// would then be hidden in every date. Without a digit it counts when it has no vowel: "PRICE" below "PRODUCT CODE" is a word.
+func loneCode(line string) string {
+	if len(line) > len("1234 5678") {
+		return ""
+	}
+	for _, run := range alnumRuns(line) {
+		if run.start == 0 && run.end == len(line) && len(run.value) >= 5 && len(run.value) <= 8 && run.value == strings.ToUpper(run.value) &&
+			(strings.ContainsAny(run.value, "0123456789") || !strings.ContainsAny(run.value, "AEIOU")) {
+			return run.value
+		}
+	}
+	return ""
+}
+
+var (
+	zoneOffset = regexp.MustCompile(`^[01]\d(?:00|30|45)$`)
+	dateGoesOn = regexp.MustCompile(`^(?:년|\.\s?\d|,?\s+(?:at |um |à )?\d{1,2}:\d\d)`)
+)
+
+// isYearOrOffset reports the "2026" of "Dec 1, 2026" and the "0800" of "+0800". The line above a quoted letter has them close
+// to its words, and a year taken for a code would be hidden wherever a date stands, in this mail and in the next ones. A year
+// is a code only where one stands: first on its line or after a colon, with no month or time behind it.
+func isYearOrOffset(run alnumRun, segment string) bool {
+	if len(run.value) != 4 || !isAllDigits(run.value) {
+		return false
+	}
+	before := segment[:run.start]
+	if (strings.HasSuffix(before, "+") || strings.HasSuffix(before, "-")) && zoneOffset.MatchString(run.value) {
+		return true
+	}
+	if !strings.HasPrefix(run.value, "19") && !strings.HasPrefix(run.value, "20") {
+		return false
+	}
+	before = strings.TrimRight(before, " \t>")
+	startsValue := before == "" || strings.HasSuffix(before, "\n") || strings.HasSuffix(before, ":") || strings.HasSuffix(before, "：")
+	return !startsValue || dateGoesOn.MatchString(segment[run.end:])
 }
 
 func keywordDistance(run alnumRun, keywordStart, keywordEnd int) (int, bool) {
@@ -510,27 +633,49 @@ var htmlBlockTags = map[string]bool{
 // is unrecoverable. Emitting a newline at every block boundary keeps the runs
 // apart.
 func htmlToText(input string) string {
+	whole, _ := flattenHTML(input, false)
+	return whole
+}
+
+// flattenHTML is htmlToText, with the elements marked as quoted history (quoteAttribute) on their own when apart is set.
+func flattenHTML(input string, apart bool) (text, quoted string) {
 	if input == "" {
-		return ""
+		return "", ""
 	}
 	tokenizer := html.NewTokenizer(strings.NewReader(input))
-	var output strings.Builder
+	var own, history strings.Builder
+	output := &own
 	skipDepth := 0
+	// quoting is the element of the quote the words stand in, and quoteDepth how many of its name are open in it.
+	quoting, quoteDepth := "", 0
 	for {
 		switch tokenizer.Next() {
 		case html.ErrorToken:
-			if !errors.Is(tokenizer.Err(), io.EOF) {
-				// Malformed markup: whatever was flattened so far still beats nothing.
-				return output.String()
-			}
-			return output.String()
+			// Also of malformed markup: whatever was flattened so far still beats nothing.
+			return own.String(), history.String()
 		case html.TextToken:
 			if skipDepth == 0 {
 				output.Write(tokenizer.Text())
 			}
 		case html.StartTagToken:
-			name, _ := tokenizer.TagName()
+			name, hasAttributes := tokenizer.TagName()
 			tag := string(name)
+			switch {
+			case !apart:
+			case quoting == tag:
+				quoteDepth++
+			case quoting == "" && hasAttributes:
+				switch quoteMark(tokenizer) {
+				case quoteWithin:
+					quoting, quoteDepth = tag, 1
+					// For splitQuotedLines, which reads on below a quote it has seen.
+					own.WriteString("\n>\n")
+					output = &history
+				case quoteOnward:
+					// No element has this name, so none ends it.
+					quoting, output = quoteOnward, &history
+				}
+			}
 			if tag == "script" || tag == "style" {
 				skipDepth++
 				continue
@@ -541,6 +686,11 @@ func htmlToText(input string) string {
 		case html.EndTagToken:
 			name, _ := tokenizer.TagName()
 			tag := string(name)
+			if quoting != "" && quoting == tag {
+				if quoteDepth--; quoteDepth == 0 {
+					quoting, output = "", &own
+				}
+			}
 			if tag == "script" || tag == "style" {
 				if skipDepth > 0 {
 					skipDepth--
@@ -557,4 +707,16 @@ func htmlToText(input string) string {
 			}
 		}
 	}
+}
+
+// quoteMark is the quoteAttribute of the start tag the tokenizer stands at, or "".
+func quoteMark(tokenizer *html.Tokenizer) string {
+	for more := true; more; {
+		var key, value []byte
+		key, value, more = tokenizer.TagAttr()
+		if string(key) == quoteAttribute {
+			return string(value)
+		}
+	}
+	return ""
 }

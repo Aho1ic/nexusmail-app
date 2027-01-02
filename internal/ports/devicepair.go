@@ -27,6 +27,10 @@ type DevicePairRepo interface {
 	// the caller cannot distinguish which, and a code is spendable exactly once.
 	ConsumeDeviceInvite(ctx context.Context, secretHash []byte, now int64) (domain.DeviceInvite, error)
 
+	// RevokeDeviceInvite withdraws an invite nobody has used. ErrNotFound when there is none to withdraw: it does not
+	// exist, was used, has expired or was withdrawn already.
+	RevokeDeviceInvite(ctx context.Context, id string, now int64) error
+
 	CreatePairedDevice(ctx context.Context, device domain.PairedDevice) error
 	// ListPairedDevices returns active (non-revoked) devices, oldest first.
 	ListPairedDevices(ctx context.Context) ([]domain.PairedDevice, error)

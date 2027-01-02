@@ -96,6 +96,10 @@
     .sender-thread-list, .sender-thread-item { animation: none; }
   }
 
+  /* The time left to take a departure back. It tells something, so it runs with reduced motion as well. */
+  .undo-ring { animation: undo-ring linear both; }
+  @keyframes undo-ring { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 1; } }
+
   /* The global 8px scrollbar is right for panes and wrong for a 40px-tall chip
      row, where it parks a permanent bar under the labels. */
   .no-scrollbar { scrollbar-width: none; }

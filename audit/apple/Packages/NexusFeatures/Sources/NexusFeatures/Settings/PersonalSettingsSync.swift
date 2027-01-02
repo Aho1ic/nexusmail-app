@@ -273,8 +273,6 @@ public final class PersonalSettingsSync {
     /// Why the last pass over the POP3 accounts' marks failed (`syncPOP3State`); nil when it did not, or there are
     /// none.
     public internal(set) var pop3StateStatus: String?
-    /// When each POP3 account's other devices were last heard, since the app started.
-    @ObservationIgnored var pop3HeardAt: [String: Date] = [:]
     /// Whether the person's notes on mail sync too (`syncNotes`). Off until they turn it on, on each device: a note is what
     /// they told nobody. Turned off again, what this device wrote stays in iCloud until the copy is deleted (`eraseCopy`).
     public var syncsNotes: Bool {
@@ -566,6 +564,7 @@ public final class PersonalSettingsSync {
         // Until the database has been read no mailbox is known: a copy applied then would clear their settings.
         if store.lastLoadedAt == nil { await store.load() }
         guard store.lastLoadedAt != nil else { return }
+        store.ai.readAgainIfNeeded()
         let remote: SyncedSettings?
         do {
             if try followErasure() { return }
@@ -654,6 +653,13 @@ public final class PersonalSettingsSync {
                 let meetsSenders = !isOff(.senders) && (ownFirst == false || itemStamps?[SyncItem.senders.rawValue] == nil)
                     && mergeSenders(of: &copy, with: local)
                 for item in won where item != .senders || !meetsSenders { copy.take(item, from: local) }
+                if !isOff(.rules) { copy.keepRules(between: local, and: remote.settings) }
+                if !isOff(.serverFolders) { copy.keepFolders(between: local, and: remote.settings, since: before?.settings) }
+                if !isOff(.mergedFolders) {
+                    // Each side may have made some before the two met.
+                    let isFirst = ownFirst == false || itemStamps?[SyncItem.mergedFolders.rawValue] == nil
+                    copy.keepMergedFolders(between: local, and: remote.settings, since: isFirst ? .init() : before?.settings)
+                }
                 // These only ever grow: what both have together, whoever added last.
                 if !isOff(.known), copy.known != nil { copy.known = local.known }
                 // An older version drops what it does not know, also inside an item it does.
@@ -761,7 +767,12 @@ public final class PersonalSettingsSync {
     static func ms(_ date: Date) -> Int64 { Int64((date.timeIntervalSince1970 * 1000).rounded()) }
 
     /// A mailbox's name across devices; nil for one without a known address.
-    nonisolated static func mailboxKey(_ account: PersonalMailStore.AccountRow) -> String? {
+    ///
+    /// Nil for one this device has without its login: a phone set up from a backup has older settings and records, and says nothing
+    /// for a mailbox before the person has signed in to it again.
+    nonisolated static func mailboxKey(_ account: PersonalMailStore.AccountRow) -> String? { account.lacksLogin ? nil : key(of: account) }
+
+    nonisolated static func key(of account: PersonalMailStore.AccountRow) -> String? {
         guard let username = account.username?.trimmingCharacters(in: .whitespacesAndNewlines), !username.isEmpty else { return nil }
         return "\(account.provider):\(username.lowercased())"
     }

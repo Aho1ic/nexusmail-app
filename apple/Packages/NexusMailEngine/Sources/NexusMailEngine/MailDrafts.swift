@@ -7,25 +7,38 @@ public struct OutgoingDraftDTO: Encodable, Sendable, Hashable {
     public let message: OutgoingMailDTO
     /// The composer's formatting record with images referring to their parts by Content-ID; empty for plain text.
     public let rich: String
+    /// Where the original under an answer stands in the text; nil when there is none.
+    public let quote: DraftQuotePlaceDTO?
 
-    public init(message: OutgoingMailDTO, rich: String = "") {
+    public init(message: OutgoingMailDTO, rich: String = "", quote: DraftQuotePlaceDTO? = nil) {
         self.message = message
         self.rich = rich
+        self.quote = quote
     }
 
-    private enum Keys: String, CodingKey { case rich }
+    private enum Keys: String, CodingKey { case rich, quote }
 
     // One flat object: the bridge reads the message's fields and "rich" side by side, and rejects unknown keys.
     public func encode(to encoder: any Encoder) throws {
         try message.encode(to: encoder)
-        if !rich.isEmpty {
-            var container = encoder.container(keyedBy: Keys.self)
-            try container.encode(rich, forKey: .rich)
-        }
+        var container = encoder.container(keyedBy: Keys.self)
+        if !rich.isEmpty { try container.encode(rich, forKey: .rich) }
+        try container.encodeIfPresent(quote, forKey: .quote)
     }
 }
 
-/// Where the Drafts mailbox now keeps a draft.
+/// How a draft's text is divided, in UTF-16 units: the person's own words end at `own`, the original begins at `at`.
+public struct DraftQuotePlaceDTO: Codable, Sendable, Hashable {
+    public let own: Int
+    public let at: Int
+    /// The original as it was laid out; only read back from the mailbox.
+    public let html: String?
+
+    public init(own: Int, at: Int, html: String? = nil) { (self.own, self.at, self.html) = (own, at, html) }
+}
+
+/// Where the Drafts mailbox now keeps a draft. An empty `mailbox` means that nobody knows: the draft had gone out when the
+/// connection ended, and may be there.
 public struct RemoteDraftLocation: Codable, Sendable, Hashable {
     public let mailbox: String
     public let uidValidity: Int64
@@ -44,11 +57,14 @@ public struct RemoteDraftListing: Codable, Sendable, Hashable {
         public let uid: Int64
         public let messageId: String
         public let dateMs: Int64
+        /// `fetch` would download the copy and refuse it.
+        public let tooLarge: Bool
 
-        public init(uid: Int64, messageId: String, dateMs: Int64) {
+        public init(uid: Int64, messageId: String, dateMs: Int64, tooLarge: Bool = false) {
             self.uid = uid
             self.messageId = messageId
             self.dateMs = dateMs
+            self.tooLarge = tooLarge
         }
     }
 
@@ -99,12 +115,17 @@ public struct RemoteDraftContent: Codable, Sendable, Hashable {
     public let attachments: [Attachment]
     /// The bare address the draft is from; empty when it had none (or an older engine did not say).
     public let from: String
+    /// Where the original under an answer stands; nil when there is none, or another program wrote in the text since.
+    public let quote: DraftQuotePlaceDTO?
+    public let important: Bool?
 
     public init(
         messageId: String, from: String = "", to: String = "", cc: String = "", bcc: String = "", subject: String = "",
         text: String = "", html: String = "", inReplyTo: String = "", references: [String] = [], rich: String = "",
-        attachments: [Attachment] = []
+        attachments: [Attachment] = [], quote: DraftQuotePlaceDTO? = nil, important: Bool? = nil
     ) {
+        self.quote = quote
+        self.important = important
         self.messageId = messageId
         self.from = from
         self.to = to
@@ -123,10 +144,13 @@ public struct RemoteDraftContent: Codable, Sendable, Hashable {
 /// Keeps the app's drafts in the account's own Drafts mailbox over IMAP, so the person's other devices can open them.
 /// Nothing goes anywhere but the person's mail server.
 public protocol MailDraftTransport: Sendable {
+    /// Throws only when the mailbox has no whole copy of `draft` from it.
     func save(imap: MailAccountConfig, draft: OutgoingDraftDTO) async throws -> RemoteDraftLocation
     func list(imap: MailAccountConfig) async throws -> RemoteDraftListing
     func fetch(imap: MailAccountConfig, at location: RemoteDraftLocation, attachmentsInto directory: URL) async throws -> RemoteDraftContent
-    func delete(imap: MailAccountConfig, messageId: String) async throws
+    /// Removes a draft's copies: every one, or with `upTo` that one and those before it. A later one was written on another
+    /// device.
+    func delete(imap: MailAccountConfig, messageId: String, upTo uid: Int64?) async throws
     /// Moves the copies of a sent message (by Message-ID) from the account's Sent mailbox to its Trash and returns how
     /// many it moved. Never erases: an account without a Trash mailbox fails, one without a Sent mailbox moves nothing.
     func trashSentCopy(imap: MailAccountConfig, messageId: String) async throws -> Int
@@ -164,9 +188,9 @@ public struct GoMailDraftTransport: MailDraftTransport {
         return try Self.decode(RemoteDraftContent.self, value)
     }
 
-    public func delete(imap: MailAccountConfig, messageId: String) async throws {
+    public func delete(imap: MailAccountConfig, messageId: String, upTo uid: Int64?) async throws {
         _ = try await Self.call(imap) { config, handle, error -> String? in
-            MobilebridgeDeleteDraft(config, imap.secret, messageId, handle, &error) ? "" : nil
+            MobilebridgeDeleteDraft(config, imap.secret, messageId, uid ?? 0, handle, &error) ? "" : nil
         }
     }
 

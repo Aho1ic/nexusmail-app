@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,12 @@ const (
 	maxDraftRichBytes = 48 << 10
 	draftTimeout      = 2 * time.Minute
 	draftRichHeader   = "X-NexusMail-Rich"
+	draftQuoteHeader  = "X-NexusMail-Quote"
+	// A draft may hold more files than one message carries (maxSubmissionAttachmentBytes): the self-hosted web page
+	// writes such ones, and only sending refuses them. 34 MiB is about 46.5 MiB once base64-encoded, inside what a
+	// device reads back (maxFetchBytes).
+	maxDraftAttachments     = 100
+	maxDraftAttachmentBytes = 34 << 20
 )
 
 type outgoingDraft struct {
@@ -44,6 +51,17 @@ type outgoingDraft struct {
 	// Rich is the composer's formatting record (bold runs and where inline images sit), carried so the other
 	// device opens the draft as it was written; images refer to their parts by Content-ID.
 	Rich string `json:"rich,omitempty"`
+	// Quote says where the original under an answer stands in Text. An older version of the app does not know it and has the whole
+	// text as the person's own, as it always did.
+	Quote *draftQuote `json:"quote,omitempty"`
+}
+
+// draftQuote divides a draft's text, in UTF-16 units: the person's own words end at Own, and the original begins at At.
+type draftQuote struct {
+	Own int `json:"own"`
+	At  int `json:"at"`
+	// HTML is the original as it was laid out (mail.DraftQuoteHTML); only read back, never given.
+	HTML string `json:"html,omitempty"`
 }
 
 type savedDraft struct {
@@ -56,6 +74,8 @@ type listedDraft struct {
 	UID       int64  `json:"uid"`
 	MessageID string `json:"messageId"`
 	DateMs    int64  `json:"dateMs"`
+	// TooLarge says that FetchDraftJSON will not read this copy, so that the app does not download it at every sync.
+	TooLarge bool `json:"tooLarge"`
 }
 
 type draftListing struct {
@@ -91,10 +111,13 @@ type fetchedDraft struct {
 	References  []string                 `json:"references"`
 	Rich        string                   `json:"rich"`
 	Attachments []fetchedDraftAttachment `json:"attachments"`
+	Quote       *draftQuote              `json:"quote,omitempty"`
+	Important   bool                     `json:"important,omitempty"`
 }
 
 // SaveDraft writes one of the app's drafts to the account's Drafts mailbox and removes the earlier copies of the same
-// draft, so the mailbox holds one copy per draft. It returns where the copy now is, as JSON savedDraft.
+// draft, so the mailbox holds one copy per draft. It returns where the copy now is, as JSON savedDraft: with an empty
+// mailbox when the connection ended after the draft had gone out, for the copy may be there. An error means it is not.
 func SaveDraft(imapConfig *ConnectConfig, imapSecret string, messageJSON string, handle *CancelHandle) (string, error) {
 	if err := validateSubmissionConfig(imapConfig, imapSecret); err != nil {
 		return "", err
@@ -125,6 +148,7 @@ func SaveDraft(imapConfig *ConnectConfig, imapSecret string, messageJSON string,
 	ctx, cancel := draftContext(handle)
 	defer cancel()
 	var result savedDraft
+	handedOver := false
 	err = withDraftsMailbox(ctx, *imapConfig, imapSecret, func(client *imapclient.Client, mailbox string) error {
 		command := client.Append(mailbox, int64(len(raw)), &goimap.AppendOptions{
 			Flags: []goimap.Flag{goimap.FlagDraft, goimap.FlagSeen}, Time: time.Now(),
@@ -132,10 +156,14 @@ func SaveDraft(imapConfig *ConnectConfig, imapSecret string, messageJSON string,
 		if _, err := command.Write(raw); err != nil {
 			return err
 		}
+		handedOver = true
 		if err := command.Close(); err != nil {
 			return err
 		}
 		appended, err := command.Wait()
+		if refusal := new(goimap.Error); errors.As(err, &refusal) {
+			handedOver = false
+		}
 		if err != nil {
 			return err
 		}
@@ -153,6 +181,7 @@ func SaveDraft(imapConfig *ConnectConfig, imapSecret string, messageJSON string,
 		}
 		keep, older := draftCopiesToRemove(copies, appendedUID)
 		if keep == 0 {
+			handedOver = false
 			return errors.New("the saved draft is not in the drafts mailbox")
 		}
 		// The new copy is in place; an older one left behind is removed by the next save.
@@ -160,10 +189,10 @@ func SaveDraft(imapConfig *ConnectConfig, imapSecret string, messageJSON string,
 		result = savedDraft{Mailbox: mailbox, UIDValidity: int64(selected.UIDValidity), UID: int64(keep)}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !handedOver {
 		return "", draftError(err, ctx)
 	}
-	if result.Mailbox == "" {
+	if err == nil && result.Mailbox == "" {
 		return "", newError(CodeProtocol, "the account has no drafts mailbox")
 	}
 	encoded, _ := json.Marshal(result)
@@ -262,8 +291,9 @@ func FetchDraftJSON(imapConfig *ConnectConfig, imapSecret string, mailbox string
 }
 
 // DeleteDraft removes every copy of one of the app's drafts from the account's Drafts mailbox: the draft was sent or
-// deleted on this device. Nothing else in the mailbox is touched.
-func DeleteDraft(imapConfig *ConnectConfig, imapSecret string, messageID string, handle *CancelHandle) error {
+// deleted on this device. Nothing else in the mailbox is touched. With upToUID, a copy after that one stays: another
+// device wrote it, and the person never saw it here. Zero takes them all.
+func DeleteDraft(imapConfig *ConnectConfig, imapSecret string, messageID string, upToUID int64, handle *CancelHandle) error {
 	if err := validateSubmissionConfig(imapConfig, imapSecret); err != nil {
 		return err
 	}
@@ -282,6 +312,9 @@ func DeleteDraft(imapConfig *ConnectConfig, imapSecret string, messageID string,
 		copies, err := draftCopies(client, messageID)
 		if err != nil {
 			return err
+		}
+		if upToUID > 0 {
+			copies = slices.DeleteFunc(copies, func(uid goimap.UID) bool { return int64(uid) > upToUID })
 		}
 		return removeDraftCopies(client, copies)
 	})
@@ -358,7 +391,7 @@ func listAppDrafts(client *imapclient.Client, messageID string) ([]listedDraft, 
 		return found, 0, nil
 	}
 	items, err := client.Fetch(goimap.UIDSetNum(uids...), &goimap.FetchOptions{
-		UID: true, Envelope: true, InternalDate: true,
+		UID: true, Envelope: true, InternalDate: true, RFC822Size: true,
 	}).Collect()
 	if err != nil {
 		return nil, 0, err
@@ -371,7 +404,9 @@ func listAppDrafts(client *imapclient.Client, messageID string) ([]listedDraft, 
 		if !isAppDraftID(id) || (messageID != "" && !sameMessageID(id, messageID)) {
 			continue
 		}
-		found = append(found, listedDraft{UID: int64(item.UID), MessageID: id, DateMs: item.InternalDate.UnixMilli()})
+		found = append(found, listedDraft{
+			UID: int64(item.UID), MessageID: id, DateMs: item.InternalDate.UnixMilli(), TooLarge: item.RFC822Size > fetchLimit,
+		})
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].UID > found[j].UID })
 	return found, oldest, nil
@@ -487,7 +522,7 @@ func composeDraft(sender string, input outgoingDraft) ([]byte, error) {
 			return bad()
 		}
 	}
-	attachments, closeAttachments, err := openSubmissionAttachments(input.Attachments)
+	attachments, closeAttachments, err := openSubmissionAttachments(input.Attachments, maxDraftAttachments, maxDraftAttachmentBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -496,10 +531,17 @@ func composeDraft(sender string, input outgoingDraft) ([]byte, error) {
 	if len(input.Rich) <= maxDraftRichBytes && json.Valid([]byte(input.Rich)) {
 		rich = input.Rich
 	}
+	quote := ""
+	if input.Quote != nil {
+		if input.Quote.Own < 0 || input.Quote.At < input.Quote.Own || input.Quote.At > maxSubmissionTextBytes {
+			return bad()
+		}
+		quote = strconv.Itoa(input.Quote.Own) + " " + strconv.Itoa(input.Quote.At)
+	}
 	raw, err := mail.Compose(mail.Outgoing{
 		MessageID: input.MessageID, From: *from, To: lists[0], CC: lists[1], BCC: lists[2],
 		Subject: input.Subject, BodyText: input.Text, BodyHTML: input.HTML, InReplyTo: input.InReplyTo, References: input.References,
-		Attachments: attachments, Draft: true, DraftRich: rich,
+		Attachments: attachments, Draft: true, DraftRich: rich, DraftQuote: quote, Important: input.Important,
 	})
 	if err != nil {
 		return bad()
@@ -552,8 +594,18 @@ func readDraft(raw []byte, dir string) (fetchedDraft, error) {
 		if decoded, err := base64.StdEncoding.DecodeString(encoded); err == nil && len(decoded) <= maxDraftRichBytes && json.Valid(decoded) {
 			draft.Rich = string(decoded)
 		}
+		draft.Quote = readDraftQuote(header.Get(draftQuoteHeader))
 	}
+	draft.Important = mail.IsImportant(raw)
 	draft.Text = draftText(parsed, draft.Rich)
+	if draft.Quote != nil {
+		if draft.Quote.At > len(utf16.Encode([]rune(draft.Text))) {
+			// Another program has written in the text since: it is no longer known which words are whose.
+			draft.Quote = nil
+		} else {
+			draft.Quote.HTML = mail.DraftQuoteHTML(parsed.HTML)
+		}
+	}
 	headers, err := mail.ListAttachments(bytes.NewReader(raw))
 	if err != nil {
 		return fetchedDraft{}, newError(CodeProtocol, "draft attachments cannot be read")
@@ -561,7 +613,7 @@ func readDraft(raw []byte, dir string) (fetchedDraft, error) {
 	if len(headers) == 0 {
 		return draft, nil
 	}
-	if len(headers) > maxSubmissionAttachments {
+	if len(headers) > maxDraftAttachments {
 		return fetchedDraft{}, newError(CodeTooLarge, "too many attachments")
 	}
 	bodies, err := mail.AttachmentBodies(bytes.NewReader(raw))
@@ -582,6 +634,20 @@ func readDraft(raw []byte, dir string) (fetchedDraft, error) {
 		})
 	}
 	return draft, nil
+}
+
+// readDraftQuote reads "own at"; nil for anything else.
+func readDraftQuote(value string) *draftQuote {
+	fields := strings.Fields(value)
+	if len(fields) != 2 {
+		return nil
+	}
+	own, err := strconv.Atoi(fields[0])
+	at, second := strconv.Atoi(fields[1])
+	if err != nil || second != nil || own < 0 || at < own {
+		return nil
+	}
+	return &draftQuote{Own: own, At: at}
 }
 
 // draftAddresses writes a list back as the composer shows it: "Name <address>", the name quoted when it would not

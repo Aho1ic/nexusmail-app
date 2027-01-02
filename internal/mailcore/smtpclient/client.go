@@ -4,7 +4,6 @@ package smtpclient
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -25,6 +24,9 @@ type Config struct {
 	// on the AUTH line itself. Outlook's SMTP documents both forms; the AUTH line has a 512-byte limit (RFC 5321
 	// 4.5.3.1.4) that a long access token can pass, which RFC 4954 4 answers with the two-step form.
 	XOAUTH2TwoStep bool
+	// OnePort keeps to Port even where the network blocks it and the server's other standard port would do (reach): for
+	// a caller that has a better way then.
+	OnePort bool
 }
 
 type Credential struct {
@@ -38,7 +40,10 @@ type DeliveryError struct {
 	Stage              string
 	Code               int
 	Temporary, Unknown bool
-	Err                error
+	// Recipient is the place, from 1, of the recipient the server did not take, among those given to Send; 0 when the
+	// failure is not about one. Its address is left to the caller, which knows it.
+	Recipient int
+	Err       error
 }
 
 func (e *DeliveryError) Error() string {
@@ -48,6 +53,7 @@ func (e *DeliveryError) Unwrap() error { return e.Err }
 
 type Client struct {
 	timeout     time.Duration
+	headStart   time.Duration
 	roots       *x509.CertPool
 	dialContext func(context.Context, string, string) (net.Conn, error)
 }
@@ -68,7 +74,7 @@ func NewWithRoots(timeout time.Duration, roots *x509.CertPool, options ...Option
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	c := &Client{timeout: min(timeout, 2*time.Minute), roots: roots}
+	c := &Client{timeout: min(timeout, 2*time.Minute), headStart: defaultHeadStart, roots: roots}
 	for _, option := range options {
 		option(c)
 	}
@@ -78,15 +84,15 @@ func NewWithRoots(timeout time.Duration, roots *x509.CertPool, options ...Option
 const dataStallWindow = 60 * time.Second
 const commitTimeoutFactor = 4
 
+// Send logs in and submits one message. The message is read only once the server has taken the sender and every
+// recipient, so whatever login tried before that cannot have delivered anything.
 func (c *Client) Send(ctx context.Context, config Config, credential Credential, envelopeFrom string, recipients []string, messageSize int64, message io.Reader) error {
-	err := c.send(ctx, config, credential, envelopeFrom, recipients, messageSize, message)
-	if config.XOAUTH2TwoStep && config.AuthType == "oauth2" && ctx.Err() == nil && TwoStepXOAUTH2Unsupported(err) {
-		// The failure came at AUTH, before MAIL FROM, so the message was never read or offered: sending again on a
-		// fresh connection with the response on the AUTH line cannot deliver it twice.
-		config.XOAUTH2TwoStep = false
-		return c.send(ctx, config, credential, envelopeFrom, recipients, messageSize, message)
+	talk, err := c.login(ctx, config, credential)
+	if err != nil {
+		return err
 	}
-	return err
+	defer talk.close()
+	return c.submit(talk, envelopeFrom, recipients, messageSize, message)
 }
 
 // TwoStepXOAUTH2Unsupported reports whether a failed AUTH looks like the server not taking the two-step form rather
@@ -105,69 +111,8 @@ func TwoStepXOAUTH2Unsupported(err error) bool {
 	return errors.As(err, &refusal) && (refusal.Code == 500 || refusal.Code == 501)
 }
 
-func (c *Client) send(ctx context.Context, config Config, credential Credential, envelopeFrom string, recipients []string, messageSize int64, message io.Reader) error {
-	address := net.JoinHostPort(config.Host, fmt.Sprintf("%d", config.Port))
-	dial := c.dialContext
-	if dial == nil {
-		dial = (&net.Dialer{Timeout: c.timeout}).DialContext
-	}
-	dialCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	conn, err := dial(dialCtx, "tcp", address)
-	cancel()
-	if err != nil {
-		return classify("connect", err, false)
-	}
-	defer conn.Close()
-	// Closing the actual socket, rather than setting a deadline that a protocol
-	// library can reset, reaches TLS, greeting, AUTH, DATA and QUIT alike.
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	bounded := &phaseConn{Conn: conn}
-	phase := func(window time.Duration) {
-		deadline := time.Now().Add(window)
-		if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
-			deadline = until
-		}
-		bounded.mu.Lock()
-		bounded.deadline = deadline
-		_ = bounded.Conn.SetDeadline(deadline)
-		bounded.mu.Unlock()
-	}
-	phase(c.timeout)
-	tlsConfig := &tls.Config{ServerName: config.Host, MinVersion: tls.VersionTLS12, RootCAs: c.roots}
-	var wire net.Conn = bounded
-	if config.TLSMode == "implicit" {
-		secure := tls.Client(bounded, tlsConfig)
-		if err := secure.HandshakeContext(ctx); err != nil {
-			return classify("connect", err, false)
-		}
-		wire = secure
-	}
-	var client *gosmtp.Client
-	if config.TLSMode == "starttls" {
-		client, err = gosmtp.NewClientStartTLS(wire, tlsConfig)
-		if err != nil {
-			return classify("starttls", err, false)
-		}
-	} else {
-		client = gosmtp.NewClient(wire)
-	}
-	client.CommandTimeout = c.timeout
-	client.SubmissionTimeout = c.timeout * commitTimeoutFactor
-	defer client.Close()
-	var auth sasl.Client
-	phase(c.timeout)
-	if config.AuthType == "oauth2" {
-		auth = NewXOAUTH2ClientFor(config, credential.AccessToken)
-	} else if !client.SupportsAuth("LOGIN") && (config.TLSMode == "implicit" || config.TLSMode == "starttls") && client.SupportsAuth("PLAIN") {
-		auth = sasl.NewPlainClient("", config.Username, credential.Password)
-	} else {
-		auth = sasl.NewLoginClient(config.Username, credential.Password)
-	}
-	phase(c.timeout)
-	if err := client.Auth(auth); err != nil {
-		return classify("auth", err, false)
-	}
+func (c *Client) submit(talk *conversation, envelopeFrom string, recipients []string, messageSize int64, message io.Reader) error {
+	client, phase := talk.client, talk.phase
 	var options *gosmtp.MailOptions
 	if maximum, ok := client.MaxMessageSize(); ok {
 		if messageSize > int64(maximum) {
@@ -179,10 +124,15 @@ func (c *Client) send(ctx context.Context, config Config, credential Credential,
 	if err := client.Mail(envelopeFrom, options); err != nil {
 		return classify("mail-from", err, false)
 	}
-	for _, recipient := range recipients {
+	for i, recipient := range recipients {
 		phase(c.timeout)
 		if err := client.Rcpt(recipient, nil); err != nil {
-			return classify("rcpt-to", err, false)
+			refused := classify("rcpt-to", err, false)
+			// A dropped connection says nothing about the address it was at.
+			if refused.Code != 0 {
+				refused.Recipient = i + 1
+			}
+			return refused
 		}
 	}
 	phase(c.timeout)
@@ -193,7 +143,7 @@ func (c *Client) send(ctx context.Context, config Config, credential Credential,
 	if _, err := io.Copy(writer, &progressReader{source: message, phase: phase}); err != nil {
 		// Never close a partial DATA writer: Close sends the terminating dot and
 		// could cause the server to accept a truncated message.
-		_ = conn.Close()
+		_ = talk.conn.Conn.Close()
 		// The terminating dot was never sent, so the server has no complete message to accept (RFC 5321 4.1.1.4) and
 		// sending again cannot deliver it twice. Only a lost answer to the dot itself is unknown (2026-12-01 R26).
 		return &DeliveryError{Stage: "data-write", Temporary: true, Err: err}
@@ -243,7 +193,7 @@ func (r *progressReader) Read(p []byte) (int, error) {
 	return r.source.Read(p)
 }
 
-func classify(stage string, err error, ambiguous bool) error {
+func classify(stage string, err error, ambiguous bool) *DeliveryError {
 	result := &DeliveryError{Stage: stage, Err: err, Unknown: ambiguous}
 	var smtpErr *gosmtp.SMTPError
 	if errors.As(err, &smtpErr) {

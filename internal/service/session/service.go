@@ -131,6 +131,9 @@ func (s *Service) Alive(ctx context.Context, token string) (bool, error) {
 	return valid, err
 }
 
+// Key is what the store knows a session by.
+func (s *Service) Key(token string) []byte { return s.hash(token) }
+
 func (s *Service) Delete(ctx context.Context, token string) error {
 	return s.repo.DeleteSession(ctx, s.hash(token))
 }

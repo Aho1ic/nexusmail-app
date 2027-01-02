@@ -22,6 +22,7 @@ import (
 
 	"nexusmail/internal/domain"
 	"nexusmail/internal/ports"
+	"nexusmail/internal/searchwords"
 	"nexusmail/migrations"
 
 	"gorm.io/driver/sqlite"
@@ -378,10 +379,16 @@ func parseMigrationName(name string) (int, bool) {
 func (s *Store) Ping(ctx context.Context) error { return s.sqlDB.PingContext(ctx) }
 func (s *Store) Close() error                   { return s.sqlDB.Close() }
 
+// CreateAccount answers ports.ErrAccountExists for an address the provider already has here (UNIQUE (provider,
+// email), case-insensitive): it is the caller's to resolve, not an internal failure.
 func (s *Store) CreateAccount(ctx context.Context, account *domain.Account) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return s.db.WithContext(ctx).Create(account).Error
+	err := s.db.WithContext(ctx).Create(account).Error
+	if isUniqueConstraintViolation(err) {
+		return ports.Conflictf("this mailbox is already connected: %w", ports.ErrAccountExists)
+	}
+	return err
 }
 
 func (s *Store) GetAccount(ctx context.Context, id int64) (domain.Account, error) {
@@ -685,6 +692,8 @@ const unreadCacheEntries = 512
 type unreadCacheKey struct {
 	accountID    int64
 	hasAccountID bool
+	// accounts is AccountIDs as text, "" for nil: a slice cannot be part of a key.
+	accounts     string
 	mailboxID    int64
 	hasMailboxID bool
 	folder       string
@@ -696,10 +705,17 @@ type unreadCacheKey struct {
 	hasIsStarred bool
 	attachments  bool
 	hasAttach    bool
+	since        int64
+	hasSince     bool
+	until        int64
+	hasUntil     bool
 }
 
 func newUnreadCacheKey(filter ports.MessageFilter) unreadCacheKey {
 	key := unreadCacheKey{folder: filter.Folder, query: filter.Query, sender: filter.Sender}
+	if filter.AccountIDs != nil {
+		key.accounts = fmt.Sprint(filter.AccountIDs)
+	}
 	if filter.AccountID != nil {
 		key.accountID, key.hasAccountID = *filter.AccountID, true
 	}
@@ -714,6 +730,12 @@ func newUnreadCacheKey(filter ports.MessageFilter) unreadCacheKey {
 	}
 	if filter.HasAttachments != nil {
 		key.attachments, key.hasAttach = *filter.HasAttachments, true
+	}
+	if filter.Since != nil {
+		key.since, key.hasSince = *filter.Since, true
+	}
+	if filter.Until != nil {
+		key.until, key.hasUntil = *filter.Until, true
 	}
 	return key
 }
@@ -869,17 +891,31 @@ func applySenderFilter(query *gorm.DB, sender string) *gorm.DB {
 }
 
 // applyMessageSearch applies the FTS or LIKE predicate shared by the message feed
-// and any other query that filters on message text.
+// and any other query that filters on message text. Every word has to be found, each
+// wherever it stands: "张三 发票" is a letter from 张三 about an 发票, and as one phrase
+// it was in no message at all.
+//
+// The name of an attached file counts as part of the message: that name is often all somebody remembers of it. A picture
+// the text shows does not, its name ("image001.png") is the mail program's and not the sender's.
 func applyMessageSearch(query *gorm.DB, value string) *gorm.DB {
-	if ftsSearchable(value) {
-		// Append * so single-word queries hit the FTS5 prefix index, matching
-		// "Nexus" against "NexusMail". Phrase queries keep their closing quote
-		// before the wildcard.
-		return query.Joins("JOIN message_fts ON message_fts.rowid = messages.id").Where("message_fts MATCH ?", ftsPrefix(value))
+	for _, word := range searchwords.Split(value) {
+		like := "%" + escapeLike(word) + "%"
+		if ftsSearchable(word) {
+			// Append * so a word hits the FTS5 prefix index, matching "Nexus" against "NexusMail". Phrases keep their closing
+			// quote before the wildcard. One list of ids per word, from either place: an OR between the index and a second
+			// table would have read every message.
+			query = query.Where(`messages.id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?
+				UNION SELECT files.message_id FROM attachments files WHERE `+namedFile+`)`, ftsPrefix(word), like)
+			continue
+		}
+		query = query.Where(`(messages.subject LIKE ? ESCAPE '\' OR messages.sender LIKE ? ESCAPE '\' OR messages.recipients LIKE ? ESCAPE '\' OR messages.body_text LIKE ? ESCAPE '\'
+			OR (messages.has_attachments = 1 AND EXISTS (SELECT 1 FROM attachments files WHERE files.message_id = messages.id AND `+namedFile+`)))`, like, like, like, like, like)
 	}
-	like := "%" + escapeLike(value) + "%"
-	return query.Where("(messages.subject LIKE ? ESCAPE '\\' OR messages.sender LIKE ? ESCAPE '\\' OR messages.recipients LIKE ? ESCAPE '\\' OR messages.body_text LIKE ? ESCAPE '\\')", like, like, like, like)
+	return query
 }
+
+// namedFile is the condition on a row of attachments, here "files", that its name holds the searched word.
+const namedFile = `files.filename LIKE ? ESCAPE '\' AND NOT (files.disposition = 'inline' AND files.content_type LIKE 'image/%')`
 
 // ftsSearchable reports whether the unicode61 FTS indexes can answer a search for
 // value; the callers fall back to an escaped LIKE when they cannot.
@@ -940,6 +976,9 @@ func applyMessageScope(query *gorm.DB, filter ports.MessageFilter) *gorm.DB {
 	if filter.AccountID != nil {
 		query = query.Where("messages.account_id = ?", *filter.AccountID)
 	}
+	if filter.AccountIDs != nil {
+		query = query.Where("messages.account_id IN ?", filter.AccountIDs)
+	}
 	if filter.IsStarred != nil {
 		// Starred is a scope, not a page filter: the unread count and the bulk
 		// mark-read pass must see the same starred set the feed does.
@@ -947,6 +986,12 @@ func applyMessageScope(query *gorm.DB, filter ports.MessageFilter) *gorm.DB {
 	}
 	if filter.HasAttachments != nil {
 		query = query.Where("messages.has_attachments = ?", *filter.HasAttachments)
+	}
+	if filter.Since != nil {
+		query = query.Where("messages.received_at >= ?", *filter.Since)
+	}
+	if filter.Until != nil {
+		query = query.Where("messages.received_at <= ?", *filter.Until)
 	}
 	switch {
 	case filter.MailboxID != nil && filter.Folder != "":

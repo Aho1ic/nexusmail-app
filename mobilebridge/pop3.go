@@ -175,11 +175,16 @@ func dialPOP3Once(cfg ConnectConfig, password string, roots *x509.CertPool, hand
 	}
 	var mu sync.Mutex
 	var used net.Conn
+	var trace *dialTrace
+	if handle != nil {
+		trace = traceOf(handle.ctx)
+	}
+	trace.begin(cfg.Host, cfg.Port)
 	options := pop3client.Options{
 		Timeout: pop3CommandTimeout,
 		Roots:   roots,
 		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
-			conn, err := mailDial(ctx, address, tcpConnectTimeout)
+			conn, err := trace.dial(ctx, address, tcpConnectTimeout)
 			mu.Lock()
 			used = conn
 			mu.Unlock()
@@ -196,6 +201,7 @@ func dialPOP3Once(cfg ConnectConfig, password string, roots *x509.CertPool, hand
 	mu.Unlock()
 	if err != nil {
 		shutdown()
+		notePOP3Failure(trace, err)
 		return nil, conn, timedOut.Load(), err
 	}
 	caps := client.Capabilities()
@@ -206,6 +212,22 @@ func dialPOP3Once(cfg ConnectConfig, password string, roots *x509.CertPool, hand
 			LoginDelay: caps.LoginDelay, Expire: caps.Expire,
 		},
 	}, conn, false, nil
+}
+
+// notePOP3Failure adds the step a POP3 dial stopped at; how long the ones before it took is not known here. One that never connected has
+// noted that itself.
+func notePOP3Failure(trace *dialTrace, err error) {
+	var pop *pop3client.Error
+	if !errors.As(err, &pop) || pop.Stage == "connect" {
+		return
+	}
+	switch pop.Stage {
+	case "tls", "stls", "greeting":
+		trace.note("secure", -1, err)
+	default:
+		trace.note("secure", -1, nil)
+		trace.note("login", -1, pop3Classify(err, nil, true))
+	}
 }
 
 // beforeCredentials is whether a failed dial stopped before any credential was sent: at the TCP connection, the

@@ -263,17 +263,41 @@ func TestRoleMovesWithoutMoveUseUIDPlusAndKeepOtherDeletedMessages(t *testing.T)
 	}
 }
 
-func TestRoleMovesNeedMoveOrUIDPlus(t *testing.T) {
+// QQ leaves out both MOVE and UIDPLUS on some connections. Only a plain EXPUNGE removes the source then, and it takes
+// every message marked deleted with it: the move is made when there is no other, and refused before anything is copied
+// when there is one.
+func TestRoleMovesWithoutMoveOrUIDPlusNeverEraseOtherMail(t *testing.T) {
 	session := roleSession(t, false, false, junkBox, trashBox)
 	validity := actionValidity(t, session)
+	if err := session.DeleteMessage("INBOX", validity, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mailboxUIDs(t, session, "INBOX"); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("inbox after the delete: %v", got)
+	}
+	if got := mailboxUIDs(t, session, "Bin"); len(got) != 1 {
+		t.Fatalf("trash after the delete: %v", got)
+	}
+
+	session = roleSession(t, false, false, junkBox, trashBox)
+	validity = actionValidity(t, session)
+	if err := session.client.Store(goimap.UIDSetNum(2), &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := session.DeleteMessage("INBOX", validity, 1, nil); err == nil {
-		t.Fatal("delete without MOVE or UIDPLUS looked successful")
+		t.Fatal("a delete that would erase another client's mail looked successful")
 	}
 	if err := session.MoveToJunk("INBOX", validity, 1, nil); err == nil {
-		t.Fatal("junk without MOVE or UIDPLUS looked successful")
+		t.Fatal("a move that would erase another client's mail looked successful")
 	}
 	if got := mailboxUIDs(t, session, "INBOX"); len(got) != 2 {
 		t.Fatalf("source changed: %v", got)
+	}
+	if hasFlag(t, session, 1, goimap.FlagDeleted) {
+		t.Fatal("the refused move left the message marked deleted")
+	}
+	if got := mailboxUIDs(t, session, "Bin"); len(got) != 0 {
+		t.Fatalf("the refused move left a copy: %v", got)
 	}
 }
 

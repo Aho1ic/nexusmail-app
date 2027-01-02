@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,9 @@ func (s *Server) listDrafts(c *gin.Context) {
 	if err != nil {
 		writeError(c, err)
 		return
+	}
+	if only := tokenAccounts(c); only != nil {
+		items = slices.DeleteFunc(items, func(item domain.Draft) bool { return !slices.Contains(only, item.AccountID) })
 	}
 	c.JSON(200, gin.H{"items": items})
 }
@@ -41,6 +45,9 @@ func (s *Server) createDraft(c *gin.Context) {
 		fail(c, 400, "invalid_request", err.Error(), nil)
 		return
 	}
+	if only := tokenAccounts(c); only != nil && !s.draftIsWithin(c, input, only) {
+		return
+	}
 	draft, err := s.drafts.Create(c.Request.Context(), input)
 	if err != nil {
 		writeError(c, err)
@@ -48,6 +55,25 @@ func (s *Server) createDraft(c *gin.Context) {
 	}
 	c.JSON(201, draft)
 }
+
+// draftIsWithin checks a new draft of a token that is for some accounts only: it goes out from one of them, and answers mail
+// of one of them. It answers the request itself when not.
+func (s *Server) draftIsWithin(c *gin.Context, input draftservice.Input, accounts []int64) bool {
+	within := slices.Contains(accounts, input.AccountID)
+	if within && input.SourceMessageID != nil {
+		source, _, err := s.messages.Get(c.Request.Context(), *input.SourceMessageID)
+		if err = missingIsFine(err); err != nil {
+			writeError(c, err)
+			return false
+		}
+		within = slices.Contains(accounts, source.AccountID)
+	}
+	if !within {
+		fail(c, http.StatusNotFound, "not_found", "not found", nil)
+	}
+	return within
+}
+
 func (s *Server) updateDraft(c *gin.Context) {
 	id, ok := idParam(c, "id")
 	if !ok {

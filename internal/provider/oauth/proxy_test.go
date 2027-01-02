@@ -11,9 +11,9 @@ func TestConfiguredHTTPClientUsedForExchangeAndRefresh(t *testing.T) {
 	transport := &stubTransport{tokenBody: tokenJSON("refresh-token", "https://mail.google.com/", 3600), userBody: `{"email":"test@example.com"}`}
 	m := New(base.cfg, WithHTTPClient(&http.Client{Transport: transport}))
 	state := stateOf(t, m, "gmail", "")
-	email, _, _, err := m.Exchange(context.Background(), "gmail", state, "code")
-	if err != nil || email != "test@example.com" {
-		t.Fatalf("exchange via configured client: %q %v", email, err)
+	grant, err := m.Exchange(context.Background(), "gmail", state, "code")
+	if err != nil || grant.Email != "test@example.com" {
+		t.Fatalf("exchange via configured client: %q %v", grant.Email, err)
 	}
 	token, err := m.AccessToken(context.Background(), oauthAccount(1, "gmail"), "refresh-token")
 	if err != nil || token != "access-token-value" {

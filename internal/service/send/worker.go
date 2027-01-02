@@ -434,7 +434,7 @@ func (w *Worker) complete(ctx context.Context, account domain.Account, draft dom
 			slog.Error("provider preset for the sent copy", "draft_id", draft.ID, "provider", account.Provider, "error", err)
 		}
 		if err != nil || !preset.ServerSavesSent {
-			if appendErr := w.remoteDraft.AppendSent(outcomeCtx, account.ID, payload); appendErr != nil {
+			if appendErr := w.remoteDraft.AppendSent(outcomeCtx, account.ID, ownCopy(draft, payload)); appendErr != nil {
 				slog.Error("append to remote sent", "draft_id", draft.ID, "error", appendErr)
 				drift = append(drift, "remote Sent coordination failed: "+appendErr.Error())
 				w.markSent(outcomeCtx, draft, now, drift)
@@ -442,6 +442,16 @@ func (w *Worker) complete(ctx context.Context, account domain.Account, draft dom
 		}
 	}
 	w.publish(draft.ID, "sent")
+}
+
+// ownCopy is the message as it is filed in the user's own Sent: the document that was sent, with the Bcc header it must not
+// carry anywhere else. Whom a message was sent to blindly can be read nowhere later without it.
+func ownCopy(draft domain.Draft, payload []byte) []byte {
+	bcc, err := parseAddresses(draft.BCCJSON)
+	if err != nil {
+		return payload // it was sent, so it had none that could not be read
+	}
+	return mailbuilder.WithBcc(payload, bcc)
 }
 
 // markSent records the terminal state of a delivery that the provider accepted.

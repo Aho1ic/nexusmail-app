@@ -216,12 +216,12 @@ func TestExchangeStoresTheRefreshTokenAndEmail(t *testing.T) {
 		tokenBody: tokenJSON("refresh-token-value", "openid email https://mail.google.com/", 3600),
 		userBody:  `{"email":"user@gmail.com"}`,
 	}
-	email, displayName, refreshToken, err := manager.Exchange(stubContext(transport), "gmail", state, "auth-code")
+	grant, err := manager.Exchange(stubContext(transport), "gmail", state, "auth-code")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if email != "user@gmail.com" || displayName != "Personal" || refreshToken != "refresh-token-value" {
-		t.Fatalf("email=%q display=%q refresh=%q", email, displayName, refreshToken)
+	if grant != (Grant{Email: "user@gmail.com", DisplayName: "Personal", RefreshToken: "refresh-token-value"}) {
+		t.Fatalf("grant = %+v", grant)
 	}
 	forms, authHeaders, _ := transport.snapshot()
 	if len(forms) != 1 {
@@ -255,6 +255,30 @@ func stateOf(t *testing.T, manager *Manager, provider, displayName string) strin
 	return state
 }
 
+// A consent that signs in to a connected account again has to come back as that account's, and the provider's page
+// has to offer its address rather than whichever account the browser used last.
+func TestStartAgainNamesTheAccountItIsFor(t *testing.T) {
+	manager := configuredManager()
+	raw, state, err := manager.StartAgain(domain.Account{ID: 7, Provider: "gmail", Email: "user@gmail.com", DisplayName: "Personal"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if query := mustQuery(t, raw); query.Get("login_hint") != "user@gmail.com" || query.Get("prompt") != "consent" || query.Get("access_type") != "offline" {
+		t.Fatalf("query = %v", query)
+	}
+	transport := &stubTransport{
+		tokenBody: tokenJSON("new-refresh", "https://mail.google.com/", 3600),
+		userBody:  `{"email":"user@gmail.com"}`,
+	}
+	grant, err := manager.Exchange(stubContext(transport), "gmail", state, "code")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grant.AccountID != 7 || grant.RefreshToken != "new-refresh" {
+		t.Fatalf("grant = %+v", grant)
+	}
+}
+
 // State is single use. Without this a replayed callback would create a second
 // account from one consent.
 func TestExchangeConsumesTheState(t *testing.T) {
@@ -264,10 +288,10 @@ func TestExchangeConsumesTheState(t *testing.T) {
 		tokenBody: tokenJSON("refresh", "https://mail.google.com/", 3600),
 		userBody:  `{"email":"user@gmail.com"}`,
 	}
-	if _, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err != nil {
+	if _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
+	if _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
 		t.Fatal("the same state was accepted twice")
 	}
 }
@@ -277,12 +301,12 @@ func TestExchangeRejectsAStateFromAnotherProvider(t *testing.T) {
 	manager := configuredManager()
 	state := stateOf(t, manager, "gmail", "")
 	transport := &stubTransport{tokenBody: tokenJSON("refresh", "", 3600), userBody: `{"email":"a@b.com"}`}
-	if _, _, _, err := manager.Exchange(stubContext(transport), "outlook", state, "code"); err == nil {
+	if _, err := manager.Exchange(stubContext(transport), "outlook", state, "code"); err == nil {
 		t.Fatal("a gmail state completed an outlook callback")
 	}
 	// And the state is gone either way, so it cannot be retried against the right
 	// provider afterwards.
-	if _, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
+	if _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
 		t.Fatal("the state survived a mismatched attempt")
 	}
 }
@@ -290,7 +314,7 @@ func TestExchangeRejectsAStateFromAnotherProvider(t *testing.T) {
 func TestExchangeRejectsAnUnknownState(t *testing.T) {
 	manager := configuredManager()
 	transport := &stubTransport{}
-	if _, _, _, err := manager.Exchange(stubContext(transport), "gmail", "never-issued", "code"); err == nil {
+	if _, err := manager.Exchange(stubContext(transport), "gmail", "never-issued", "code"); err == nil {
 		t.Fatal("an unknown state was accepted")
 	}
 	// Nothing was sent to the provider: an unknown state is rejected locally.
@@ -309,7 +333,7 @@ func TestExchangeRejectsAnExpiredState(t *testing.T) {
 	entry.ExpiresAt = time.Now().Add(-time.Second)
 	manager.states[state] = entry
 	manager.mu.Unlock()
-	if _, _, _, err := manager.Exchange(stubContext(&stubTransport{}), "gmail", state, "code"); err == nil {
+	if _, err := manager.Exchange(stubContext(&stubTransport{}), "gmail", state, "code"); err == nil {
 		t.Fatal("an expired state was accepted")
 	}
 }
@@ -321,7 +345,7 @@ func TestExchangeRequiresARefreshToken(t *testing.T) {
 	manager := configuredManager()
 	state := stateOf(t, manager, "gmail", "")
 	transport := &stubTransport{tokenBody: tokenJSON("", "https://mail.google.com/", 3600), userBody: `{"email":"a@b.com"}`}
-	_, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code")
+	_, err := manager.Exchange(stubContext(transport), "gmail", state, "code")
 	if err == nil {
 		t.Fatal("a token response without a refresh token was accepted")
 	}
@@ -336,7 +360,7 @@ func TestExchangeRequiresTheMailScope(t *testing.T) {
 	manager := configuredManager()
 	state := stateOf(t, manager, "gmail", "")
 	transport := &stubTransport{tokenBody: tokenJSON("refresh", "openid email", 3600), userBody: `{"email":"a@b.com"}`}
-	_, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code")
+	_, err := manager.Exchange(stubContext(transport), "gmail", state, "code")
 	if err == nil {
 		t.Fatal("a token without the mail scope was accepted")
 	}
@@ -349,7 +373,7 @@ func TestExchangeFailsWhenTheTokenEndpointRejectsTheCode(t *testing.T) {
 	manager := configuredManager()
 	state := stateOf(t, manager, "gmail", "")
 	transport := &stubTransport{tokenStatus: http.StatusBadRequest, tokenBody: `{"error":"invalid_grant"}`}
-	_, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code")
+	_, err := manager.Exchange(stubContext(transport), "gmail", state, "code")
 	if err == nil {
 		t.Fatal("a rejected code was accepted")
 	}
@@ -375,7 +399,7 @@ func TestExchangeFailsWhenTheIdentityCallFails(t *testing.T) {
 				tokenBody:  tokenJSON("refresh", "https://mail.google.com/", 3600),
 				userStatus: tc.status, userBody: tc.body,
 			}
-			if _, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
+			if _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
 				t.Fatal("the exchange succeeded without an email address")
 			}
 		})
@@ -390,12 +414,12 @@ func TestExchangeUsesTheProviderIdentityEndpoint(t *testing.T) {
 		tokenBody: tokenJSON("refresh", "IMAP.AccessAsUser.All", 3600),
 		userBody:  `{"email":"user@outlook.com"}`,
 	}
-	email, _, _, err := manager.Exchange(stubContext(transport), "outlook", state, "code")
+	grant, err := manager.Exchange(stubContext(transport), "outlook", state, "code")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if email != "user@outlook.com" {
-		t.Fatalf("email = %q", email)
+	if grant.Email != "user@outlook.com" {
+		t.Fatalf("email = %q", grant.Email)
 	}
 	_, _, requests := transport.snapshot()
 	found := false
@@ -827,7 +851,7 @@ func TestFetchEmailReportsATransportFailure(t *testing.T) {
 	manager := configuredManager()
 	state := stateOf(t, manager, "gmail", "")
 	transport := &stubTransport{transportErr: fmt.Errorf("dial tcp: network is unreachable")}
-	if _, _, _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
+	if _, err := manager.Exchange(stubContext(transport), "gmail", state, "code"); err == nil {
 		t.Fatal("an unreachable provider produced an account")
 	}
 }

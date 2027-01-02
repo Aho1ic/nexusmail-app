@@ -93,11 +93,7 @@ public actor APIClient {
             (data, response) = try await loader.data(for: req)
         } catch {
             if Task.isCancelled { throw CancellationError() }
-            throw PlatformError(
-                code: .capacityUnavailable,
-                message: String(localized: "无法连接服务器，请检查网络后重试。"),
-                httpStatus: 503
-            )
+            throw PlatformError.noAnswer(error)
         }
 
         // Invariant: Generation check to discard late responses from previous profile

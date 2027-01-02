@@ -39,6 +39,17 @@ func (s *Server) authenticate() gin.HandlerFunc {
 				c.Abort()
 				return
 			}
+			// While signing in asks for a code the key alone opens nothing, or whoever has it would go round the page.
+			if on, err := s.signInCodeOn(c); err != nil {
+				slog.Error("read sign-in code", "request_id", c.GetString("request_id"), "error", err)
+				fail(c, http.StatusServiceUnavailable, "sign_in_check_failed", "the sign-in code could not be checked; retry", nil)
+				c.Abort()
+				return
+			} else if on {
+				fail(c, http.StatusForbidden, "api_key_signs_in_only", "sign-in codes are on, so the API key only signs in to the web page; use an API token", nil)
+				c.Abort()
+				return
+			}
 			c.Set("auth_method", "api_key")
 			c.Next()
 			return

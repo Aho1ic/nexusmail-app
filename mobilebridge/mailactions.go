@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"nexusmail/internal/provider"
+	"slices"
 	"strings"
 
 	goimap "github.com/emersion/go-imap/v2"
@@ -50,8 +51,44 @@ func (s *Session) storeSeen(mailbox string, uidValidity int64, uidsJSON string, 
 	return nil
 }
 
-// ArchiveMessage moves only this UID to the provider's archive mailbox.
-// Without MOVE, UIDPLUS is required to prevent a whole-mailbox EXPUNGE.
+// SetReceiptSent sets $MDNSent (RFC 3503) on one message after a read receipt for it went out, so that no other program of
+// the person asks again. A server that does not say it can keep that keyword is left alone, and answers CodeUnsupported.
+func (s *Session) SetReceiptSent(mailbox string, uidValidity int64, uid int64, handle *CancelHandle) error {
+	if uid <= 0 || uid > math.MaxUint32 {
+		return newError(CodeInvalidArgument, "uid must be a positive 32-bit integer")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	ctx, cancel := s.operationContext(handle)
+	defer cancel()
+	if err := s.selectActionMailbox(ctx, mailbox, uidValidity); err != nil {
+		return err
+	}
+	open := s.client.Mailbox()
+	if open == nil || !slices.ContainsFunc(open.PermanentFlags, func(flag goimap.Flag) bool {
+		return flag == goimap.FlagWildcard || strings.EqualFold(string(flag), string(goimap.FlagMDNSent))
+	}) {
+		return newError(CodeUnsupported, "the mailbox keeps no such keyword")
+	}
+	set := goimap.UIDSetNum(goimap.UID(uid))
+	if err := s.requireActionUIDs(ctx, set, 1); err != nil {
+		return err
+	}
+	err := s.client.Store(set, &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagMDNSent}}, nil).Close()
+	if err != nil {
+		return classify(err, ctx)
+	}
+	if ctx.Err() != nil {
+		return classify(ctx.Err(), ctx)
+	}
+	return nil
+}
+
+// ArchiveMessage moves only this UID to the provider's archive mailbox. moveUIDs
+// says how, and why no other message is erased on a server without MOVE.
 func (s *Session) ArchiveMessage(mailbox string, uidValidity int64, uid int64, handle *CancelHandle) error {
 	if uid <= 0 || uid > math.MaxUint32 {
 		return newError(CodeInvalidArgument, "uid must be a positive 32-bit integer")
@@ -80,9 +117,6 @@ func (s *Session) archiveUIDs(mailbox string, uidValidity int64, uids []goimap.U
 	if err := s.selectActionMailbox(ctx, mailbox, uidValidity); err != nil {
 		return err
 	}
-	if !s.client.Caps().Has(goimap.CapMove) && !s.client.Caps().Has(goimap.CapUIDPlus) {
-		return newError(CodeProtocol, "server does not support safe UID MOVE")
-	}
 	listed, err := s.client.List("", "*", listAllOptions(s.client)).Collect()
 	if err != nil {
 		return classify(err, ctx)
@@ -101,7 +135,7 @@ func (s *Session) archiveUIDs(mailbox string, uidValidity int64, uids []goimap.U
 	if err := s.requireActionUIDs(ctx, set, len(uids)); err != nil {
 		return err
 	}
-	return s.moveActionUID(ctx, set, destination, s.client.Caps().Has(goimap.CapMove))
+	return s.moveActionUID(ctx, set, destination, listed)
 }
 
 func actionUIDs(value string) ([]goimap.UID, error) {
@@ -201,14 +235,7 @@ func (s *Session) createActionArchive(ctx context.Context, listed []*goimap.List
 	// QQ/NetEase have no archive role until a client creates one. Match the
 	// server adapter's root-first, then declared-container candidate order.
 	for _, name := range []string{"Archive", "Archives"} {
-		candidates := []string{name}
-		for _, box := range listed {
-			for _, attr := range box.Attrs {
-				if attr == goimap.MailboxAttrNoSelect && box.Delim != 0 {
-					candidates = append(candidates, box.Mailbox+string(box.Delim)+name)
-				}
-			}
-		}
+		candidates := topLevelNames(listed, name)
 		for _, candidate := range candidates {
 			var options *goimap.CreateOptions
 			if s.client.Caps().Has(goimap.CapCreateSpecialUse) {

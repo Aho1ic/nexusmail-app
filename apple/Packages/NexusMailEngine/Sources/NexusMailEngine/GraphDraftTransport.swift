@@ -57,8 +57,14 @@ public struct GraphDraftTransport: MailDraftTransport {
         guard let validity = try await draftsValidity() else {
             throw PlatformError(code: .resourceNotFound, message: "graph: the mailbox has no drafts folder")
         }
-        let created = try Self.decode(Copy.self, try await call("POST", "/me/messages",
-                                                                 body: composed.mime.base64EncodedData(), type: "text/plain"))
+        let unanswered = RemoteDraftLocation(mailbox: "", uidValidity: 0, uid: 0)
+        let created: Copy
+        do {
+            created = try Self.decode(Copy.self, try await call("POST", "/me/messages",
+                                                                body: composed.mime.base64EncodedData(), type: "text/plain"))
+        } catch let error as URLError where !GraphMailSender.notSent(error) {
+            return unanswered
+        }
         let path = "/me/messages/" + GraphMailSession.escape(created.id)
         do {
             if !composed.bcc.isEmpty {
@@ -75,13 +81,17 @@ public struct GraphDraftTransport: MailDraftTransport {
             try? await remove(created.id)
             throw error
         }
-        // The time Graph gives the copy once it is complete: what a listing will show for it.
-        let settled = try Self.decode(Copy.self, try await call("GET", path + "?$select=id,internetMessageId,lastModifiedDateTime"))
-        // Older copies of this draft go; a newer one (another device saving at the same moment) stays, as over IMAP.
-        for copy in try await copies(of: draft.message.messageId, in: "drafts") where copy.id != created.id {
-            if copy.modifiedMs < settled.modifiedMs { try? await remove(copy.id) }
+        do {
+            // The time Graph gives the copy once it is complete: what a listing will show for it.
+            let settled = try Self.decode(Copy.self, try await call("GET", path + "?$select=id,internetMessageId,lastModifiedDateTime"))
+            // Older copies of this draft go; a newer one (another device saving at the same moment) stays, as over IMAP.
+            for copy in try await copies(of: draft.message.messageId, in: "drafts") where copy.id != created.id {
+                if copy.modifiedMs < settled.modifiedMs { try? await remove(copy.id) }
+            }
+            return RemoteDraftLocation(mailbox: Self.mailbox, uidValidity: validity, uid: settled.modifiedMs)
+        } catch {
+            return unanswered
         }
-        return RemoteDraftLocation(mailbox: Self.mailbox, uidValidity: validity, uid: settled.modifiedMs)
     }
 
     public func list(imap: MailAccountConfig) async throws -> RemoteDraftListing {
@@ -122,8 +132,8 @@ public struct GraphDraftTransport: MailDraftTransport {
         return try Self.decode(RemoteDraftContent.self, Data(value.utf8))
     }
 
-    public func delete(imap: MailAccountConfig, messageId: String) async throws {
-        for copy in try await copies(of: messageId, in: "drafts") { try await remove(copy.id) }
+    public func delete(imap: MailAccountConfig, messageId: String, upTo uid: Int64?) async throws {
+        for copy in try await copies(of: messageId, in: "drafts") where copy.modifiedMs <= uid ?? .max { try await remove(copy.id) }
     }
 
     public func trashSentCopy(imap: MailAccountConfig, messageId: String) async throws -> Int {

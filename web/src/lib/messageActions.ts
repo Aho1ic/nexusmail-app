@@ -177,13 +177,17 @@ function buildFallbackICS(message: Message) {
 }
 
 export function downloadTextFile(filename: string, content: string, mime: string) {
-  const blob = new Blob([content], { type: mime })
+  downloadBlob(filename, new Blob([content], { type: mime }))
+}
+
+export function downloadBlob(filename: string, blob: Blob) {
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = url
   anchor.download = filename
   anchor.click()
-  URL.revokeObjectURL(url)
+  // Safari still reads the address after the click; a large file revoked at once was saved empty.
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
 
 function extractDate(text: string): Date | null {

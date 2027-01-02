@@ -5,6 +5,7 @@ import { Dialog } from './shared'
 import { decodeAddressList, formatBytes, isAddress, messageOf, splitEmails } from '../lib/format'
 import { bodyWith, composePrefill, type ComposeMode } from '../lib/compose'
 import { holdCompose, type FileItem, type HeldCompose } from '../lib/heldCompose'
+import { spokenFile } from '../lib/missingFile'
 import type { Account, Attachment, Draft, DraftAttachment, DraftInput, Message } from '../types'
 
 type Props = {
@@ -70,6 +71,9 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   const dropFile = useCallback((key: number) => putFiles(filesRef.current.filter(item => item.key !== key)), [putFiles])
   // Forwarded files that could not be copied, offered to the person before the send goes without them.
   const [missing, setMissing] = useState<string[] | null>(null)
+  // The words that speak of a file while the mail has none: the send asks once.
+  const [spoken, setSpoken] = useState<string | null>(null)
+  const picker = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
   // A draft imported without its attachments or full body is shown, not edited:
   // saving it would replace the provider's copy with a text-only one (2026-12-01 R02).
@@ -78,7 +82,7 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // by the worker claiming the draft without the file (2026-12-01 R13).
   const uploads = useRef(new Set<Promise<void>>())
   const [uploading, setUploading] = useState(0)
-  const [status, setStatus] = useState(restored ? '登录过期时这封信还没有存好或发出，已为你留着' : '尚未保存')
+  const [status, setStatus] = useState(restored ? '登录过期时这封信还没有存好或发出，已为你留着' : initialDraft?.status === 'unknown' ? '上次发送没有等到服务器回答，对方可能已经收到；再发一次可能重复' : '尚未保存')
   // Why the text could not be stored when the person closed the window: the window stays and asks.
   const [unstored, setUnstored] = useState<string | null>(null)
   // Counts the saves that failed for a reason that may pass, each of which is tried again.
@@ -90,6 +94,9 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   const touched = useRef(Boolean(restored))
   // The input the server last said it has.
   const storedInput = useRef<DraftInput | null>(null)
+  // What the server was asked to store since it last answered. A save whose answer is lost on the way leaves the server
+  // with any of these, not just the last: that one may never have got there.
+  const asked = useRef(new Set<DraftInput>())
   // The draft is mirrored in a ref because three callers persist it — the autosave
   // timer, send and attach — and each has to see what the others already created.
   // Reading the state variable instead captured whatever value existed when the
@@ -117,7 +124,7 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   // The picker also follows the stored draft: the server keeps the account a draft
   // was created on, and sending goes out from it, so the picker must show that one
   // even if it was changed while the create was in flight (2026-12-18 R04).
-  const remember = useCallback((saved: Draft) => { draftRef.current = saved; setDraft(saved); setAccountID(saved.account_id); return saved }, [])
+  const remember = useCallback((saved: Draft) => { asked.current.clear(); draftRef.current = saved; setDraft(saved); setAccountID(saved.account_id); return saved }, [])
   // True while the first save is creating the draft. The picker is locked from
   // then on: the account is decided by that request, not by the answer to it.
   const [creating, setCreating] = useState(false)
@@ -184,22 +191,53 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     return () => { live = false }
   }, [initialDraft, listStored])
 
-  // What keepAsNew had to say, until a send has stopped for it: an autosave may have found the draft gone long before.
+  // What keepAsNew or keepOther had to say, until a send has stopped for it: an autosave may have found out long before.
   const replaced = useRef<string | null>(null)
 
   // keepAsNew stores the text of a draft that is gone as a draft of its own: it was sent or deleted on another device
   // while it was open here. It throws all the same, so that a send stops: the mail may have gone out already. The old
   // draft's files went with it; those this page still has can be uploaded again.
-  const keepAsNew = useCallback(async () => {
+  const keepAsNew = useCallback(async (why = '这封草稿已在别处发出或删除') => {
     const value = latest.current!
     remember(await api.createDraft(storable(value)))
     storedInput.current = value
     const lost = filesRef.current.filter(item => item.state === 'added' && !item.file && !item.source)
     putFiles(filesRef.current.filter(item => !lost.includes(item)).map(item => item.state === 'added' ? { ...item, state: 'failed', id: undefined } : item))
     const again = lost.length ? `，附件需要重新添加：${lost.map(item => item.name).join('、')}` : ''
-    replaced.current = `这封草稿已在别处发出或删除，内容已另存为新草稿${again}。仍要发送，请再点一次`
+    replaced.current = `${why}，内容已另存为新草稿${again}。仍要发送，请再点一次`
     throw new Error(replaced.current)
   }, [remember, putFiles])
+
+  // keepOther stores what another device or window wrote in this draft as a draft of its own, named like the server's
+  // conflict copies, before the text of this window takes its place. A later version from there replaces a copy only when
+  // it is that text with something added: two windows typing in turn would leave one for every save otherwise. Any other
+  // gets a copy of its own. Most often it was written into this window's text, and what is in the copy is nowhere else.
+  const otherCopies = useRef<Draft[]>([])
+  const keepOther = useCallback(async (other: Draft) => {
+    const subject = `[冲突副本] ${other.subject}`.trim()
+    const value = { account_id: other.account_id, to: decodeAddressList(other.to), cc: decodeAddressList(other.cc), bcc: decodeAddressList(other.bcc), subject, body_text: other.body_text }
+    const older = otherCopies.current.find(copy => addedTo(copy, { ...other, subject }))
+    // Refused when the copy was changed or deleted since.
+    const updated = older && await api.updateDraft(older.id, older.revision, value).catch(() => null)
+    otherCopies.current = [...otherCopies.current.filter(copy => copy !== older), updated || await api.createDraft(value)]
+    replaced.current = `这封草稿在别处改过，那一版已另存为「${subject}」。仍要发送，请再点一次`
+  }, [])
+
+  // The first save whose answer never came, and when it was asked for: the draft may be there. Asked for once more it would be there twice.
+  const unanswered = useRef<{ input: DraftInput; at: number } | null>(null)
+  // adoptCreated looks for that draft, and makes it this window's. An older one with the same words is somebody's own; the
+  // hour is for a server whose clock differs.
+  const adoptCreated = useCallback(async () => {
+    const lost = unanswered.current
+    if (!lost || draftRef.current) return
+    const { items } = await api.drafts()
+    unanswered.current = null
+    const there = (items ?? []).filter(item => item.account_id === lost.input.account_id && item.status === 'draft' && item.updated_at >= lost.at - 3600000 && holds(item, lost.input))
+      .sort((a, b) => b.id - a.id)[0]
+    if (!there) return
+    remember(there)
+    await copyForwarded(there)
+  }, [remember, copyForwarded])
 
   // persist writes the newest input and returns the stored draft. Callers never
   // pass the draft in: whether this is a create or an update is decided at the
@@ -208,15 +246,21 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     const run = saving.current.then(async () => {
       let value = latest.current!
       const payload = storable(value)
+      await adoptCreated()
       const current = draftRef.current
       const stored = (saved: Draft) => { storedInput.current = value; return remember(saved) }
       if (!current) {
         setCreating(true)
         let created: Draft
-        try { created = stored(await api.createDraft(payload)) } finally { setCreating(false) }
+        const at = Date.now()
+        try { created = stored(await api.createDraft(payload)) } catch (err) {
+          if (!(err instanceof APIError) || err.status >= 500) unanswered.current = { input: payload, at }
+          throw err
+        } finally { setCreating(false) }
         await copyForwarded(created)
         return created
       }
+      asked.current.add(value)
       try { return stored(await api.updateDraft(current.id, current.revision, payload)) }
       catch (err) {
         if (err instanceof APIError && err.status === 404) return keepAsNew()
@@ -225,10 +269,16 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
         // identically with no way out of the composer. This is reachable in normal
         // use: remote draft reconciliation bumps the revision, and the server also
         // refuses an update once the status leaves draft/failed/unknown. Re-read the
-        // draft, adopt the server's revision and try once more.
+        // draft, adopt the server's revision and try once more. Text that was written elsewhere meanwhile is kept
+        // first: this window's is about to take its place.
         if (!(err instanceof APIError) || err.status !== 409) throw err
-        const fresh = remember((await api.draft(current.id)).draft)
+        const fresh = (await api.draft(current.id)).draft
+        if (fresh.remote_incomplete) return keepAsNew('这封草稿在别处改过，带有这里存不了的内容')
+        const editable = ['draft', 'failed', 'unknown'].includes(fresh.status)
+        if (editable && !sameText(fresh, current) && ![...asked.current].some(input => holds(fresh, storable(input)))) await keepOther(fresh)
+        remember(fresh)
         value = latest.current!
+        asked.current.add(value)
         try { return stored(await api.updateDraft(fresh.id, fresh.revision, storable(value))) }
         catch (retryErr) {
           if (retryErr instanceof APIError && retryErr.status === 409) throw new Error('这封草稿已在别处更新，关闭后从「草稿与发件箱」重新打开即可继续编辑')
@@ -240,7 +290,7 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
     // every later one, while still surfacing the error to this caller.
     saving.current = run.catch(() => undefined)
     return run
-  }, [remember, copyForwarded, keepAsNew])
+  }, [remember, adoptCreated, copyForwarded, keepAsNew, keepOther])
 
   useEffect(() => {
     if (!accountID) return
@@ -326,9 +376,13 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
   }, [persist, unsaved])
 
   // without is set when the person chose to send without the forwarded files that could not be copied.
-  async function send(without = false) {
+  // without: go even though a forwarded file could not be copied. asIs: go even though a file is spoken of and none is there.
+  async function send(without = false, asIs = false) {
     // The window is about to close: what came of the send could not be said.
     if (closing.current) return
+    const words = asIs || without || filesRef.current.some(item => !item.removed) ? null : spokenFile(body)
+    setSpoken(words)
+    if (words) return
     setBusy(true)
     setMissing(null)
     setUnstored(null)
@@ -375,7 +429,10 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
         const changes = [added.length ? `这封草稿还带有附件：${added.join('、')}` : '', gone.length ? `附件已在别处移除：${gone.join('、')}` : '']
         throw new Error(`${changes.filter(Boolean).join('；')}。请核对后再点发送`)
       }
-      if (!sameText(saved, now.draft)) throw new Error('这封草稿刚在别处改过。再点一次发送，会按这个窗口里的内容发出')
+      if (!sameText(saved, now.draft)) {
+        await keepOther(now.draft)
+        throw new Error(replaced.current!)
+      }
       await api.sendDraft(saved.id, now.draft.revision)
       sending.current = false
       touched.current = false
@@ -457,8 +514,14 @@ export function Composer({ accounts, replyTo, mode = 'reply', sourceAttachments 
       <textarea value={body} readOnly={readOnly} onChange={event => edited(setBody)(event.target.value)} className="mt-3 min-h-[320px] w-full resize-none rounded-card border border-black/5 bg-paper/50 p-4 text-sm leading-6 outline-none focus:ring-2 focus:ring-pine/20" placeholder="写点什么…" />
     </div>
     {unstored && <div role="alertdialog" aria-label="内容没有保存" className="mx-5 mb-3 rounded-card border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900"><p>内容没有保存：{unstored}。现在关闭，写的内容就没有了。</p><div className="mt-2 flex justify-end gap-2"><button onClick={() => { closing.current = false; setLeaving(false); setUnstored(null) }} className="button-secondary">继续编辑</button><button onClick={() => { touched.current = false; onClose() }} className="button-secondary">放弃并关闭</button></div></div>}
+    {spoken && shownFiles.length === 0 && body.includes(spoken) && <div role="alertdialog" aria-label="没有添加附件" className="mx-5 mb-3 flex min-h-[52px] shrink-0 flex-wrap items-center gap-x-2 rounded-[1.75rem] bg-[#fdf1e2] py-2 pl-4 pr-2 text-[13px] text-[#7c4412]">
+      <Paperclip size={17} className="shrink-0 text-[#c2701f]" aria-hidden="true" />
+      <p className="min-w-0 flex-1 truncate">信里写了“<b>{spoken}</b>”，但没有添加附件</p>
+      <button type="button" onClick={() => { void send(false, true) }} className="h-9 shrink-0 rounded-full px-3.5 text-xs font-semibold transition hover:bg-[#f9e2c6]">直接发送</button>
+      <button type="button" onClick={() => picker.current?.click()} className="h-9 shrink-0 rounded-full bg-[#c2701f] px-4 text-xs font-semibold text-white transition hover:bg-[#a95f17]">添加附件</button>
+    </div>}
     {missing && <div role="alertdialog" aria-label="附件没能带上" className="mx-5 mb-3 rounded-card border border-amber-300 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-900"><p>有 {missing.length} 个附件没能带上：{missing.join('、')}。要不带它发出吗？</p><div className="mt-2 flex justify-end gap-2"><button onClick={() => setMissing(null)} className="button-secondary">返回</button><button onClick={() => { void send(true) }} className="button-secondary">仍然发送</button></div></div>}
-    <footer className="flex items-center justify-between gap-3 border-t border-black/5 px-5 py-4"><label className={readOnly ? 'icon-button cursor-not-allowed opacity-40' : 'icon-button cursor-pointer'}><Paperclip size={18} /><input type="file" aria-label="添加附件" disabled={readOnly} className="hidden" onChange={event => attach(event.target.files?.[0])} /></label>{blocked.length > 0 && <p className="min-w-0 flex-1 truncate text-right text-xs text-red-700">先重试或移除{blocked.join('、')}</p>}<button disabled={busy || leaving || readOnly || uploading > 0 || blocked.length > 0 || !accountID || !to.trim()} onClick={() => { void send() }} className="button-primary">{busy || uploading > 0 ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
+    <footer className="flex items-center justify-between gap-3 border-t border-black/5 px-5 py-4"><label className={readOnly ? 'icon-button cursor-not-allowed opacity-40' : 'icon-button cursor-pointer'}><Paperclip size={18} /><input ref={picker} type="file" aria-label="添加附件" disabled={readOnly} className="hidden" onChange={event => attach(event.target.files?.[0])} /></label>{blocked.length > 0 && <p className="min-w-0 flex-1 truncate text-right text-xs text-red-700">先重试或移除{blocked.join('、')}</p>}<button disabled={busy || leaving || readOnly || uploading > 0 || blocked.length > 0 || !accountID || !to.trim()} onClick={() => { void send() }} className="button-primary">{busy || uploading > 0 ? <LoaderCircle className="animate-spin" size={17} /> : <Send size={17} />}发送</button></footer>
   </Dialog>
 }
 
@@ -496,6 +559,24 @@ function storable(input: DraftInput): DraftInput {
 // sameText says whether two answers of the server have the same mail, whatever happened to the draft's revision.
 function sameText(a: Draft, b: Draft) {
   return a.to === b.to && a.cc === b.cc && a.bcc === b.bcc && a.subject === b.subject && a.body_text === b.body_text
+}
+
+// addedTo says whether a draft is an older one with recipients or, in one place, some text added: nothing of the older
+// one is lost when it takes its place.
+function addedTo(older: Draft, draft: Draft) {
+  const all = (list: string, other: string) => { const there = decodeAddressList(other); return decodeAddressList(list).every(address => there.includes(address)) }
+  const was = older.body_text, now = draft.body_text
+  let same = 0
+  while (same < was.length && was[same] === now[same]) same++
+  return older.subject === draft.subject && all(older.to, draft.to) && all(older.cc, draft.cc) && all(older.bcc, draft.bcc) &&
+    now.length >= was.length && now.endsWith(was.slice(same))
+}
+
+// holds says whether a draft has the text of an input. The lists are read out first: the server writes them its own way.
+function holds(draft: Draft, input: DraftInput) {
+  const same = (list: string, value: string[]) => JSON.stringify(decodeAddressList(list)) === JSON.stringify(value)
+  return same(draft.to, input.to) && same(draft.cc, input.cc) && same(draft.bcc, input.bcc) &&
+    draft.subject === input.subject.trim() && draft.body_text === input.body_text
 }
 
 // blankBody is the body the composer opened with when that is only the signature.

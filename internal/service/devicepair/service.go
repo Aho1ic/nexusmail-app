@@ -336,6 +336,16 @@ func (s *Service) ListDevices(ctx context.Context) ([]DeviceView, error) {
 	return views, nil
 }
 
+// RevokeInvite withdraws an invite nobody has used, such as one whose code was shown to the wrong person. A device that was
+// paired with it already stays: RevokeDevice is for that.
+func (s *Service) RevokeInvite(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ports.Invalidf("invite id is required")
+	}
+	return s.repo.RevokeDeviceInvite(ctx, id, s.now())
+}
+
 // RevokeDevice removes a device: its access tokens are deleted and its refresh
 // token is cleared, so neither survives the call. Other devices are untouched.
 func (s *Service) RevokeDevice(ctx context.Context, id string) error {

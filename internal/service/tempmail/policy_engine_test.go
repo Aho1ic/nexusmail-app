@@ -55,6 +55,44 @@ func TestPolicyMatchingAndDryRun(t *testing.T) {
 	}
 }
 
+// Every text contains, starts and ends with nothing. A condition added and never filled in matched all mail, and a
+// forward action behind it sent all of it on.
+func TestBlankConditionNeverMatchesByItself(t *testing.T) {
+	msg := domain.TempMessage{EnvelopeFrom: "a@b.test", Recipients: "me@x.test", Subject: "Hello", BodyText: "text"}
+	for _, operator := range []string{"contains", "equals", "starts_with", "ends_with", "regex"} {
+		for _, value := range []string{"", "  "} {
+			for _, mode := range []string{"all", "any"} {
+				if matched, _ := EvaluateConditions([]PolicyCondition{{Field: "subject", Operator: operator, Value: value}}, mode, msg); matched {
+					t.Errorf("%s %q (%s) matched", operator, value, mode)
+				}
+			}
+		}
+	}
+	// Beside one that was filled in it stays what it was when all of them must match, so a policy that has worked with a
+	// forgotten condition in it goes on doing the same after an update, no more and no less.
+	filled := PolicyCondition{Field: "from_domain", Operator: "equals", Value: "b.test"}
+	other := domain.TempMessage{EnvelopeFrom: "a@c.test", Subject: "Hello"}
+	for operator, want := range map[string]bool{"contains": true, "starts_with": true, "ends_with": true, "regex": true, "equals": false} {
+		conditions := []PolicyCondition{{Field: "subject", Operator: operator}, filled}
+		if matched, _ := EvaluateConditions(conditions, "all", msg); matched != want {
+			t.Errorf("blank %s beside a condition that matches: matched = %v, want %v", operator, matched, want)
+		}
+		for _, mode := range []string{"all", "any"} {
+			if matched, _ := EvaluateConditions(conditions, mode, other); matched {
+				t.Errorf("blank %s beside a condition that does not match (%s) matched", operator, mode)
+			}
+		}
+	}
+	// A yes or no condition without a value has always meant no, and still does.
+	if matched, _ := EvaluateConditions([]PolicyCondition{{Field: "has_otp", Operator: "equals"}}, "all", msg); !matched {
+		t.Error("has_otp without a value no longer means no code")
+	}
+	// No conditions at all is the written way to match everything.
+	if matched, _ := EvaluateConditions(nil, "all", msg); !matched {
+		t.Error("a policy without conditions no longer matches")
+	}
+}
+
 func TestTemplateContextRendering(t *testing.T) {
 	msg := domain.TempMessage{
 		ID:           42,

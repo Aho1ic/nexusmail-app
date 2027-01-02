@@ -329,7 +329,7 @@ describe('oauth clients in settings', () => {
 
   function open() {
     render(<SettingsDialog preferences={defaultPreferences} accounts={[]} onChange={() => undefined}
-      onClose={() => undefined} onAddAccount={() => undefined} onDeleted={() => undefined} onLogout={() => undefined} />)
+      onClose={() => undefined} onAddAccount={() => undefined} onRenewAccount={() => undefined} onRestored={() => undefined} onDeleted={() => undefined} onLogout={() => undefined} />)
   }
 
   it('lists every OAuth provider with where its credentials came from', async () => {

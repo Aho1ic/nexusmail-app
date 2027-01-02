@@ -10,10 +10,10 @@ import { onOAuthResult, relayOAuthResultToOpener } from './lib/oauthbridge'
 // a handle on this window — can post to it, so only our own origin may announce that
 // an account was created.
 
-function stubWindow(options: { search: string; opener: boolean }) {
+function stubWindow(options: { search: string; hash?: string; opener: boolean }) {
   const postMessage = vi.fn()
   const close = vi.fn()
-  vi.stubGlobal('location', { search: options.search, origin: 'http://localhost:3000' })
+  vi.stubGlobal('location', { search: options.search, hash: options.hash ?? '', origin: 'http://localhost:3000' })
   vi.stubGlobal('opener', options.opener ? { postMessage } : null)
   vi.stubGlobal('close', close)
   return { postMessage, close }
@@ -36,6 +36,13 @@ describe('oauth relay', () => {
 
     expect(relayOAuthResultToOpener()).toBe(true)
     expect(postMessage).toHaveBeenCalledWith({ source: 'nexusmail-oauth', status: 'error', reason: 'access_denied' }, 'http://localhost:3000')
+  })
+
+  it('carries the address that signed in when it was the wrong one', () => {
+    const { postMessage } = stubWindow({ search: '?oauth=error&reason=wrong_account', hash: '#signed-in-as=other%40example.com', opener: true })
+
+    expect(relayOAuthResultToOpener()).toBe(true)
+    expect(postMessage).toHaveBeenCalledWith({ source: 'nexusmail-oauth', status: 'error', reason: 'wrong_account', signedInAs: 'other@example.com' }, 'http://localhost:3000')
   })
 
   it('leaves the app alone when there is no opener', () => {

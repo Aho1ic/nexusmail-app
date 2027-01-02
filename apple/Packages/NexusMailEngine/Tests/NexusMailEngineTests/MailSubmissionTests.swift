@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Testing
+import MailCore
 import NexusCore
 @testable import NexusMailEngine
 
@@ -18,6 +19,24 @@ struct MailSubmissionTests {
             let result = MailSubmissionResult(outcome: outcome, messageId: message.messageId)
             #expect(try JSONDecoder().decode(MailSubmissionResult.self, from: JSONEncoder().encode(result)) == result)
         }
+    }
+
+    /// The two sides name the fields alike, and what is composed is read back as the receipt it is.
+    @Test func aReceiptIsComposedAndReadBack() async throws {
+        let receipt = OutgoingMailDTO(
+            messageId: "<receipt@example.test>", to: "ann@example.test", subject: "已读回执：报价", text: "您的邮件已显示。", fromAddress: "me@example.test",
+            receipt: OutgoingReceiptDTO(finalRecipient: "me@example.test", originalMessageId: "<1154.JavaMail.\"ann@example.test\"@host-07>")
+        )
+        var error: NSError?
+        let composed = MobilebridgeComposeGraphMIME("me@example.test", String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self), &error)
+        let raw = try #require(composed, "\(String(describing: error))")
+        let detail = try await POP3MailSession.parseDetail(raw, uid: 1)
+        #expect(detail.report == MailReportDTO(
+            kind: .receipt, outcome: MailReportDTO.displayed, originalIDs: ["<1154.JavaMail.\"ann@example.test\"@host-07>"], recipient: "me@example.test"
+        ))
+        #expect(detail.subject == "已读回执：报价" && detail.textBody == "您的邮件已显示。" && detail.inReplyTo.isEmpty && detail.attachments.isEmpty)
+        // Any other mail says nothing of it.
+        #expect(try !String(decoding: JSONEncoder().encode(OutgoingMailDTO(messageId: "<a@b>", to: "c@d")), as: UTF8.self).contains("receipt"))
     }
 
     @Test func acceptedMailWithArchiveFailureStaysSent() throws {
@@ -42,7 +61,11 @@ struct MailSubmissionTests {
         let older = try JSONDecoder().decode(MailSubmissionResult.self, from: Data("""
         {"outcome":"sent","messageId":"<stable@example.test>","sentArchiveFailed":false,"stage":"","smtpCode":0}
         """.utf8))
-        #expect(older.via.isEmpty)
+        #expect(older.via.isEmpty && older.recipient == 0)
+        let recipient = try JSONDecoder().decode(MailSubmissionResult.self, from: Data("""
+        {"outcome":"permanent","messageId":"<stable@example.test>","sentArchiveFailed":false,"stage":"rcpt-to","smtpCode":550,"recipient":2,"via":""}
+        """.utf8))
+        #expect(recipient.recipient == 2)
         #expect(try JSONDecoder().decode(MailSubmissionResult.self, from: JSONEncoder().encode(viaAPI)) == viaAPI)
     }
 

@@ -61,7 +61,7 @@ describe('mark the current view read', () => {
         inbox = inbox.map(item => ({ ...item, is_read: true }))
         return json(markRead)
       }
-      const detail = url.match(/^\/api\/v1\/messages\/(\d+)$/)
+      const detail = url.match(/^\/api\/v1\/messages\/(\d+)(?:\?earlier=fold)?$/)
       if (detail) {
         const item = inbox.find(entry => entry.id === Number(detail[1]))
         if ((init?.method ?? 'GET').toUpperCase() === 'PATCH') {
@@ -295,7 +295,7 @@ describe('mark the current view read', () => {
     let patched = false
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
-      if (/^\/api\/v1\/messages\/\d+$/.test(url) && (init?.method ?? 'GET').toUpperCase() === 'PATCH') {
+      if (/^\/api\/v1\/messages\/\d+(?:\?earlier=fold)?$/.test(url) && (init?.method ?? 'GET').toUpperCase() === 'PATCH') {
         patched = true
         // Another tab logs in while this write is in flight, so the token it was
         // captured against is no longer current and the session survives the 401.

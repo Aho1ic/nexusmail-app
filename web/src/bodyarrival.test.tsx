@@ -53,7 +53,7 @@ describe('a body that arrives after the message was opened', () => {
       const url = String(input)
       if (url.startsWith('/api/v1/accounts?') || url === '/api/v1/accounts') return json({ items: [account] })
       if (url.includes('/mailboxes')) return json({ items: [] })
-      if (/\/api\/v1\/messages\/7$/.test(url)) {
+      if (/\/api\/v1\/messages\/7(?:\?earlier=fold)?$/.test(url)) {
         detailRequests.push(1)
         const current = state()
         return json({ message: message(7, 'Slow body', current.body_state, current.body_text), attachments: [] })

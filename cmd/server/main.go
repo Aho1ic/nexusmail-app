@@ -24,13 +24,16 @@ import (
 	"nexusmail/internal/repository/sqlite"
 	accountservice "nexusmail/internal/service/account"
 	"nexusmail/internal/service/apitoken"
+	"nexusmail/internal/service/backup"
 	"nexusmail/internal/service/devicepair"
+	"nexusmail/internal/service/diagnostics"
 	draftservice "nexusmail/internal/service/draft"
 	messageservice "nexusmail/internal/service/message"
 	oauthclientservice "nexusmail/internal/service/oauthclient"
 	"nexusmail/internal/service/pushnotify"
 	sendservice "nexusmail/internal/service/send"
 	sessionservice "nexusmail/internal/service/session"
+	"nexusmail/internal/service/signincode"
 	"nexusmail/internal/service/tempmail"
 	"nexusmail/internal/storage"
 	"nexusmail/internal/transport/gatewayv2"
@@ -45,6 +48,9 @@ func main() {
 	// by cancelling a context instead of raising a signal at the whole test binary.
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) > 1 {
+		os.Exit(command(rootCtx, os.Args[1:], os.Stdout))
+	}
 	if err := run(rootCtx); err != nil {
 		slog.Error("nexusmail stopped", "error", err)
 		os.Exit(1)
@@ -78,8 +84,9 @@ func run(rootCtx context.Context) error {
 	if cfg.LogLevel == "debug" {
 		level = slog.LevelDebug
 	}
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
-	slog.SetDefault(logger)
+	// The recorder remembers the latest warnings for the diagnostics report.
+	recorder := diagnostics.NewRecorder(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(slog.New(recorder))
 	slog.Info("nexusmail starting", "version", version.Value)
 
 	repo, err := sqlite.Open(cfg.DatabasePath)
@@ -181,6 +188,7 @@ func run(rootCtx context.Context) error {
 	forwarder := sendservice.NewForwarder(accountSvc, oauthManager, smtpClient, repo, cfg.MaxOutboundBytes)
 	shareSvc := tempmail.NewShareService(repo, repo, repo, cfg.PublicURL)
 	policyEngine := tempmail.NewPolicyEngine(repo, repo, repo, shareSvc, blobStore, forwarder, box, instID, cfg.PolicyAllowPrivateTargets)
+	policyEngine.KeepRetries(repo, repo)
 	verifier := tempmail.NewDomainVerifier(repo, repo, hub, tempmail.NewResolver(cfg.DNSResolver), tempmail.VerifierConfig{
 		MXHost:    cfg.GatewayMXHost,
 		ServerIPs: cfg.GatewayServerIPs,
@@ -324,6 +332,9 @@ func run(rootCtx context.Context) error {
 		DevicePair:   devicePairSvc,
 		Push:         pushSvc,
 		APITokens:    apitoken.New(repo),
+		Diagnostics:  diagnostics.New(cfg, repo, recorder),
+		SignInCode:   signincode.New(repo, box, cfg.MasterKey),
+		Backup:       backup.New(accountSvc, oauthClientSvc, pushSvc, repo, repo, box),
 		Ingress:      ingressReceiver,
 		TenantStore:  repo,
 		Events:       gatewayEvents,

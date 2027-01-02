@@ -451,12 +451,13 @@ func (s *Supervisor) probeInbox(ctx context.Context, rt *runtime, client *imapcl
 		// what a NAT-dropped or sleep-severed connection looks like to this loop.
 		return errors.New("probe failed by test hook")
 	}
-	status, err := client.Status(mailbox.RemoteName, &goimap.StatusOptions{UIDNext: true, UIDValidity: true}).Wait()
+	status, err := client.Status(mailbox.RemoteName, movementItems).Wait()
 	if err != nil {
 		return err
 	}
 	unchanged := mailbox.UIDNext != nil && status.UIDNext != 0 &&
-		uint32(status.UIDNext) == *mailbox.UIDNext && status.UIDValidity == mailbox.UIDValidity
+		uint32(status.UIDNext) == *mailbox.UIDNext && status.UIDValidity == mailbox.UIDValidity &&
+		!s.countMoved(mailbox.ID, status.NumMessages)
 	if unchanged {
 		return nil
 	}
@@ -472,8 +473,16 @@ func (s *Supervisor) probeInbox(ctx context.Context, rt *runtime, client *imapcl
 		"status_uidnext", uint32(status.UIDNext), "stored_uidnext", stored)
 	// skipReconcile=true: the probe's only job is to surface new mail fast. The
 	// 5-minute periodic sync reconciles flag changes and remote expunges.
-	return s.syncMailbox(ctx, client, mailbox, true)
+	if err := s.syncMailbox(ctx, client, mailbox, true); err != nil {
+		return err
+	}
+	s.noteStatus(mailbox.ID, status.NumMessages)
+	return nil
 }
+
+// movementItems is what STATUS is asked to tell whether a mailbox moved: the position new mail starts at, and how many
+// messages there are, for a server whose position lags behind (messagecount.go).
+var movementItems = &goimap.StatusOptions{UIDNext: true, UIDValidity: true, NumMessages: true}
 
 // pollWithoutIdle drives sync signals for servers lacking IDLE. It returns
 // false when the context is done, and true to re-probe capabilities.

@@ -44,12 +44,14 @@ describe('responses that arrive after the person moved on', () => {
 
   it('a late PATCH for the previous message leaves the open message and its buttons alone', async () => {
     const patches: string[] = []
+    const batches: unknown[] = []
     let heldPatch: Deferred | null = null
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       if (url.startsWith('/api/v1/accounts?') || url === '/api/v1/accounts') return json({ items: accounts })
       if (url.includes('/mailboxes')) return json({ items: [] })
-      const detail = url.match(/\/api\/v1\/messages\/(\d+)$/)
+      if (url === '/api/v1/messages/batch') { batches.push(JSON.parse(String(init?.body))); return json({ done: [8], failed: [] }) }
+      const detail = url.match(/\/api\/v1\/messages\/(\d+)(?:\?earlier=fold)?$/)
       if (detail && init?.method === 'PATCH') {
         patches.push(detail[1])
         if (detail[1] === '7' && patches.length === 1) {
@@ -74,7 +76,8 @@ describe('responses that arrive after the person moved on', () => {
 
     expect(screen.getByRole('heading', { name: 'Message B' })).toBeInTheDocument()
     await act(async () => { screen.getByTitle('归档 (e)').click() })
-    await waitFor(() => expect(patches).toEqual(['7', '8']))
+    await act(async () => { window.dispatchEvent(new Event('pagehide')) })
+    await waitFor(() => expect(batches).toEqual([{ ids: [8], archive: true }]))
   })
 
   it('new mail from the sidebar starts empty while a message is open', async () => {
@@ -82,7 +85,7 @@ describe('responses that arrive after the person moved on', () => {
       const url = String(input)
       if (url.startsWith('/api/v1/accounts?') || url === '/api/v1/accounts') return json({ items: accounts })
       if (url.includes('/mailboxes')) return json({ items: [] })
-      if (/\/api\/v1\/messages\/7$/.test(url)) return json({ message: message(7, 'Message A'), attachments: [] })
+      if (/\/api\/v1\/messages\/7(?:\?earlier=fold)?$/.test(url)) return json({ message: message(7, 'Message A'), attachments: [] })
       if (url.startsWith('/api/v1/messages')) return json({ items: [message(7, 'Message A')] })
       return json({})
     }))

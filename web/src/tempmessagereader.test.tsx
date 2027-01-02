@@ -46,6 +46,22 @@ describe('TempMessageReader', () => {
     },
   )
 
+  it('shows the text when the HTML holds nothing but a tracker', () => {
+    render(reader(message({ body_html: '<div><img data-nexusmail-tracker=""></div>' })))
+    expect(frameDocument().body.textContent).toBe('The complete message body.')
+  })
+
+  it('names the link that finishes signing up and the site it goes to', () => {
+    const view = render(reader(message({ sign_in_link: 'https://www.luobi.example/confirm?t=8f21' })))
+    const bar = screen.getByRole('group', { name: '登录或验证链接' })
+    expect(bar).toHaveTextContent('luobi.example')
+    expect(screen.getByRole('link', { name: '打开 luobi.example' })).toHaveAttribute('href', 'https://www.luobi.example/confirm?t=8f21')
+    view.rerender(reader(message({ sign_in_link: 'https://a.example/1', password_link: 'https://a.example/reset' })))
+    expect(screen.getByRole('group', { name: '重置密码链接' })).toBeInTheDocument()
+    view.rerender(reader(message({ sign_in_link: 'javascript:alert(1)' })))
+    expect(screen.queryByRole('link')).not.toBeInTheDocument()
+  })
+
   it('keeps valid attachments and ignores malformed entries', () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(null)
     render(reader(message({
@@ -77,6 +93,7 @@ describe('TempMessageReader', () => {
     render(reader(message({ body_text: text })))
     const frame = screen.getByTitle('邮件正文预览')
     expect(frame).toHaveAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox')
+    expect(frame).toHaveAttribute('credentialless')
     expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer')
     expect(frameDocument().body.textContent).toBe(text)
     expect(frameDocument().querySelector('script')).toBeNull()

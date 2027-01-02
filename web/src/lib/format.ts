@@ -42,15 +42,15 @@ export function messageOf(error: unknown) { return error instanceof Error ? erro
 // `error` now has a writer: a panic in either per-account IMAP loop parks the
 // account there deliberately, without restarting it, because a panic is a bug in
 // the gateway rather than a transient provider fault. Its label must not promise a
-// retry the process cannot perform — nothing re-runs on its own and there is no
-// reconnect endpoint, so the account stays parked until the gateway restarts. The
+// retry the process cannot perform — nothing re-runs on its own, so the account
+// stays parked until the gateway restarts or someone signs in to it again. The
 // panic text is never shown: it can carry a message body or a credential, so
 // last_error is left empty for this state and the stack goes to the log only.
 export function accountStatusLabel(status: string) {
   const label: Record<string, string> = {
     connected: '已连接', connecting: '正在连接', syncing: '正在同步',
     backoff: '连接异常，正在重试', disconnected: '未连接',
-    auth_error: '授权已失效，需重新连接该邮箱', error: '同步出错，请重启网关后重试',
+    auth_error: '授权已失效，请重新登录该邮箱', error: '同步出错，请重启网关后重试',
   }
   return label[status] || status
 }

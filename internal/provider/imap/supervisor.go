@@ -55,6 +55,8 @@ type Supervisor struct {
 	// lastReconcile tracks when each mailbox last had its flags and deletions
 	// checked against the provider.
 	lastReconcile sync.Map
+	// counts holds a mailboxCount for each mailbox synced by this process. See messagecount.go.
+	counts sync.Map
 	// lastSyncReq throttles RequestMailbox so a passive reader hitting the
 	// feed in a tight loop (or the realtime 80ms-coalesced refresh in App.tsx)
 	// does not push a fresh syncReq every tick. The entry is set whenever a
@@ -68,6 +70,8 @@ type Supervisor struct {
 	// commandStall overrides commandStallWindow so a test can drive the recovery
 	// path without waiting out the production window.
 	commandStall time.Duration
+	// sentLook overrides sentLookWindow for the same reason.
+	sentLook time.Duration
 	// dropIdleNotifications simulates providers that advertise IDLE but never
 	// deliver EXISTS, so tests can exercise the polling safety net.
 	dropIdleNotifications bool

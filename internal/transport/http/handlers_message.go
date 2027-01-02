@@ -3,10 +3,13 @@ package http
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
+	netmail "net/mail"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,6 +19,7 @@ import (
 	mailparser "nexusmail/internal/mail"
 	"nexusmail/internal/platform/panicinfo"
 	"nexusmail/internal/ports"
+	"nexusmail/internal/provider"
 	messageservice "nexusmail/internal/service/message"
 
 	"github.com/gin-gonic/gin"
@@ -28,7 +32,7 @@ func (s *Server) listMessages(c *gin.Context) {
 	if !ok {
 		return
 	}
-	filter.AccountID = accountID
+	filter.AccountID, filter.AccountIDs = accountID, tokenAccounts(c)
 	mailboxID, ok := optionalInt64(c, "mailbox_id")
 	if !ok {
 		return
@@ -64,12 +68,24 @@ func (s *Server) listMessages(c *gin.Context) {
 		filter.HasAttachments = &value
 	}
 	filter.Sender = strings.TrimSpace(c.Query("sender"))
+	if filter.Since, filter.Until, ok = receivedBetween(c); !ok {
+		return
+	}
 	page, err := s.messages.List(c.Request.Context(), filter)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
 	c.JSON(200, page)
+}
+
+// receivedBetween reads the bounds of when a message was received. The bool is optionalInt64's.
+func receivedBetween(c *gin.Context) (since, until *int64, ok bool) {
+	if since, ok = optionalInt64(c, "since"); !ok {
+		return nil, nil, false
+	}
+	until, ok = optionalInt64(c, "until")
+	return since, until, ok
 }
 
 // markMessagesRead marks the current view read. The scope is expressed with the
@@ -85,7 +101,10 @@ func (s *Server) markMessagesRead(c *gin.Context) {
 	if !ok {
 		return
 	}
-	filter.AccountID, filter.MailboxID = accountID, mailboxID
+	filter.AccountID, filter.AccountIDs, filter.MailboxID = accountID, tokenAccounts(c), mailboxID
+	if filter.Since, filter.Until, ok = receivedBetween(c); !ok {
+		return
+	}
 	if raw := c.Query("is_starred"); raw != "" {
 		value, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -164,7 +183,75 @@ func (s *Server) getMessage(c *gin.Context) {
 	if code, ok := mailparser.DetectOTP(message.Subject, message.BodyText, message.BodyHTML); ok {
 		body["otp_code"] = code
 	}
+	// Derived on read for the same reasons, and so that mail stored before a rule was added is judged by it too.
+	if signals := phishingSignals(message); len(signals) > 0 {
+		body["phishing"] = signals
+	} else if s.senderVerified(c.Request.Context(), message) {
+		body["sender_verified"] = true
+	}
+	// Last, and only in the answer: what is looked for in a message is looked for in all of it, and what is stored keeps the
+	// addresses (see DropTrackers).
+	message.BodyHTML = mailparser.DropTrackers(message.BodyHTML)
+	if c.Query("earlier") == "fold" {
+		message.BodyHTML = mailparser.FoldEarlier(message.BodyHTML, message.Subject)
+	}
+	body["message"] = message
 	c.JSON(status, body)
+}
+
+// phishingSignals is what the reader warns about, by the same rules as the apps (mailparser.DetectPhishing): from the
+// message alone, with no DNS and no request. The person's own mail is not judged.
+func phishingSignals(message domain.Message) []mailparser.PhishingSignal {
+	if message.Direction == "outgoing" {
+		return nil
+	}
+	var from []string
+	if json.Unmarshal([]byte(message.FromJSON), &from) != nil || len(from) == 0 {
+		return nil
+	}
+	// Ingest stores each as an RFC 5322 address. One that breaks the rules is taken apart at its last "<": an address made to
+	// be misread is the last one to pass over.
+	name, address := "", from[0]
+	if parsed, err := netmail.ParseAddress(from[0]); err == nil {
+		name, address = parsed.Name, parsed.Address
+	} else if at := strings.LastIndexByte(address, '<'); at >= 0 {
+		name, address = strings.Trim(address[:at], ` "`), strings.TrimSuffix(strings.TrimSpace(address[at+1:]), ">")
+	}
+	return mailparser.DetectPhishing(name, address, message.BodyHTML)
+}
+
+// maxSenderHeaderBytes is how much of a stored message is read for its header.
+const maxSenderHeaderBytes = 256 << 10
+
+// senderVerified says whether the person's own provider found the message to be from the address it names, so that a page may
+// do something by itself for that address: whoever writes to them can write any address. It is false for a provider not known
+// to write such results, for mail in the junk folder or the trash, and whenever the stored copy is gone.
+func (s *Server) senderVerified(ctx context.Context, message domain.Message) bool {
+	if message.Direction == "outgoing" || message.RawBlobID == nil || s.blobs == nil {
+		return false
+	}
+	location, err := s.repo.MessageLocation(ctx, message.ID)
+	if err != nil || location.Mailbox.Role == "junk" || location.Mailbox.Role == "trash" {
+		return false
+	}
+	trusted := provider.ReceiverAuthservIDs(location.Account.IMAPHost)
+	if len(trusted) == 0 {
+		return false
+	}
+	blob, err := s.publicBlob(ctx, *message.RawBlobID)
+	if err != nil {
+		return false
+	}
+	reader, err := s.blobs.Open(ctx, blob)
+	if err != nil {
+		return false
+	}
+	defer reader.Close()
+	raw, err := io.ReadAll(io.LimitReader(reader, maxSenderHeaderBytes))
+	if err != nil {
+		return false
+	}
+	return mailparser.ReceiverSenderAuth(raw, trusted).VerifiedDomain != ""
 }
 
 // maxHealRawBytes bounds the raw MIME re-read used to heal stored HTML. Gmail's
@@ -263,6 +350,94 @@ func (s *Server) patchMessage(c *gin.Context) {
 		return
 	}
 	c.JSON(200, message)
+}
+
+// patchMessages is patchMessage for many messages of one answer: a browser that is closing has time for one request. It is
+// charged to the app context for the same reason, with time for every message: they go one after the other.
+func (s *Server) patchMessages(c *gin.Context) {
+	var input struct {
+		IDs       []int64 `json:"ids"`
+		IsRead    *bool   `json:"is_read"`
+		IsStarred *bool   `json:"is_starred"`
+		Archive   bool    `json:"archive"`
+		Junk      bool    `json:"junk"`
+		Trash     bool    `json:"trash"`
+		MailboxID *int64  `json:"mailbox_id"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		fail(c, 400, "invalid_request", err.Error(), nil)
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.appCtx, 30*time.Second+time.Duration(min(len(input.IDs), messageservice.BatchLimit))*2*time.Second)
+	defer cancel()
+	done, failed, err := s.messages.PatchMany(ctx, input.IDs, ports.MessagePatch{IsRead: input.IsRead, IsStarred: input.IsStarred},
+		messageservice.Relocation{Archive: input.Archive, Junk: input.Junk, Trash: input.Trash, MailboxID: input.MailboxID})
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	type failure struct {
+		ID   int64  `json:"id"`
+		Code string `json:"code"`
+	}
+	answer := struct {
+		Done   []int64   `json:"done"`
+		Failed []failure `json:"failed"`
+	}{Done: append([]int64{}, done...), Failed: []failure{}}
+	for _, one := range failed {
+		_, code := errorClass(one.Err)
+		answer.Failed = append(answer.Failed, failure{ID: one.ID, Code: code})
+	}
+	if len(failed) > 0 {
+		slog.Warn("batch left messages as they were", "request_id", c.GetString("request_id"), "failed", len(failed), "done", len(done), "first_error", failed[0].Err)
+	}
+	c.JSON(200, answer)
+}
+
+// downloadMessageRaw answers with the message as the provider sent it. It is a file to save, never a page of this site.
+func (s *Server) downloadMessageRaw(c *gin.Context) {
+	id, ok := idParam(c, "id")
+	if !ok {
+		return
+	}
+	message, _, err := s.messages.Get(c.Request.Context(), id)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	reader, size := s.storedSource(c.Request.Context(), message)
+	if reader == nil {
+		blob, err := s.sync.FetchRaw(c.Request.Context(), id)
+		if err == nil {
+			reader, err = s.blobs.Open(c.Request.Context(), blob)
+		}
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		size = blob.SizeBytes
+	}
+	defer reader.Close()
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%d.eml"`, id))
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Cache-Control", "no-store")
+	c.DataFromReader(http.StatusOK, size, "message/rfc822", reader, nil)
+}
+
+// storedSource opens the copy of a message's source that is kept here, or answers nil when there is none any more.
+func (s *Server) storedSource(ctx context.Context, message domain.Message) (io.ReadCloser, int64) {
+	if message.RawBlobID == nil {
+		return nil, 0
+	}
+	blob, err := s.repo.GetBlob(ctx, *message.RawBlobID)
+	if err != nil {
+		return nil, 0
+	}
+	reader, err := s.blobs.Open(ctx, blob)
+	if err != nil {
+		return nil, 0
+	}
+	return reader, blob.SizeBytes
 }
 
 func (s *Server) downloadAttachment(c *gin.Context) {

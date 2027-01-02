@@ -2,6 +2,7 @@ package imap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -328,22 +329,82 @@ func (s *Supervisor) AppendSent(ctx context.Context, accountID int64, payload []
 	if err != nil {
 		return err
 	}
+	lost, err := s.fileSentCopy(rt, mailbox, payload)
+	if !lost {
+		return err
+	}
+	// Not finding out is no reason to lose the copy, and two are better than none: it is written without another look, on a
+	// connection of its own, because the command loop reads every folder on its next one first.
+	client, err := s.connect(ctx, rt.account, nil, s.commandStallOrDefault())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+	return appendSeen(client, mailbox.RemoteName, payload)
+}
+
+// fileSentCopy writes the copy over the command connection. Some mailboxes are set to file what they send themselves,
+// whatever the preset says, so it looks for that first and then leaves a second one out. lost reports that the look has cost
+// the connection, or the writing over it, and that nothing was written.
+func (s *Supervisor) fileSentCopy(rt *runtime, mailbox domain.Mailbox, payload []byte) (lost bool, err error) {
 	rt.lock()
 	defer rt.unlock()
 	client := rt.client.Load()
 	if client == nil {
-		return ports.Unavailablef("account is offline")
+		return false, ports.Unavailablef("account is offline")
 	}
-	command := client.Append(mailbox.RemoteName, int64(len(payload)), &goimap.AppendOptions{Flags: []goimap.Flag{goimap.FlagSeen}, Time: time.Now()})
-	if _, err := command.Write(payload); err != nil {
-		_ = command.Close()
+	// Closing is all that ends a command nobody answers. The command loop notices and connects again.
+	timer := time.AfterFunc(s.sentLookOrDefault(), func() { _ = client.Close() })
+	there, err := holdsSentCopy(client, mailbox, payload)
+	inTime := timer.Stop()
+	var answer *goimap.Error
+	refused := errors.As(err, &answer) && (answer.Type == goimap.StatusResponseTypeNo || answer.Type == goimap.StatusResponseTypeBad)
+	switch {
+	case there:
+		return false, nil
+	case !inTime || err != nil && !refused:
+		return true, nil
+	}
+	err = appendSeen(client, mailbox.RemoteName, payload)
+	// A server may take nothing into a mailbox this connection has opened read-only: QQ seems to (appendSubmissionSent in mobilebridge).
+	// It has said no, so nothing was written, and another connection may be let.
+	refused = errors.As(err, &answer) && (answer.Type == goimap.StatusResponseTypeNo || answer.Type == goimap.StatusResponseTypeBad)
+	return refused, err
+}
+
+func appendSeen(client *imapclient.Client, remoteName string, payload []byte) error {
+	command := client.Append(remoteName, int64(len(payload)), &goimap.AppendOptions{Flags: []goimap.Flag{goimap.FlagSeen}, Time: time.Now()})
+	_, writeErr := command.Write(payload)
+	closeErr := command.Close()
+	// Asked for also when nothing could be written: a server may refuse before it has taken the message, and only the answer says so.
+	if _, err := command.Wait(); err != nil {
 		return err
 	}
-	if err := command.Close(); err != nil {
-		return err
+	return cmp.Or(writeErr, closeErr)
+}
+
+// holdsSentCopy reports whether the Sent mailbox has the message payload is a copy of already. What the search names is read
+// before it is believed: one server matches part of an ID, and another answers with mail that has nothing of it.
+func holdsSentCopy(client *imapclient.Client, mailbox domain.Mailbox, payload []byte) (bool, error) {
+	id := mailparser.ParseHeader(payload).MessageID
+	if id == "" {
+		return false, nil
 	}
-	_, err = command.Wait()
-	return err
+	if _, err := client.Select(mailbox.RemoteName, &goimap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
+		return false, err
+	}
+	uids, err := searchMessageID(client, id)
+	if err != nil || len(uids) == 0 {
+		return false, err
+	}
+	slices.Sort(uids)
+	header := &goimap.FetchItemBodySection{Specifier: goimap.PartSpecifierHeader, Peek: true}
+	items, err := client.Fetch(goimap.UIDSetNum(uids[max(0, len(uids)-sentLookHits):]...), &goimap.FetchOptions{
+		UID: true, BodySection: []*goimap.FetchItemBodySection{header},
+	}).Collect()
+	return slices.ContainsFunc(items, func(item *imapclient.FetchMessageBuffer) bool {
+		return strings.EqualFold(mailparser.ParseHeader(item.FindBodySection(header)).MessageID, id)
+	}), err
 }
 
 func decodeDraftAddresses(raw string) ([]mail.Address, error) {

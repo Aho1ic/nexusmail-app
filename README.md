@@ -134,7 +134,8 @@ docker compose pull && docker compose up -d --no-build
 - **OAuth**：Gmail、Outlook 需在服务商控制台注册自己的 OAuth 客户端，填入 `.env` 或页面中的“设置 → OAuth”。QQ、163、126、iCloud 使用服务商生成的客户端授权码或 App 专用密码，而非网页登录密码。详见 [邮箱授权说明](docs/provider-authorization.md)。
 - **生产部署**：将 `NEXUSMAIL_PUBLIC_URL` 设为最终的 HTTPS 地址。所有密钥均支持 `_FILE` 变体（如 `NEXUSMAIL_MASTER_KEY_FILE`）。位于反向代理之后时，将代理地址填入 `NEXUSMAIL_TRUSTED_PROXIES`；直接暴露端口时留空。
 - **临时邮箱收信**：Cloudflare Email Worker（[`deploy/cloudflare/`](deploy/cloudflare/README.md)）或 LMTP，变量见 `.env.example`。
-- **数据**：全部位于 `/data` 卷，请纳入加密备份。
+- **数据**：全部位于 `/data` 卷，请纳入加密备份。换服务器时，“设置 → 备份”可以把账户和设置导出成用口令加密的文件，邮件不在里面。
+- **登录验证码**：在“设置 → 登录”打开后，登录要再输验证器 App 的验证码，脚本要改用 API 令牌。手机和恢复码都没有了，运行 `docker compose exec nexusmail nexusmail login-code off`。
 
 ## 仓库内容
 

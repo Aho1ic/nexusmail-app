@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"nexusmail/internal/mailcore/smtpclient"
 )
 
 // serverProbeRequest is one candidate server the app's discovery wants checked.
@@ -237,7 +239,7 @@ func probeStartTLS(conn net.Conn, reader *bufio.Reader, protocol string) bool {
 		line, err := readProbeLine(reader)
 		return err == nil && strings.HasPrefix(line, "+OK")
 	default:
-		if _, err := conn.Write([]byte("EHLO localhost\r\n")); err != nil {
+		if _, err := conn.Write([]byte("EHLO " + smtpclient.ClientName + "\r\n")); err != nil {
 			return false
 		}
 		for i := 0; ; i++ {

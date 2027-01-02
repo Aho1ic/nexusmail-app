@@ -69,7 +69,7 @@ test('adds a push target and a token from settings', async ({ context, page }) =
   const settings = page.getByRole('dialog', { name: '设置' })
 
   await settings.getByRole('button', { name: '添加推送' }).click()
-  await settings.getByLabel('地址').fill('https://api.day.app/SomeKey')
+  await settings.getByLabel('地址', { exact: true }).fill('https://api.day.app/SomeKey')
   await settings.getByLabel('名字（可不填）').fill('我的 iPhone')
   await settings.getByRole('button', { name: '保存' }).click()
   const card = settings.getByTestId('push-target-' + 'f'.repeat(32))

@@ -2,7 +2,11 @@ package mobilebridge
 
 import (
 	"bytes"
+	"crypto/tls"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +14,8 @@ import (
 	"unicode/utf16"
 
 	goimap "github.com/emersion/go-imap/v2"
+	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 )
 
 func TestDraftCopyReadsBackAsItWasWritten(t *testing.T) {
@@ -49,6 +55,90 @@ func TestDraftCopyReadsBackAsItWasWritten(t *testing.T) {
 	}
 	if data, err := os.ReadFile(draft.Attachments[0].Path); err != nil || string(data) != "png bytes" {
 		t.Fatalf("attachment bytes = %q, %v", data, err)
+	}
+}
+
+// The self-hosted web page writes drafts with more files than one message carries. Such a draft goes to the app and back
+// whole; it is sending that refuses it.
+func TestADraftHoldsMoreFilesThanOneMessageCarries(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name string, size int) outgoingAttachment {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, bytes.Repeat([]byte("x"), size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return outgoingAttachment{Path: path, Filename: name, ContentType: "application/pdf"}
+	}
+	many := []outgoingAttachment{}
+	for i := range maxSubmissionAttachments + 1 {
+		many = append(many, file(fmt.Sprintf("%d.pdf", i), 1))
+	}
+	for name, files := range map[string][]outgoingAttachment{"large": {file("large.pdf", maxSubmissionAttachmentBytes+1)}, "many": many} {
+		input := outgoingSubmission{MessageID: "<a1@nexusmail.local>", To: "z@example.com", Subject: "Files", Text: "see attached", Attachments: files}
+		raw, err := composeDraft("me@example.com", outgoingDraft{outgoingSubmission: input})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		draft, err := readDraft(raw, filepath.Join(dir, "out", name))
+		if err != nil || len(draft.Attachments) != len(files) {
+			t.Fatalf("%s: read back %d files, %v", name, len(draft.Attachments), err)
+		}
+		if _, _, _, err := composeSubmission("me@example.com", input, false); err == nil {
+			t.Fatalf("%s: it could be sent", name)
+		}
+	}
+	tooMany := outgoingSubmission{MessageID: "<a1@nexusmail.local>", Attachments: []outgoingAttachment{file("huge.pdf", maxDraftAttachmentBytes+1)}}
+	if _, err := composeDraft("me@example.com", outgoingDraft{outgoingSubmission: tooMany}); err == nil {
+		t.Fatal("a copy no device could read back was written")
+	}
+}
+
+// A reply left empty on the Mac is taken away there. The answer written in the same draft on the phone since stays.
+func TestDeletingADraftUpToACopyLeavesTheNewerOne(t *testing.T) {
+	drafts := &goimap.ListData{Mailbox: "Drafts", Delim: '/', Attrs: []goimap.MailboxAttr{goimap.MailboxAttrDrafts}}
+	cfg, user := sentCopyServer(t, true, nil, drafts)
+	save := func(id, text string) int64 {
+		raw := "Message-ID: " + id + "\r\nFrom: me@example.com\r\nSubject: x\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + text + "\r\n"
+		data, err := user.Append("Drafts", strings.NewReader(raw), &goimap.AppendOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return int64(data.UID)
+	}
+	listed := func() []listedDraft {
+		out, err := ListDraftsJSON(cfg, "secret", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listing draftListing
+		if err := json.Unmarshal([]byte(out), &listing); err != nil {
+			t.Fatal(err)
+		}
+		return listing.Drafts
+	}
+	first, other := save("<a1@nexusmail.local>", "quote"), save("<b2@nexusmail.local>", "another draft")
+	newer := save("<a1@nexusmail.local>", "the answer")
+	if err := DeleteDraft(cfg, "secret", "<a1@nexusmail.local>", first, nil); err != nil {
+		t.Fatal(err)
+	}
+	if left := listed(); len(left) != 2 || left[0].UID != newer || left[1].UID != other || left[0].TooLarge {
+		t.Fatalf("left %+v", left)
+	}
+
+	// One that will not be read is said to be so in the listing, before anything of it is downloaded.
+	defer func(limit int64) { fetchLimit = limit }(fetchLimit)
+	fetchLimit = 10
+	if left := listed(); !left[0].TooLarge {
+		t.Fatalf("left %+v", left)
+	}
+
+	// Deleted by the person, or sent: every copy goes.
+	save("<a1@nexusmail.local>", "one more")
+	if err := DeleteDraft(cfg, "secret", "<a1@nexusmail.local>", 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if left := listed(); len(left) != 1 || left[0].UID != other {
+		t.Fatalf("left %+v", left)
 	}
 }
 
@@ -165,5 +255,135 @@ func TestTwoDevicesSavingTheSameDraftAtOnceLeaveACopy(t *testing.T) {
 	// A reported UID the listing does not show yet: the newest is kept, nothing newer removed.
 	if keep, _ := draftCopiesToRemove([]goimap.UID{7, 9}, 12); keep != 9 {
 		t.Errorf("unlisted UID: kept %d", keep)
+	}
+}
+
+// cutSession is a server whose connection ends during a save, once: "append" stores the copy and never answers, "select" answers
+// and is gone at the next command, "refused" stores nothing and says so.
+type cutSession struct {
+	*roleStubSession
+	conn     *imapserver.Conn
+	at       *string
+	appended bool
+}
+
+func (s *cutSession) Append(mailbox string, r goimap.LiteralReader, options *goimap.AppendOptions) (*goimap.AppendData, error) {
+	if *s.at == "refused" {
+		return nil, &goimap.Error{Type: goimap.StatusResponseTypeNo, Code: goimap.ResponseCodeOverQuota, Text: "the mailbox is full"}
+	}
+	data, err := s.roleStubSession.Append(mailbox, r, options)
+	s.appended = true
+	if *s.at == "append" {
+		_ = s.conn.NetConn().Close()
+	}
+	return data, err
+}
+
+func (s *cutSession) Select(mailbox string, options *goimap.SelectOptions) (*goimap.SelectData, error) {
+	if s.appended && *s.at == "select" {
+		_ = s.conn.NetConn().Close()
+	}
+	return s.roleStubSession.Select(mailbox, options)
+}
+
+// Once the whole draft has gone out, a connection that ends does not mean that no copy is there: the app would send its own up
+// again later, and SaveDraft would remove what another device has written on top of this one meanwhile.
+func TestASaveWithoutAnAnswerSaysThatACopyMayBeThere(t *testing.T) {
+	for _, at := range []string{"append", "select", "refused", ""} {
+		backend, user := imapmemserver.New(), imapmemserver.NewUser("user", "secret")
+		_ = user.Create("Drafts", nil)
+		backend.AddUser(user)
+		cert := loopbackCertificate(t)
+		server := imapserver.New(&imapserver.Options{
+			NewSession: func(conn *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+				stub := &roleStubSession{Session: backend.NewSession(), declared: []*goimap.ListData{
+					{Mailbox: "Drafts", Delim: '/', Attrs: []goimap.MailboxAttr{goimap.MailboxAttrDrafts}},
+				}}
+				return &cutSession{roleStubSession: stub, conn: conn, at: &at}, nil, nil
+			},
+			Caps: goimap.CapSet{goimap.CapIMAP4rev1: {}, goimap.CapUIDPlus: {}}, InsecureAuth: true,
+		})
+		listener, err := tls.Listen("tcp", "localhost:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = server.Serve(listener) }()
+		cfg := &ConnectConfig{Host: "localhost", Port: listener.Addr().(*net.TCPAddr).Port, Username: "user", TLSMode: "implicit",
+			RootCAPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))}
+		out, err := SaveDraft(cfg, "secret", `{"messageId":"<a1@nexusmail.local>","fromAddress":"me@example.com","subject":"x","text":"half a mail"}`, nil)
+		_, _ = server.Close(), listener.Close()
+
+		stored := mailboxCount(t, user, "Drafts")
+		if at == "refused" {
+			if err == nil || stored != 0 {
+				t.Errorf("%q: %s, %v with %d copies", at, out, err, stored)
+			}
+			continue
+		}
+		var saved savedDraft
+		if err != nil || json.Unmarshal([]byte(out), &saved) != nil || stored != 1 {
+			t.Errorf("%q: %s, %v with %d copies", at, out, err, stored)
+			continue
+		}
+		if known := saved.Mailbox == "Drafts" && saved.UID == 1; known != (at == "") || !known && saved != (savedDraft{}) {
+			t.Errorf("%q: %+v", at, saved)
+		}
+	}
+}
+
+// The original under an answer comes back apart from the person's words, laid out as it was, with the note that says so.
+func TestADraftSaysWhereItsOriginalBegins(t *testing.T) {
+	draft := outgoingDraft{
+		outgoingSubmission: outgoingSubmission{
+			MessageID: "<quoted@nexusmail.local>", To: "b@example.test", Subject: "Re: 平面图", Important: true,
+			Text: "好的，没问题。\n\nFrom: A\n\n区域 面积",
+			HTML: `<html><body><div>好的，没问题。</div><div id="isReplyContent"><div><b>From:</b> A</div><table><tr><td>区域</td><td>面积</td></tr></table></div></body></html>`,
+		},
+		Quote: &draftQuote{Own: 7, At: 9},
+	}
+	raw, err := composeDraft("me@example.test", draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := readDraft(raw, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read.Quote == nil || read.Quote.Own != 7 || read.Quote.At != 9 || !strings.Contains(read.Quote.HTML, "<td>面积</td>") || strings.Contains(read.Quote.HTML, "From:") {
+		t.Fatalf("quote = %+v", read.Quote)
+	}
+	if !read.Important || read.Text != draft.Text {
+		t.Fatalf("important = %v, text = %q", read.Important, read.Text)
+	}
+	// Shortened by another program: nobody knows any more which words are whose.
+	draft.Text = "好的"
+	if raw, err = composeDraft("me@example.test", draft); err != nil {
+		t.Fatal(err)
+	}
+	if read, err = readDraft(raw, t.TempDir()); err != nil || read.Quote != nil {
+		t.Fatalf("quote = %+v, %v", read.Quote, err)
+	}
+	draft.Quote = &draftQuote{Own: 9, At: 7}
+	if _, err = composeDraft("me@example.test", draft); err == nil {
+		t.Fatal("an original before the words was taken")
+	}
+	for _, value := range []string{"", "7", "7 9 11", "a 9", "9 7", "-1 4"} {
+		if quote := readDraftQuote(value); quote != nil {
+			t.Errorf("%q gave %+v", value, quote)
+		}
+	}
+}
+
+func TestAReplyAddressIsOneBareAddress(t *testing.T) {
+	message := outgoingSubmission{MessageID: "<r@nexusmail.local>", To: "b@example.test", Text: "T", ReplyTo: "answers@example.test"}
+	raw, _, _, err := composeSubmission("alias@example.test", message, false)
+	if err != nil || !strings.Contains(string(raw), "Reply-To: <answers@example.test>") {
+		t.Fatalf("%v\n%s", err, raw)
+	}
+	for _, bad := range []string{"no address", "Name <a@example.test>", "a@example.test, b@example.test", "a@example.test\r\nBcc: c@example.test"} {
+		message.ReplyTo = bad
+		if _, _, _, err := composeSubmission("alias@example.test", message, false); err == nil {
+			t.Errorf("%q was taken", bad)
+		}
 	}
 }

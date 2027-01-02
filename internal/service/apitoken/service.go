@@ -1,5 +1,5 @@
 // Package apitoken issues personal API tokens for scripts: each one names what it may do, expires, and
-// can be revoked on its own, so a script never needs the master API key. A token is "nmat_" and 32 random bytes in
+// can be revoked on its own, so a script never needs the master API key. It can be for some mailboxes only. A token is "nmat_" and 32 random bytes in
 // base64url; only its SHA-256 is stored, and it is shown once. Which requests a scope allows is decided where the
 // routes are (transport/http), and anything not listed there is refused.
 package apitoken
@@ -13,6 +13,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,8 @@ var ExpiryDays = []int{7, 30, 90, 365}
 const (
 	maxTokens  = 20
 	maxNameLen = 40
+	// maxMailboxes bounds how many mailboxes one token names.
+	maxMailboxes = 50
 	// touchEvery bounds how often a token's last use is written: one busy script must not turn every request into
 	// a database write.
 	touchEvery = time.Minute
@@ -74,20 +77,58 @@ func New(repo ports.APITokenRepo) *Service {
 
 // View is a token as the settings page sees it: never the token itself.
 type View struct {
-	ID         string   `json:"id"`
-	Name       string   `json:"name"`
-	Scopes     []string `json:"scopes"`
-	CreatedAt  int64    `json:"created_at"`
-	ExpiresAt  int64    `json:"expires_at"`
-	LastUsedAt int64    `json:"last_used_at"`
-	Expired    bool     `json:"expired"`
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Scopes []string `json:"scopes"`
+	// AccountIDs are the mail accounts its mail scopes reach and TempMailboxIDs the temporary mailboxes its temp scope
+	// does; empty for all.
+	AccountIDs     []int64 `json:"account_ids"`
+	TempMailboxIDs []int64 `json:"temp_mailbox_ids"`
+	CreatedAt      int64   `json:"created_at"`
+	ExpiresAt      int64   `json:"expires_at"`
+	LastUsedAt     int64   `json:"last_used_at"`
+	Expired        bool    `json:"expired"`
 }
 
 func (s *Service) view(t domain.APIToken) View {
 	return View{
-		ID: t.ID, Name: t.Name, Scopes: parseScopes(t.Scopes), CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt,
+		ID: t.ID, Name: t.Name, Scopes: parseScopes(t.Scopes), AccountIDs: parseIDs(t.AccountIDs), TempMailboxIDs: parseIDs(t.TempMailboxIDs), CreatedAt: t.CreatedAt, ExpiresAt: t.ExpiresAt,
 		LastUsedAt: t.LastUsedAt, Expired: t.ExpiresAt <= s.now().UnixMilli(),
 	}
+}
+
+// MayAccount and MayTempMailbox report whether the token is for this mailbox.
+func (v View) MayAccount(id int64) bool     { return may(v.AccountIDs, id) }
+func (v View) MayTempMailbox(id int64) bool { return may(v.TempMailboxIDs, id) }
+
+func may(ids []int64, id int64) bool { return len(ids) == 0 || slices.Contains(ids, id) }
+
+// parseIDs reads a stored list. One that cannot be read is no list for all mailboxes: it becomes one for none.
+func parseIDs(raw string) []int64 {
+	ids := []int64{}
+	for _, field := range strings.Fields(raw) {
+		id, err := strconv.ParseInt(field, 10, 64)
+		if err != nil || id <= 0 {
+			return []int64{0}
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func formatIDs(ids []int64) (string, error) {
+	if len(ids) > maxMailboxes {
+		return "", ports.Invalidf("a token names at most %d mailboxes", maxMailboxes)
+	}
+	sorted := slices.Compact(slices.Sorted(slices.Values(ids)))
+	fields := make([]string, len(sorted))
+	for i, id := range sorted {
+		if id <= 0 {
+			return "", ports.Invalidf("mailbox ids are positive")
+		}
+		fields[i] = strconv.FormatInt(id, 10)
+	}
+	return strings.Join(fields, " "), nil
 }
 
 // parseScopes keeps only known scopes, in canonical order: a scope removed in a later version grants nothing.
@@ -108,9 +149,18 @@ type Created struct {
 	Item  View   `json:"item"`
 }
 
-// Create issues a token with these scopes for this many days.
-func (s *Service) Create(ctx context.Context, name string, scopes []string, days int) (Created, error) {
-	name = strings.TrimSpace(name)
+// Input is what a new token is made of. Whether the mailboxes exist is for the caller to have checked.
+type Input struct {
+	Name           string   `json:"name"`
+	Scopes         []string `json:"scopes"`
+	ExpiresInDays  int      `json:"expires_in_days"`
+	AccountIDs     []int64  `json:"account_ids"`
+	TempMailboxIDs []int64  `json:"temp_mailbox_ids"`
+}
+
+// Create issues a token with these scopes, for these mailboxes, for this many days.
+func (s *Service) Create(ctx context.Context, input Input) (Created, error) {
+	name, scopes, days := strings.TrimSpace(input.Name), input.Scopes, input.ExpiresInDays
 	if name == "" || utf8.RuneCountInString(name) > maxNameLen || strings.ContainsAny(name, "\r\n") {
 		return Created{}, ports.Invalidf("name is 1 to %d characters on one line", maxNameLen)
 	}
@@ -124,6 +174,14 @@ func (s *Service) Create(ctx context.Context, name string, scopes []string, days
 	}
 	if !slices.Contains(ExpiryDays, days) {
 		return Created{}, ports.Invalidf("expires_in_days must be 7, 30, 90 or 365")
+	}
+	accounts, err := formatIDs(input.AccountIDs)
+	if err != nil {
+		return Created{}, err
+	}
+	tempMailboxes, err := formatIDs(input.TempMailboxIDs)
+	if err != nil {
+		return Created{}, err
 	}
 	existing, err := s.repo.ListAPITokens(ctx)
 	if err != nil {
@@ -144,7 +202,8 @@ func (s *Service) Create(ctx context.Context, name string, scopes []string, days
 	now := s.now()
 	record := domain.APIToken{
 		ID: hex.EncodeToString(id[:]), Name: name, TokenHash: Hash(token),
-		Scopes:    strings.Join(parseScopes(strings.Join(scopes, " ")), " "),
+		Scopes:     strings.Join(parseScopes(strings.Join(scopes, " ")), " "),
+		AccountIDs: accounts, TempMailboxIDs: tempMailboxes,
 		CreatedAt: now.UnixMilli(), ExpiresAt: now.Add(time.Duration(days) * 24 * time.Hour).UnixMilli(),
 	}
 	if err := s.repo.CreateAPIToken(ctx, record); err != nil {
