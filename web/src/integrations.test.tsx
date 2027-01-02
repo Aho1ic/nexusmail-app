@@ -49,7 +49,7 @@ function pushList(items: PushTarget[], extra: Record<string, unknown> = {}) {
 
 function open() {
   render(<SettingsDialog preferences={defaultPreferences} accounts={accounts} onChange={() => undefined}
-    onClose={() => undefined} onAddAccount={() => undefined} onDeleted={() => undefined} onLogout={() => undefined} />)
+    onClose={() => undefined} onAddAccount={() => undefined} onRenewAccount={() => undefined} onRestored={() => undefined} onDeleted={() => undefined} onLogout={() => undefined} />)
 }
 
 describe('push targets in settings', () => {
@@ -191,6 +191,31 @@ describe('API tokens in settings', () => {
     fireEvent.click(screen.getByRole('button', { name: '我已保存' }))
     expect(screen.queryByText(secret)).not.toBeInTheDocument()
     expect(screen.getByTestId(`api-token-${'c'.repeat(32)}`)).toHaveTextContent('reader')
+  })
+
+  it('makes a token for one temporary mailbox, and says so in the list', async () => {
+    const mailbox = (id: number, address: string) => ({ mailbox: { id, address }, message_count: 0, unread_count: 0 })
+    const calls = stubAPI(call => {
+      if (call.url === '/api/v1/api-tokens' && call.method === 'GET') return json({ items: [{ ...token, temp_mailbox_ids: [99] }], scopes, expiry_days: [90] })
+      if (call.url === '/api/v1/gateway/mailboxes') return json({ server_time: 0, items: [mailbox(7, 'shop@temp.test'), mailbox(8, 'work@temp.test')] })
+      if (call.url === '/api/v1/api-tokens' && call.method === 'POST') {
+        return json({ token: 'nmat_' + 'Y'.repeat(43), item: { ...token, id: 'd'.repeat(32), name: 'codes', temp_mailbox_ids: call.body.temp_mailbox_ids } }, 201)
+      }
+      return null
+    })
+    open()
+    // Its mailbox is gone: the token reads nothing, and is not shown as one for all.
+    expect(await screen.findByTestId(`api-token-${token.id}`)).toHaveTextContent('只限 已过期的临时邮箱')
+    expect(screen.queryByRole('group', { name: '哪些临时邮箱' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('名字'), { target: { value: 'codes' } })
+    fireEvent.click(screen.getByRole('checkbox', { name: /^读邮件/ }))
+    fireEvent.click(screen.getByRole('checkbox', { name: /读临时邮箱/ }))
+    expect(screen.getByRole('button', { name: '所有临时邮箱' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'shop@temp.test' }))
+    expect(screen.getByRole('button', { name: '所有临时邮箱' })).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(screen.getByRole('button', { name: '创建令牌' }))
+    await waitFor(() => expect(screen.getByTestId(`api-token-${'d'.repeat(32)}`)).toHaveTextContent('只限 shop@temp.test'))
+    expect(calls.find(call => call.method === 'POST')?.body).toEqual({ name: 'codes', scopes: ['temp.read'], expires_in_days: 90, temp_mailbox_ids: [7] })
   })
 
   it('confirms before revoking', async () => {

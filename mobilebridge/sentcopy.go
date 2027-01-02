@@ -16,8 +16,8 @@ const sentScanLimit = 200
 // TrashSentCopy moves the copies of one sent message (by its Message-ID) from the account's Sent mailbox to its
 // Trash, and returns how many it moved. Nothing is erased: the person can still take it back from the trash, as after
 // deleting it in any other mail app. An account without a Sent mailbox, or with no copy there, moves nothing and
-// succeeds. One without a Trash mailbox, or a server that cannot move by UID safely, fails, so the caller keeps its own
-// record rather than believing the copy gone.
+// succeeds. One without a Trash mailbox, or a move that could not be made safely (moveUIDs), fails, so the caller keeps
+// its own record rather than believing the copy gone.
 //
 // Like the draft calls it dials its own connection and closes it, so the person's open session is not disturbed.
 func TrashSentCopy(imapConfig *ConnectConfig, imapSecret string, messageID string, handle *CancelHandle) (int64, error) {
@@ -63,11 +63,8 @@ func trashSentCopy(ctx context.Context, config ConnectConfig, secret string, mes
 	if strings.EqualFold(trash, sent) {
 		return 0, newError(CodeProtocol, "sent and trash are the same mailbox")
 	}
-	canMove := client.Caps().Has(goimap.CapMove)
-	if !canMove && !client.Caps().Has(goimap.CapUIDPlus) {
-		return 0, newError(CodeProtocol, "server does not support safe UID MOVE")
-	}
-	if _, err := client.Select(sent, nil).Wait(); err != nil {
+	selected, err := client.Select(sent, nil).Wait()
+	if err != nil {
 		return 0, err
 	}
 	uids, err := sentCopies(client, messageID)
@@ -77,7 +74,8 @@ func trashSentCopy(ctx context.Context, config ConnectConfig, secret string, mes
 	if len(uids) == 0 {
 		return 0, nil
 	}
-	if err := moveUIDs(ctx, client, goimap.UIDSetNum(uids...), trash, canMove); err != nil {
+	source := messageKey{host: config.Host, username: config.Username, mailbox: sent, validity: selected.UIDValidity}
+	if err := moveFrom(ctx, client, source, goimap.UIDSetNum(uids...), trash, listed); err != nil {
 		return 0, err
 	}
 	return len(uids), nil

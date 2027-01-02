@@ -37,7 +37,7 @@ public actor GraphMailSession: MailEngineSession {
     static let missingScanLimit = 5000
     /// The largest response read, as the bridge's own limit on a message (`maxFetchBytes`).
     public static let maxResponseBytes = 48 << 20
-    static let select = "id,parentFolderId,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,"
+    static let select = "id,parentFolderId,internetMessageId,subject,from,replyTo,toRecipients,ccRecipients,receivedDateTime,"
         + "isRead,isDraft,flag,hasAttachments"
 
     public nonisolated let pollSeconds: Int? = 20
@@ -202,6 +202,9 @@ public actor GraphMailSession: MailEngineSession {
         return (state.uidvalidity, state.uidnext)
     }
 
+    /// Without a look at its mail.
+    public func uidValidity(folder name: String) async throws -> UInt32 { Self.uidValidity(try await folder(name).id) }
+
     /// The folder's count and its UIDNEXT: the folder's highest UID plus one for each new message in the newest
     /// page(s), the UIDs `latestHeaders` is about to give them. So UIDNEXT moves when mail arrives, as over IMAP, and
     /// stays put once the sync has caught up: the foreground monitor and the sync's removal check both read it.
@@ -213,7 +216,7 @@ public actor GraphMailSession: MailEngineSession {
         let window = try await newestWindow(folder, top: 50, select: "id,receivedDateTime")
         let known = try mapped(ids: window.map(\.id), folder: folder.id)
         let current = try counters(folder.id)
-        let below = Self.olderTail(window, known: Set(known.keys), newestMs: current?.newestMs)
+        let below = Self.olderTail(window, known: Set(known.keys), newestMs: current?.newestMs, readBackMs: try dates(folder.id).readBackMs())
         let fresh = Set(window.map(\.id)).subtracting(known.keys).subtracting(below).count
         let next = (current?.top ?? Self.firstUID - 1) + 1 + Int64(fresh)
         return FolderStateDTO(
@@ -243,7 +246,7 @@ public actor GraphMailSession: MailEngineSession {
         while let path = next {
             let page: Page<GraphMessage> = try decode(try await call("GET", path))
             window += page.value
-            guard let current, window.count < Self.catchUpLimit, !page.value.isEmpty else { break }
+            guard let current, current.isRead, window.count < Self.catchUpLimit, !page.value.isEmpty else { break }
             let known = try mapped(ids: page.value.map(\.id), folder: folder.id)
             guard page.value.allSatisfy({ known[$0.id] == nil && $0.receivedMs >= current.newestMs }) else { break }
             next = page.nextLink
@@ -253,11 +256,18 @@ public actor GraphMailSession: MailEngineSession {
 
     /// Of a newest-first window, the unknown messages at its old end that are older than the newest mail the folder
     /// has given a UID: older mail coming into view (one above it left the folder), not new mail.
-    nonisolated static func olderTail(_ window: [GraphMessage], known: Set<String>, newestMs: Int64?) -> Set<String> {
+    ///
+    /// The first known message ends them, unless it is from before the folder was read back to (`readBackMs`): then a search found
+    /// it, it says nothing about what stands above it, and the walk goes on.
+    nonisolated static func olderTail(_ window: [GraphMessage], known: Set<String>, newestMs: Int64?, readBackMs: Int64? = nil) -> Set<String> {
         guard let newestMs else { return [] }
         var tail = Set<String>()
         for message in window.reversed() {
-            guard !known.contains(message.id), message.receivedMs < newestMs else { break }
+            if known.contains(message.id) {
+                guard let readBackMs, message.receivedMs < readBackMs else { break }
+                continue
+            }
+            guard message.receivedMs < newestMs else { break }
             tail.insert(message.id)
         }
         return tail
@@ -270,7 +280,7 @@ public actor GraphMailSession: MailEngineSession {
     public func headers(folder name: String, uidvalidity: UInt32, before uid: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
         guard limit > 0 else { return [] }
         let folder = try await checked(name, uidvalidity)
-        guard let received = try anchorTime(uid, folder: folder.id) else { return [] }
+        guard let received = try dates(folder.id).date(of: Int64(uid)) else { return [] }
         let ceiling = (received + 999) / 1000 * 1000
         let filter = "receivedDateTime le \(Self.isoDate(ceiling))"
         var next: String? = "/me/mailFolders/\(Self.escape(folder.id))/messages?$filter=\(Self.escapeQuery(filter))"
@@ -306,20 +316,22 @@ public actor GraphMailSession: MailEngineSession {
         return try headers(missing, folder: folder.id, placement: .found)
     }
 
-    /// When the message of `uid` was received; for a UID no longer recorded, the nearest one above it.
-    private func anchorTime(_ uid: UInt32, folder: String) throws -> Int64? {
-        if let exact = try db.query(sql: """
-            SELECT received_ms FROM graph_messages WHERE account_id = ? AND folder = ? AND uid = ?;
-            """, bindings: [accountID, folder, Int64(uid)]).first?["received_ms"] as? Int64 {
-            return exact
-        }
-        return try db.query(sql: """
-            SELECT received_ms FROM graph_messages WHERE account_id = ? AND folder = ? AND uid > ? ORDER BY uid LIMIT 1;
-            """, bindings: [accountID, folder, Int64(uid)]).first?["received_ms"] as? Int64
-    }
+    private func dates(_ folder: String) -> ReceivedDates { ReceivedDates(table: .graph, folder: folder, accountID: accountID, db: db) }
 
-    public func search(folder name: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO] {
-        let terms = query.filter { $0 != "\"" && $0 != "\\" }.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// Graph's `$search` in its query language (KQL). Read and unread it cannot tell, so the caller looks at that itself.
+    public func search(folder name: String, uidvalidity: UInt32, for search: MailServerSearch, limit: Int) async throws -> [MessageHeaderDTO] {
+        if limit > 0, let day = search.unreadSince {
+            let folder = try await checked(name, uidvalidity)
+            // The property it is sorted by has to come first.
+            let filter = "receivedDateTime ge \(MailServerSearch.day(day, shiftedBy: -1))T00:00:00Z and isRead eq false"
+            let found = try await collect(
+                "/me/mailFolders/\(Self.escape(folder.id))/messages?$filter=\(Self.escapeQuery(filter))&$orderby=receivedDateTime%20desc"
+                    + "&$top=\(min(limit, 250))&$select=\(Self.select)",
+                limit: limit
+            )
+            return try headers(found, folder: folder.id, placement: .found)
+        }
+        let terms = Self.terms(of: search)
         guard limit > 0, !terms.isEmpty else { return [] }
         let folder = try await checked(name, uidvalidity)
         let found = try await collect(
@@ -327,6 +339,24 @@ public actor GraphMailSession: MailEngineSession {
             limit: limit
         )
         return try headers(found, folder: folder.id, placement: .found)
+    }
+
+    /// The words, `participants:` for a person, and the days. The words are the person's own and may hold KQL already; quotation marks and
+    /// backslashes would end the value they are sent in. The days are a day wider on each side, as for IMAP: which time zone Exchange
+    /// counts them in is not said, and the caller looks at the time. Empty without words and without a person.
+    nonisolated static func terms(of search: MailServerSearch) -> String {
+        func plain(_ text: String) -> String {
+            text.filter { $0 != "\"" && $0 != "\\" && !$0.isNewline }.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var terms = [plain(search.words)].filter { !$0.isEmpty }
+        // In KQL a blank or a bracket would end the value, and an address has none.
+        if let person = search.person.map({ plain($0).filter { !$0.isWhitespace && !"()".contains($0) } }), !person.isEmpty {
+            terms.append("participants:\(person)")
+        }
+        guard !terms.isEmpty else { return "" }
+        if let after = search.after { terms.append("received>=\(MailServerSearch.day(after, shiftedBy: -1))") }
+        if let before = search.before { terms.append("received<\(MailServerSearch.day(before, shiftedBy: 2))") }
+        return terms.joined(separator: " ")
     }
 
     public func find(folder name: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO] {
@@ -525,6 +555,65 @@ public actor GraphMailSession: MailEngineSession {
         try await move(folder, uidvalidity, uids, to: target.id)
     }
 
+    // MARK: Folders of the person's own
+
+    /// Names are joined with "/" here, so none may have one in it.
+    static func folderName(_ name: String) throws -> Data {
+        guard !name.isEmpty, name.utf8.count <= 200, !name.contains("/") else {
+            throw PlatformError(code: .invalidRequest, message: "graph: the name cannot be used", reason: PlatformErrorReason.folderName)
+        }
+        return try JSONSerialization.data(withJSONObject: ["displayName": name])
+    }
+
+    /// Graph's own words for a name that is taken, and any other no.
+    static func folderRefusal(_ error: any Error) -> any Error {
+        guard let error = error as? PlatformError, [.revisionConflict, .invalidRequest, .unknown].contains(error.code) else { return error }
+        let exists = error.code == .revisionConflict || error.message.contains("ErrorFolderExists")
+        return PlatformError(code: .invalidRequest, message: error.message, reason: exists ? PlatformErrorReason.folderExists : PlatformErrorReason.folderRefused)
+    }
+
+    private func path(of id: String) async throws -> String {
+        _ = try await listFolders()
+        guard let found = folderIndex.values.first(where: { $0.id == id }) else {
+            throw PlatformError(code: .resourceNotFound, message: "graph: the folder is not listed")
+        }
+        return found.name
+    }
+
+    public func createFolder(named: String, in parent: String?) async throws -> String {
+        let body = try Self.folderName(named)
+        let place: String = if let parent { "/me/mailFolders/\(Self.escape(try await folder(parent).id))/childFolders" } else { "/me/mailFolders" }
+        let made: Folder
+        do { made = try decode(try await call("POST", place, body: body)) } catch { throw Self.folderRefusal(error) }
+        return try await path(of: made.id)
+    }
+
+    public func renameFolder(_ name: String, to named: String, in parent: String?) async throws -> [FolderRenamed] {
+        let body = try Self.folderName(named)
+        _ = try await listFolders()
+        let source = try await folder(name), before = Dictionary(folderIndex.values.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        guard source.role.isEmpty, parent != name, parent?.hasPrefix(name + "/") != true else {
+            throw PlatformError(code: .invalidRequest, message: "graph: this folder stays where it is", reason: PlatformErrorReason.folderRefused)
+        }
+        let own = String(name.split(separator: "/").last ?? ""), above = name.split(separator: "/").dropLast().joined(separator: "/")
+        var id = source.id
+        do {
+            if (parent ?? "") != above {
+                let target = if let parent { try await folder(parent).id } else { "msgfolderroot" }
+                let moved: Folder = try decode(try await call(
+                    "POST", "/me/mailFolders/\(Self.escape(id))/move", body: JSONSerialization.data(withJSONObject: ["destinationId": target])
+                ))
+                id = moved.id
+            }
+            if own != named { _ = try await call("PATCH", "/me/mailFolders/\(Self.escape(id))", body: body) }
+        } catch { throw Self.folderRefusal(error) }
+        _ = try await listFolders()
+        var after = Dictionary(folderIndex.values.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        // Should the move have given it another id: it is still the same folder.
+        if id != source.id { after[source.id] = after[id] }
+        return FolderRenamed.changes(before, after)
+    }
+
     /// Read and star changes, addressed through the folder (`/me/mailFolders/{folder}/messages/{id}`), so a message
     /// moved elsewhere in the meantime is not changed. One that is no longer there (404) is done with.
     private func patch(_ name: String, _ uidvalidity: UInt32, _ uids: [UInt32], _ change: [String: Any]) async throws {
@@ -670,7 +759,8 @@ public actor GraphMailSession: MailEngineSession {
         case window
         /// A page further back: below.
         case older
-        /// Search, starred, a fetch by UID: above when newer than the newest mail seen, else below.
+        /// Search, starred, a fetch by UID: above when newer than the newest mail seen, else below. All of it below in a folder whose
+        /// newest page was never read: that is still to come, and stands above.
         case found
     }
 
@@ -678,6 +768,8 @@ public actor GraphMailSession: MailEngineSession {
         var top: Int64
         var bottom: Int64
         var newestMs: Int64
+        /// Whether the newest page was ever read. A search alone leaves the newest mail unknown.
+        var isRead: Bool { newestMs > 0 }
     }
 
     private func counters(_ folder: String) throws -> Counters? {
@@ -698,17 +790,22 @@ public actor GraphMailSession: MailEngineSession {
             var unknown: [GraphMessage] = []
             var ids = Set<String>()
             for message in messages where uids[message.id] == nil && ids.insert(message.id).inserted { unknown.append(message) }
-            guard !unknown.isEmpty else { return uids }
             let current = try counters(folder)
+            var newest = current?.newestMs ?? 0
+            // Also when a search found all of it before: the folder counts as read now, and mail filed into it later is not taken for new.
+            if placement == .window { newest = messages.map(\.receivedMs).reduce(newest, max) }
+            guard !unknown.isEmpty || newest != current?.newestMs else { return uids }
             let below: Set<String>
             switch placement {
-            case .window: below = Self.olderTail(messages, known: Set(uids.keys), newestMs: current?.newestMs)
+            case .window:
+                below = Self.olderTail(messages, known: Set(uids.keys), newestMs: current?.newestMs, readBackMs: try dates(folder).readBackMs())
             case .older: below = ids
-            case .found: below = Set(unknown.filter { message in current.map { message.receivedMs <= $0.newestMs } ?? false }.map(\.id))
+            case .found:
+                let newest = current.flatMap { $0.isRead ? $0.newestMs : nil }
+                below = Set(unknown.filter { message in newest.map { message.receivedMs <= $0 } ?? true }.map(\.id))
             }
             var top = current?.top ?? Self.firstUID - 1
             var bottom = current?.bottom ?? Self.firstUID
-            var newest = current?.newestMs ?? 0
             for message in unknown.filter({ !below.contains($0.id) }).sorted(by: { $0.receivedMs < $1.receivedMs }) {
                 top += 1
                 guard top < Int64(UInt32.max) else { throw PlatformError(code: .unknown, message: "graph: the folder ran out of UIDs") }
@@ -1018,6 +1115,7 @@ struct GraphMessage: Decodable, Sendable {
     var internetMessageId: String? = nil
     var subject: String? = nil
     var from: Recipient? = nil
+    var replyTo: [Recipient]? = nil
     var toRecipients: [Recipient]? = nil
     var ccRecipients: [Recipient]? = nil
     var receivedDateTime: String? = nil
@@ -1048,8 +1146,15 @@ struct GraphMessage: Decodable, Sendable {
             hasAttachments: hasAttachments == true,
             to: (toRecipients ?? []).compactMap { $0.emailAddress?.address?.lowercased() },
             cc: (ccRecipients ?? []).compactMap { $0.emailAddress?.address?.lowercased() },
-            isBulk: false
+            isBulk: false,
+            replyTo: answers
         )
+    }
+
+    /// Graph gives an address here for every mail that has the line, the sender's own as well.
+    private var answers: [String] {
+        let addresses = (replyTo ?? []).compactMap { $0.emailAddress?.address?.lowercased() }.filter { !$0.isEmpty }
+        return addresses == [from?.emailAddress?.address?.lowercased() ?? ""] ? [] : addresses
     }
 
     /// `Name <address>`, quoted where the name has specials, as the bridge's `addressList` writes it.

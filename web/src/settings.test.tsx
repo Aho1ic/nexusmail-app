@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import { loadPreferences } from './lib/preferences'
@@ -47,14 +47,16 @@ function stubAPI(accounts: unknown[] = [account]) {
     if (url === '/api/v1/accounts') return json({ items: accounts })
     if (url === '/api/v1/oauth/clients') return json({ items: oauthClients })
     if (url.includes('/mailboxes')) return json({ items: [] })
-    if (/^\/api\/v1\/messages\/\d+$/.test(url)) {
-      const id = Number(url.split('/').pop())
+    if (/^\/api\/v1\/messages\/\d+(?:\?earlier=fold)?$/.test(url)) {
+      const id = Number(/\d+(?=\?|$)/.exec(url)![0])
       return json({ message: inbox.find(item => item.id === id), attachments: [] })
     }
     if (url.startsWith('/api/v1/messages')) return json({ items: inbox })
     return json({})
   }))
 }
+
+const hoverButtons = ['标为未读', '收藏', '归档', '移到废纸篓']
 
 describe('settings', () => {
   // vitest runs without globals, so testing-library's automatic teardown never
@@ -92,14 +94,13 @@ describe('settings', () => {
     await openSettings()
     fireEvent.click(screen.getByRole('button', { name: '完成' }))
     fireEvent.click(screen.getByRole('button', { name: /First mail/ }))
-    expect(await screen.findByRole('button', { name: /点击临时加载/ })).toBeInTheDocument()
-    expect(screen.getByText(/本邮件包含已阻止的远程图片/)).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: '显示图片' })).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '设置' }))
     fireEvent.click(await screen.findByRole('switch', { name: '自动加载远程图片' }))
     fireEvent.click(screen.getByRole('button', { name: '完成' }))
 
-    await waitFor(() => expect(screen.queryByRole('button', { name: /点击临时加载/ })).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole('button', { name: '显示图片' })).not.toBeInTheDocument())
   })
 
   it('stops the single-key shortcuts from firing when disabled', async () => {
@@ -139,10 +140,15 @@ describe('settings', () => {
     stubAPI([{ ...account, status: 'auth_error', last_error: 'imap: LOGIN failed' }])
     const dialog = await openSettings()
 
-    expect(dialog).toHaveTextContent('授权已失效，需重新连接该邮箱')
+    expect(dialog).toHaveTextContent('授权已失效，请重新登录该邮箱')
     expect(dialog).not.toHaveTextContent('auth_error')
     // The gateway's own text still shows: it is the evidence, not the instruction.
     expect(dialog).toHaveTextContent('imap: LOGIN failed')
+
+    // And the instruction can be followed from the same card, without deleting the account.
+    fireEvent.click(screen.getByRole('button', { name: '重新登录 Mail' }))
+    expect(await screen.findByRole('dialog', { name: '重新登录' })).toHaveTextContent('mail@example.com 的邮件、文件夹和草稿都会保留。')
+    expect(screen.queryByRole('dialog', { name: '设置' })).not.toBeInTheDocument()
   })
 
   // The remedy has to be one the deployment can actually perform. A panic in an
@@ -154,5 +160,41 @@ describe('settings', () => {
 
     expect(dialog).toHaveTextContent('同步出错，请重启网关后重试')
     expect(dialog).not.toHaveTextContent('error')
+  })
+
+  it('shows on a row only the buttons that were chosen', async () => {
+    render(<App />)
+    const row = (await screen.findByText('First mail')).closest<HTMLElement>('[role=listitem]')!
+    const shown = () => hoverButtons.filter(name => within(row).queryByRole('button', { name }))
+    expect(shown()).toEqual(hoverButtons)
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const choices = within(await screen.findByRole('group', { name: '鼠标停在邮件上时显示的按钮' }))
+    fireEvent.click(choices.getByRole('button', { name: '收藏' }))
+    fireEvent.click(choices.getByRole('button', { name: '归档' }))
+    expect(loadPreferences().rowActions).toEqual(['read', 'trash'])
+    expect(shown()).toEqual(['标为未读', '移到废纸篓'])
+    fireEvent.click(choices.getByRole('button', { name: '归档' }))
+    expect(loadPreferences().rowActions).toEqual(['read', 'archive', 'trash'])
+    for (const name of ['已读 / 未读', '归档', '移到废纸篓']) fireEvent.click(choices.getByRole('button', { name }))
+    expect(shown()).toEqual([])
+  })
+
+  it('saves the diagnostics report, and says what to do about an old server', async () => {
+    const saved: string[] = []
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:report', revokeObjectURL: () => undefined }))
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { saved.push(this.download) })
+    let old = false
+    const others = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => String(input) !== '/api/v1/diagnostics' ? others(input, init)
+      : old ? json({ error: { code: 'not_found', message: 'not found' } }, 404) : new Response('NexusMail diagnostics report')))
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }))
+    fireEvent.click(await screen.findByRole('button', { name: '下载' }))
+    await waitFor(() => expect(saved).toHaveLength(1))
+    expect(saved[0]).toMatch(/^nexusmail-diagnostics-\d{8}-\d{4}\.txt$/)
+    old = true
+    fireEvent.click(await screen.findByRole('button', { name: '下载' }))
+    expect(await screen.findByText('服务器的版本还没有这个功能，请先更新。')).toBeInTheDocument()
+    click.mockRestore()
   })
 })

@@ -24,13 +24,23 @@ public struct OutgoingMailDTO: Codable, Sendable, Hashable {
     /// A reply to a meeting invitation: the iCalendar REPLY sent as text/calendar beside the text. Nil (left out of
     /// the JSON) for any other mail.
     public let calendarReply: String?
+    /// Makes the mail a read receipt, `text` its words. Nil (left out of the JSON) for any other mail.
+    public let receipt: OutgoingReceiptDTO?
+    /// Where answers go when that is not the sender's address: one bare address. Nil (left out of the JSON) for the usual case.
+    public let replyTo: String?
+    /// Marks the mail as one that should not wait. Nil (left out of the JSON) for the usual case.
+    public let important: Bool?
 
     public init(
         messageId: String, to: String, cc: String = "", bcc: String = "",
         subject: String = "", text: String = "", html: String = "", inReplyTo: String = "", references: [String] = [],
         attachments: [OutgoingAttachmentDTO] = [], fromName: String = "", fromAddress: String = "",
-        envelopeFrom: String = "", calendarReply: String? = nil
+        envelopeFrom: String = "", calendarReply: String? = nil, receipt: OutgoingReceiptDTO? = nil,
+        replyTo: String? = nil, important: Bool = false
     ) {
+        self.replyTo = replyTo.flatMap { $0.isEmpty ? nil : $0 }
+        self.important = important ? true : nil
+        self.receipt = receipt
         self.calendarReply = calendarReply
         self.fromName = fromName
         self.fromAddress = fromAddress
@@ -45,6 +55,19 @@ public struct OutgoingMailDTO: Codable, Sendable, Hashable {
         self.inReplyTo = inReplyTo
         self.references = references
         self.attachments = attachments
+    }
+}
+
+/// What a read receipt says of the mail that was read, for the program that gets it. With it the bridge takes no HTML, files, references or
+/// In-Reply-To: a receipt is no answer.
+public struct OutgoingReceiptDTO: Codable, Sendable, Hashable {
+    /// The person's address the mail was sent to.
+    public let finalRecipient: String
+    /// The mail's Message-ID, brackets included, or empty.
+    public let originalMessageId: String
+
+    public init(finalRecipient: String, originalMessageId: String) {
+        self.finalRecipient = finalRecipient; self.originalMessageId = originalMessageId
     }
 }
 
@@ -106,13 +129,21 @@ public struct MailSubmissionResult: Sendable, Hashable, Codable {
     public let retryAfterSeconds: Int?
     /// `gmail-api` when the message went, or was tried, through the Gmail API instead of SMTP; empty for SMTP.
     public let via: String
+    /// The place, from 1, of the recipient the server refused, counted over `to`, `cc` and `bcc`; 0 when it is not about one.
+    public let recipient: Int
+
+    /// How the person's own copy came to the Sent mailbox, or did not, when that took more than one plain try: the ends of the tries, such
+    /// as `refused-no,ok`. Tokens of the bridge's own, for the diagnostics.
+    public let filing: String
 
     public static let viaGmailAPI = "gmail-api"
 
     public init(
         outcome: MailSubmissionOutcome, messageId: String, sentArchiveFailed: Bool = false,
-        stage: String = "", smtpCode: Int = 0, retryAfterSeconds: Int? = nil, via: String = ""
+        stage: String = "", smtpCode: Int = 0, retryAfterSeconds: Int? = nil, via: String = "", recipient: Int = 0, filing: String = ""
     ) {
+        self.filing = filing
+        self.recipient = recipient
         self.retryAfterSeconds = retryAfterSeconds
         self.outcome = outcome
         self.messageId = messageId
@@ -123,7 +154,7 @@ public struct MailSubmissionResult: Sendable, Hashable, Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case outcome, messageId, sentArchiveFailed, stage, smtpCode, retryAfterSeconds, via
+        case outcome, messageId, sentArchiveFailed, stage, smtpCode, retryAfterSeconds, via, recipient, filing
     }
 
     public init(from decoder: any Decoder) throws {
@@ -135,11 +166,28 @@ public struct MailSubmissionResult: Sendable, Hashable, Codable {
         smtpCode = try container.decode(Int.self, forKey: .smtpCode)
         retryAfterSeconds = try container.decodeIfPresent(Int.self, forKey: .retryAfterSeconds)
         via = try container.decodeIfPresent(String.self, forKey: .via) ?? ""
+        recipient = try container.decodeIfPresent(Int.self, forKey: .recipient) ?? 0
+        filing = try container.decodeIfPresent(String.self, forKey: .filing) ?? ""
     }
 }
 
 public protocol MailSubmissionTransport: Sendable {
     func submit(config: MailSubmissionConfig, message: OutgoingMailDTO) async throws -> MailSubmissionResult
+    /// Puts the person's own copy of a message that was sent, and could not be filed then, in the Sent mailbox, unless it is there. It
+    /// sends nothing.
+    func file(imap: MailAccountConfig, message: OutgoingMailDTO, sentAtMs: Int64) async throws -> MailFilingResult
+}
+
+/// Whether the copy is in the Sent mailbox now, and how it came there or did not (`MailSubmissionResult.filing`).
+public struct MailFilingResult: Sendable, Hashable, Codable {
+    public let filed: Bool
+    public let filing: String
+
+    public init(filed: Bool, filing: String = "") { self.filed = filed; self.filing = filing }
+}
+
+public extension MailSubmissionTransport {
+    func file(imap: MailAccountConfig, message: OutgoingMailDTO, sentAtMs: Int64) async throws -> MailFilingResult { MailFilingResult(filed: false) }
 }
 
 /// Runs SMTP and optional Sent APPEND entirely inside the local Go bridge.
@@ -182,6 +230,27 @@ public struct GoMailSubmissionTransport: MailSubmissionTransport {
         // Do not check cancellation here: SMTP may already have accepted the
         // message, or the connection may have died after DATA was transmitted.
         return try Self.decodeResult(reply.value, error: reply.error, messageId: message.messageId)
+    }
+
+    public func file(imap: MailAccountConfig, message: OutgoingMailDTO, sentAtMs: Int64) async throws -> MailFilingResult {
+        try Task.checkCancellation()
+        guard let json = String(data: try JSONEncoder().encode(message), encoding: .utf8), let handle = MobilebridgeNewCancelHandle() else {
+            throw PlatformError(code: .unknown, message: "Could not prepare the copy")
+        }
+        let arguments = SubmissionArguments(smtp: MobilebridgeConnectConfig(), imap: try Self.bridgeConfig(imap), handle: handle)
+        let reply = await withTaskCancellationHandler {
+            await Task.detached(priority: .utility) {
+                var error: NSError?
+                let value = MobilebridgeFileSent(arguments.imap, imap.secret, json, sentAtMs, arguments.handle, &error)
+                return SubmissionBridgeReply(value: value, error: error)
+            }.value
+        } onCancel: {
+            arguments.handle.cancel()
+        }
+        guard reply.error == nil, let value = reply.value else {
+            throw PlatformError(code: .invalidRequest, message: "Invalid outgoing message or mail account")
+        }
+        return try JSONDecoder().decode(MailFilingResult.self, from: Data(value.utf8))
     }
 
     /// Once the bridge was invoked, a missing or unreadable response cannot

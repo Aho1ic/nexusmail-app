@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Plus, Sparkles, Inbox, Globe, Shield, ScrollText, Layers, Link2 } from 'lucide-react'
-import { api } from '../../lib/api'
+import { APIError, api } from '../../lib/api'
 import { messageOf } from '../../lib/format'
 import { useFlipChrome } from '../flip/FlipWorkspace'
 import { ConnectionNotice } from '../shared'
@@ -75,8 +75,13 @@ export default function GatewayWorkspace() {
   const activeMailboxID = activeMailbox?.mailbox.id
   const countdown = useCountdown(activeMailbox?.mailbox?.expires_at)
 
+  // Mail opened from the log may be in another mailbox. The switch closes the message on screen, so the one to open is
+  // handed over it.
+  const openAfterSwitch = useRef<TempMessage | null>(null)
+
   useEffect(() => {
-    setSelectedMessage(null)
+    setSelectedMessage(openAfterSwitch.current)
+    openAfterSwitch.current = null
     // The previous mailbox's mail must not stand in for this one's while it loads,
     // or under this one's error if the load fails.
     setMessages([])
@@ -398,6 +403,30 @@ export default function GatewayWorkspace() {
       }
     }
   }, [])
+
+  function showPolicyLog(policy: MailPolicy) {
+    setLogModule('policy')
+    setLogQuery(policy.name)
+    setDebouncedLogQuery(policy.name.trim())
+    setActiveTab('logs')
+  }
+
+  async function openLoggedMessage(id: number) {
+    let message: TempMessage
+    try {
+      message = await api.gatewayMessage(id)
+    } catch (err) {
+      announce(err instanceof APIError && err.status === 404 ? '这封邮件已经不在了，可能被删除，也可能随临时邮箱一起到期清理' : `邮件打开失败：${messageOf(err)}`)
+      return
+    }
+    setActiveTab('mailboxes')
+    if (message.mailbox_id !== activeMailboxID && mailboxes.some(m => m.mailbox.id === message.mailbox_id)) {
+      openAfterSwitch.current = message
+      setSelectedMailboxID(message.mailbox_id)
+    }
+    void handleSelectMessage(message)
+  }
+
   return (
     <div className="flex h-full w-full overflow-hidden text-ink">
       {/* Outer Shell matching host design language */}
@@ -656,6 +685,7 @@ export default function GatewayWorkspace() {
               onTestPolicy={async (pID, mID) => {
                 return api.testGatewayPolicy(pID, mID)
               }}
+              onShowLog={showPolicyLog}
               onNotice={announce}
             />
           </div>
@@ -685,6 +715,7 @@ export default function GatewayWorkspace() {
               onModuleChange={setLogModule}
               onQueryChange={setLogQuery}
               onRefresh={loadLogs}
+              onOpenMessage={id => void openLoggedMessage(id)}
             />
           </div>
         )}

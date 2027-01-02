@@ -132,7 +132,7 @@ type CancelHandle struct {
 
 // NewCancelHandle creates a cancellation token for one operation.
 func NewCancelHandle() *CancelHandle {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), dialTraceKey{}, &dialTrace{}))
 	return &CancelHandle{ctx: ctx, cancel: cancel}
 }
 
@@ -185,6 +185,8 @@ type Session struct {
 	// opened is what the last SELECT on the command connection said; zero when
 	// none succeeded.
 	opened openedMailbox
+	// takesCopies are the mailboxes AppendMessage has seen in the server's list: asked for once, not with every mail.
+	takesCopies map[string]bool
 }
 
 // openedMailbox is the mailbox the command connection has open. Each bridge call
@@ -283,9 +285,12 @@ type MessageInfo struct {
 	Subject   string `json:"subject"`
 	From      string `json:"from"`
 	DateMs    int64  `json:"dateMs"`
-	SizeBytes int64  `json:"sizeBytes"`
-	IsRead    bool   `json:"isRead"`
-	IsStarred bool   `json:"isStarred"`
+	// ArrivedMs is when the message came, where DateMs says when it was written (fillFromHeader). Absent over IMAP: there
+	// DateMs is the server's own time of arrival.
+	ArrivedMs int64 `json:"arrivedMs,omitempty"`
+	SizeBytes int64 `json:"sizeBytes"`
+	IsRead    bool  `json:"isRead"`
+	IsStarred bool  `json:"isStarred"`
 	// HasAttachments is a guess from the top-level Content-Type (multipart/mixed). The parsed body is the exact
 	// answer; the client replaces this guess with it once the body is fetched.
 	HasAttachments bool `json:"hasAttachments"`
@@ -300,17 +305,34 @@ type MessageInfo struct {
 	// (mail.Header.Category). Always written, even when empty, so the app can tell primary from a MailCore that
 	// predates categories.
 	Category string `json:"category"`
+	// AsksReceipt is whom the message asks to tell once it was read (mail.Header.AsksReceipt); null when its header was not
+	// read.
+	AsksReceipt []string `json:"asksReceipt"`
+	// Report is "receipt" or "delivery" when the header says that the message is a read receipt or a bounce, and "" for a
+	// letter (mail.Header.Report). Always written, as Category.
+	Report string `json:"report"`
+	// IsReceiptSent is the $MDNSent keyword (RFC 3503): somebody has answered the request already, in whatever program.
+	IsReceiptSent bool `json:"isReceiptSent,omitempty"`
+	// IsCopied says that the person put the mail here from another mailbox of theirs (mail.Header.Copied).
+	IsCopied bool `json:"isCopied,omitempty"`
 	// InReplyTo is the first In-Reply-To message ID, angle brackets included, as MessageID.
 	InReplyTo string `json:"inReplyTo,omitempty"`
+	// ReplyTo is where an answer goes: the addresses of Reply-To, lower case, without names. Absent when there is no such line, and when
+	// it only says the sender's own address again.
+	ReplyTo []string `json:"replyTo,omitempty"`
 	// To and Cc are the recipients' addresses, lower case, without names: enough to tell mail addressed to the
 	// reader from mail they were copied on.
 	To []string `json:"to,omitempty"`
 	Cc []string `json:"cc,omitempty"`
+	// Unavailable marks a message the mailbox has and the server does not hand over (fetchHeaderRows): the UID is then
+	// all there is. Listed all the same, since a UID that is missing says the message is gone.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 // ParsedMessage is the MIME parse result for one message. Address headers are
 // rendered strings because the client only displays them; the raw address
-// objects stay on the Go side.
+// objects stay on the Go side. Bcc is empty but in the person's own copy of mail
+// they sent (Submit).
 type ParsedMessage struct {
 	// UID is the mailbox UID the body was fetched from. It is not part of the
 	// MIME document, so ParseMIMEJSON leaves it zero; the native detail view
@@ -321,6 +343,7 @@ type ParsedMessage struct {
 	ReplyTo        string
 	To             string
 	Cc             string
+	Bcc            string
 	MessageID      string
 	InReplyTo      string
 	ReferencesJSON string
@@ -351,6 +374,15 @@ type ParsedMessage struct {
 	// SignInLink is the message's one https sign-in or verification link (mail.DetectSignInLink), empty when it
 	// has none or more than one.
 	SignInLink string
+	// PasswordLink is the message's one https link that sets a new password (mail.DetectPasswordLink), empty when it has none or more
+	// than one. It is among MaskLinksJSON all the same.
+	PasswordLink string
+	// MaskCodesJSON is the JSON array of the codes the message holds beside OTPCode, in the history it quotes
+	// (mail.CodesToHide), and MaskLinksJSON that of the links that confirm ending something or sign in, which SignInLink
+	// leaves out (mail.LinksToHide). They are for keeping both out of text that leaves the device, and nothing may offer them. Empty
+	// when there are none.
+	MaskCodesJSON string
+	MaskLinksJSON string
 	// PhishingJSON is the JSON array of mail.PhishingSignal for the first From address and the HTML body
 	// (mail.DetectPhishing), empty when there is none. A fetch from the server adds the receiving provider's failed
 	// DMARC check (applySenderAuth).
@@ -364,6 +396,16 @@ type ParsedMessage struct {
 	// SecurityJSON is the mail.MessageSecurity of the message: its S/MIME signature and whether it is encrypted.
 	// Always present, "{}" for an ordinary message, so the app can tell one from a body cached before this was read.
 	SecurityJSON string
+	// ReceiptRequestJSON is the mail.ReceiptRequest of the message: whom it asks to tell once it was read. Always present, with
+	// nobody in it when it does not, so the app can tell that from a body cached before this was read.
+	ReceiptRequestJSON string
+	// ReportJSON is the mail.Report of the message: what a read receipt or a bounce says. Always present, "{}" for a letter.
+	ReportJSON string
+	// Important is whether the sender marked the message as one that should not wait (mail.IsImportant).
+	Important bool
+	// WaysJSON is the JSON array of mail.Way: the journeys, stays and parcels the message speaks of. Always present, "[]" for a letter, so
+	// the app can tell one from a body cached before this was read.
+	WaysJSON string
 }
 
 // AttachmentInfo mirrors mail.AttachmentHeader. ListAttachmentsJSON returns a
@@ -550,8 +592,10 @@ func dialAttempts(ctx context.Context, cfg ConnectConfig, password string, handl
 func connectIMAP(
 	ctx context.Context, cfg ConnectConfig, password string, options *imapclient.Options, address string, stall time.Duration, report *outlookLogin,
 ) (*imapclient.Client, *stallGuard, net.Conn, error) {
+	trace := traceOf(ctx)
+	trace.begin(cfg.Host, cfg.Port)
 	if cfg.TLSMode == "starttls" {
-		conn, err := mailDial(ctx, address, tcpConnectTimeout)
+		conn, err := trace.dial(ctx, address, tcpConnectTimeout)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -560,12 +604,17 @@ func connectIMAP(
 		// which takes no context; the guard is what lets the dial's deadline and
 		// the caller's handle reach them.
 		guard.watch(ctx)
+		started := time.Now()
 		client, err := imapclient.NewStartTLS(guard, options)
+		trace.note("secure", time.Since(started), err)
 		if err != nil {
 			_ = conn.Close()
 			return nil, nil, conn, err
 		}
-		if err := authenticate(client, cfg, password, report); err != nil {
+		started = time.Now()
+		err = authenticate(client, cfg, password, report)
+		trace.note("login", time.Since(started), err)
+		if err != nil {
 			_ = client.Close()
 			return nil, nil, nil, err
 		}
@@ -577,19 +626,25 @@ func connectIMAP(
 		guard.setWindow(stall)
 		return client, guard, conn, nil
 	}
-	conn, err := mailDial(ctx, address, tcpConnectTimeout)
+	conn, err := trace.dial(ctx, address, tcpConnectTimeout)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	guard := newStallGuard(conn, min(stall, handshakeStall))
 	secure := tlsClient(guard, options.TLSConfig)
-	if err := secure.HandshakeContext(ctx); err != nil {
+	started := time.Now()
+	err = secure.HandshakeContext(ctx)
+	trace.note("secure", time.Since(started), err)
+	if err != nil {
 		_ = conn.Close()
 		return nil, nil, conn, err
 	}
 	guard.watch(ctx)
 	client := imapclient.New(secure, options)
-	if err := authenticate(client, cfg, password, report); err != nil {
+	started = time.Now()
+	err = authenticate(client, cfg, password, report)
+	trace.note("login", time.Since(started), err)
+	if err != nil {
 		_ = client.Close()
 		return nil, nil, nil, err
 	}
@@ -821,7 +876,7 @@ func (s *Session) ListMessagesJSON(mailbox string, limit int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.fetchHeadersJSON(mailbox, uids)
+	return s.fetchHeadersJSON(mailbox, uids, false)
 }
 
 // ListMessagesBeforeJSON returns up to limit headers whose UIDs are below beforeUID: the next page back from the
@@ -838,7 +893,7 @@ func (s *Session) ListMessagesBeforeJSON(mailbox string, uidValidity int64, befo
 	if err != nil {
 		return "", err
 	}
-	return s.fetchHeadersJSON(mailbox, uids)
+	return s.fetchHeadersJSON(mailbox, uids, false)
 }
 
 func (s *Session) uidsBefore(mailbox string, uidValidity int64, before goimap.UID, limit int) ([]goimap.UID, error) {
@@ -877,7 +932,8 @@ func (s *Session) uidsBefore(mailbox string, uidValidity int64, before goimap.UI
 // FetchHeadersJSON returns exactly the headers for the given UIDs, in the order
 // the server reports them. A UID that is not in the mailbox — expunged between
 // the search and the fetch, or never present — is absent from the result rather
-// than invented, so a caller can tell "gone" from "empty header".
+// than invented, so a caller can tell "gone" from "empty header"; one the server
+// has and refuses to hand over is there with Unavailable set.
 func (s *Session) FetchHeadersJSON(mailbox string, uidsJSON string) (string, error) {
 	uids, err := decodeUIDs(uidsJSON)
 	if err != nil {
@@ -886,7 +942,7 @@ func (s *Session) FetchHeadersJSON(mailbox string, uidsJSON string) (string, err
 	if len(uids) == 0 {
 		return "[]", nil
 	}
-	return s.fetchHeadersJSON(mailbox, uids)
+	return s.fetchHeadersJSON(mailbox, uids, true)
 }
 
 func decodeUIDs(uidsJSON string) ([]goimap.UID, error) {
@@ -961,8 +1017,8 @@ func (s *Session) newestUIDs(mailbox string, limit uint32) ([]goimap.UID, error)
 
 // fetchHeadersJSON runs the one and only header fetch. Both public entry points
 // funnel through it so the envelope-to-JSON mapping, including the Message-ID
-// the DTO used to leave empty, exists once.
-func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID) (string, error) {
+// the DTO used to leave empty, exists once. byNumber is fetchHeaderRows's.
+func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID, byNumber bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.usable(); err != nil {
@@ -974,50 +1030,14 @@ func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID) (string, e
 	if len(uids) == 0 {
 		return "[]", nil
 	}
-	// Armed on the socket: the deadline, the session's Close and nothing else
-	// can interrupt a command that imapclient is waiting on.
-	ctx, cancel := s.operationContext(nil)
-	defer cancel()
-
 	if !s.hasOpen(mailbox, uids) {
-		if _, err := s.selectMailbox(ctx, mailbox); err != nil {
+		if err := s.openForHeaders(mailbox); err != nil {
 			return "", err
 		}
 	}
-	// The whole header stands in for ENVELOPE and also carries Content-Type
-	// for the attachment hint; see mail.Header for why neither ENVELOPE nor
-	// HEADER.FIELDS works against QQ.
-	headerSection := &goimap.FetchItemBodySection{Specifier: goimap.PartSpecifierHeader, Peek: true}
-	items, err := s.client.Fetch(goimap.UIDSetNum(uids...), &goimap.FetchOptions{
-		UID:          true,
-		RFC822Size:   true,
-		InternalDate: true,
-		Flags:        true,
-		BodySection:  []*goimap.FetchItemBodySection{headerSection},
-	}).Collect()
+	messages, err := s.fetchHeaderRows(mailbox, uids, byNumber)
 	if err != nil {
-		return "", classify(err, ctx)
-	}
-	messages := make([]MessageInfo, 0, len(items))
-	for _, item := range items {
-		raw := item.FindBodySection(headerSection)
-		info := MessageInfo{UID: int64(item.UID), SizeBytes: item.RFC822Size, HasAttachments: attachmentHint(raw)}
-		for _, flag := range item.Flags {
-			if flag == goimap.FlagSeen {
-				info.IsRead = true
-			}
-			if flag == goimap.FlagFlagged {
-				info.IsStarred = true
-			}
-			if flag == goimap.FlagAnswered {
-				info.IsAnswered = true
-			}
-		}
-		fillFromHeader(&info, raw)
-		if !item.InternalDate.IsZero() {
-			info.DateMs = item.InternalDate.UnixMilli()
-		}
-		messages = append(messages, info)
+		return "", err
 	}
 	encoded, err := json.Marshal(messages)
 	if err != nil {
@@ -1026,9 +1046,19 @@ func (s *Session) fetchHeadersJSON(mailbox string, uids []goimap.UID) (string, e
 	return string(encoded), nil
 }
 
+func (s *Session) openForHeaders(mailbox string) error {
+	// Armed on the socket: the deadline, the session's Close and nothing else
+	// can interrupt a command that imapclient is waiting on.
+	ctx, cancel := s.operationContext(nil)
+	defer cancel()
+	_, err := s.selectMailbox(ctx, mailbox)
+	return err
+}
+
 // fillFromHeader sets the list fields a raw header block carries: subject, Message-ID, In-Reply-To, recipients, the
-// bulk and automatic-reply marks, the sender and the date (the Date header, else the last server's Received). IMAP's
-// header section and POP3's TOP n 0 both feed it.
+// bulk and automatic-reply marks, the request for a receipt and whether it is one, the sender, the date and the time of arrival. The last two are the Date header and the
+// last server's Received line, each in place of the other where that is missing. IMAP's header section and POP3's TOP n 0
+// both feed it.
 func fillFromHeader(info *MessageInfo, raw []byte) {
 	if raw == nil {
 		return
@@ -1045,11 +1075,18 @@ func fillFromHeader(info *MessageInfo, raw []byte) {
 	if len(header.InReplyTo) > 0 && header.InReplyTo[0] != "" {
 		info.InReplyTo = "<" + header.InReplyTo[0] + ">"
 	}
+	info.ReplyTo = lowerAddresses(header.ReplyTo)
+	if len(info.ReplyTo) == 1 && len(header.From) > 0 && strings.EqualFold(info.ReplyTo[0], header.From[0].Address) {
+		info.ReplyTo = nil
+	}
 	info.To = lowerAddresses(header.To)
 	info.Cc = lowerAddresses(header.CC)
 	info.IsBulk = header.Bulk
 	info.IsAutoReply = header.AutoReply
 	info.Category = header.Category
+	info.AsksReceipt = header.AsksReceipt
+	info.Report = header.Report
+	info.IsCopied = header.Copied
 	if len(header.From) > 0 {
 		// Rendered here rather than with net/mail's String, which would
 		// RFC 2047-encode a non-ASCII name; the JSON shape matches the
@@ -1061,10 +1098,15 @@ func fillFromHeader(info *MessageInfo, raw []byte) {
 			info.From = from.Address
 		}
 	}
-	if !header.Date.IsZero() {
-		info.DateMs = header.Date.UnixMilli()
-	} else if !header.Received.IsZero() {
-		info.DateMs = header.Received.UnixMilli()
+	written, arrived := header.Date, header.Received
+	if written.IsZero() {
+		written = arrived
+	}
+	if arrived.IsZero() {
+		arrived = written
+	}
+	if !written.IsZero() {
+		info.DateMs, info.ArrivedMs = written.UnixMilli(), arrived.UnixMilli()
 	}
 }
 
@@ -1125,7 +1167,7 @@ func (s *Session) FetchSmallReaderJSON(mailbox string, uid int64, uidvalidity in
 func (s *Session) fetchReaderJSON(mailbox string, uid int64, uidvalidity int64, atMost int64) (string, error) {
 	// The lock covers the IMAP exchange only: parsing works on the bytes already fetched.
 	s.mu.Lock()
-	raw, fetchedUID, err := s.fetchRawLocked(mailbox, uid, uidvalidity, atMost)
+	raw, fetchedUID, err := s.fetchRawLocked(mailbox, uid, uidvalidity, atMost, 0)
 	s.mu.Unlock()
 	if err != nil {
 		return "", err
@@ -1171,7 +1213,7 @@ func (s *Session) SaveAttachment(mailbox string, uid int64, uidvalidity int64, i
 		return "", newError(CodeInvalidArgument, "destination must be a clean absolute path")
 	}
 	s.mu.Lock()
-	raw, _, err := s.fetchRawLocked(mailbox, uid, uidvalidity, 0)
+	raw, _, err := s.fetchRawLocked(mailbox, uid, uidvalidity, 0, largestTransfer)
 	s.mu.Unlock()
 	if err != nil {
 		return "", err
@@ -1202,7 +1244,7 @@ func (s *Session) SaveRawMessage(mailbox string, uid int64, uidvalidity int64, d
 		return 0, newError(CodeInvalidArgument, "destination must be a clean absolute path")
 	}
 	s.mu.Lock()
-	raw, _, err := s.fetchRawLocked(mailbox, uid, uidvalidity, 0)
+	raw, _, err := s.fetchRawLocked(mailbox, uid, uidvalidity, 0, largestTransfer)
 	s.mu.Unlock()
 	if err != nil {
 		return 0, err
@@ -1255,7 +1297,7 @@ func attachmentInfos(headers []mail.AttachmentHeader) []AttachmentInfo {
 // fetchRawLocked returns one message's raw MIME bytes and its UID. With atMost
 // above zero no more than that is read, and a message that is not shorter fails
 // with CodeTooLarge. The caller holds s.mu.
-func (s *Session) fetchRawLocked(mailbox string, uid int64, uidvalidity int64, atMost int64) ([]byte, goimap.UID, error) {
+func (s *Session) fetchRawLocked(mailbox string, uid int64, uidvalidity int64, atMost int64, longer time.Duration) ([]byte, goimap.UID, error) {
 	if err := s.usable(); err != nil {
 		return nil, 0, err
 	}
@@ -1267,7 +1309,7 @@ func (s *Session) fetchRawLocked(mailbox string, uid int64, uidvalidity int64, a
 	}
 	// Armed on the socket: the deadline, the session's Close and nothing else
 	// can interrupt a command that imapclient is waiting on.
-	ctx, cancel := s.operationContext(nil)
+	ctx, cancel := s.operationContextFor(nil, longer)
 	defer cancel()
 
 	if !s.hasOpen(mailbox, []goimap.UID{goimap.UID(uid)}) {
@@ -1716,11 +1758,11 @@ func parseToJSON(raw []byte) (string, error) {
 		ReplyTo:        addressList(parsed.ReplyTo),
 		To:             addressList(parsed.To),
 		Cc:             addressList(parsed.CC),
+		Bcc:            addressList(parsed.BCC),
 		MessageID:      parsed.MessageID,
 		InReplyTo:      parsed.InReplyTo,
 		ReferencesJSON: string(referencesJSON),
 		Text:           parsed.Text,
-		HTML:           parsed.HTML,
 		Snippet:        parsed.Snippet,
 		CalendarICS:    parsed.Calendar,
 	}
@@ -1728,12 +1770,11 @@ func parseToJSON(raw []byte) (string, error) {
 		result.OTPCode = code
 		result.HasOTP = true
 	}
-	attachments, listErr := mail.ListAttachments(bytes.NewReader(content))
-	if listErr == nil {
-		result.AttachmentNo = len(attachments)
-		if data, encodeErr := json.Marshal(attachmentInfos(attachments)); encodeErr == nil {
-			result.AttachmentsJSON = string(data)
-		}
+	// An error names a part that could not be read past; the ones listed can be saved all the same.
+	attachments, _ := mail.ListAttachments(bytes.NewReader(content))
+	result.AttachmentNo = len(attachments)
+	if data, encodeErr := json.Marshal(attachmentInfos(attachments)); encodeErr == nil {
+		result.AttachmentsJSON = string(data)
 	}
 	if security.Encrypted == "" && mail.EncryptedWithPGP(parsed.Text, attachments) {
 		security.Encrypted = mail.EncryptedPGP
@@ -1741,8 +1782,22 @@ func parseToJSON(raw []byte) (string, error) {
 	if data, encodeErr := json.Marshal(security); encodeErr == nil {
 		result.SecurityJSON = string(data)
 	}
-	result.RemoteImagesHTML = mail.ReaderHTML(parsed.HTML, true)
+	// The page the reader shows. All that is looked for in a message, its codes, links and warnings, is looked for in the one the cleaner
+	// made; a tracker's address is dropped from this one for good.
+	page := mail.FoldEarlier(mail.DropTrackers(parsed.HTML), parsed.Subject)
+	result.HTML, result.RemoteImagesHTML = page, mail.ReaderHTML(page, true)
 	result.SignInLink = mail.DetectSignInLink(parsed.Subject, parsed.Text, parsed.HTML)
+	result.PasswordLink = mail.DetectPasswordLink(parsed.Subject, parsed.Text, parsed.HTML)
+	if codes := mail.CodesToHide(parsed.Subject, parsed.Text, parsed.HTML, result.OTPCode); len(codes) > 0 {
+		if data, encodeErr := json.Marshal(codes); encodeErr == nil {
+			result.MaskCodesJSON = string(data)
+		}
+	}
+	if links := mail.LinksToHide(parsed.Subject, parsed.Text, parsed.HTML); len(links) > 0 {
+		if data, encodeErr := json.Marshal(links); encodeErr == nil {
+			result.MaskLinksJSON = string(data)
+		}
+	}
 	if len(parsed.From) > 0 && parsed.From[0] != nil {
 		if signals := mail.DetectPhishing(parsed.From[0].Name, parsed.From[0].Address, parsed.HTML); len(signals) > 0 {
 			if data, encodeErr := json.Marshal(signals); encodeErr == nil {
@@ -1753,6 +1808,14 @@ func parseToJSON(raw []byte) (string, error) {
 	unsubscribe := mail.UnsubscribeFromMessage(raw)
 	result.UnsubscribeHTTPS, result.UnsubscribeMailto, result.UnsubscribeOneClick, result.UnsubscribeListID =
 		unsubscribe.HTTPS, unsubscribe.Mailto, unsubscribe.OneClick, unsubscribe.ListID
+	if data, encodeErr := json.Marshal(mail.ReceiptRequestFromMessage(raw)); encodeErr == nil {
+		result.ReceiptRequestJSON = string(data)
+	}
+	result.Important = mail.IsImportant(raw)
+	result.WaysJSON = waysJSON(parsed.Subject, parsed.From, parsed.Text, parsed.HTML, messageDate(raw), parsed.Marked)
+	if data, encodeErr := json.Marshal(mail.ReportFromMessage(content, parsed.Text)); encodeErr == nil {
+		result.ReportJSON = string(data)
+	}
 	if images, imageErr := mail.ReaderInlineImages(bytes.NewReader(content)); imageErr == nil {
 		if data, encodeErr := json.Marshal(images); encodeErr == nil {
 			result.InlineImagesJSON = string(data)
@@ -1796,6 +1859,111 @@ func DetectOTPIn(subject, text, html string) string {
 	return ""
 }
 
+// SignInLinkIn finds the link that confirms an address or signs in, in a message the parser did not read: the temporary mailboxes' comes
+// from the gateway in pieces. from is the sender as the header has it. An empty string means there is none, or that the message pretends to
+// be somebody else's: its link is not to be offered.
+func SignInLinkIn(from, subject, text, html string) string {
+	if pretends(from, html) {
+		return ""
+	}
+	return mail.DetectSignInLink(subject, text, html)
+}
+
+// PasswordLinkIn is SignInLinkIn for the link that sets a new password (mail.DetectPasswordLink).
+func PasswordLinkIn(from, subject, text, html string) string {
+	if pretends(from, html) {
+		return ""
+	}
+	return mail.DetectPasswordLink(subject, text, html)
+}
+
+// SenderPhishingJSON is what the sender alone gives away (mail.DetectPhishing without a body), as ParsedMessage.PhishingJSON: the list has
+// it before the message has been fetched. from is the sender as the list shows it. Empty when there is nothing.
+func SenderPhishingJSON(from string) string {
+	name, address := senderParts(from)
+	signals := mail.DetectPhishing(name, address, "")
+	if len(signals) == 0 {
+		return ""
+	}
+	encoded, err := json.Marshal(signals)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func pretends(from, html string) bool {
+	name, address := senderParts(from)
+	return slices.ContainsFunc(mail.DetectPhishing(name, address, html), func(signal mail.PhishingSignal) bool {
+		return signal.Level == mail.PhishingLevelDanger
+	})
+}
+
+// senderParts takes a sender apart into the name and the address.
+func senderParts(from string) (string, string) {
+	name, address := "", strings.TrimSpace(from)
+	if sender, err := netmail.ParseAddress(from); err == nil {
+		name, address = sender.Name, sender.Address
+	} else if at := strings.LastIndexByte(from, '<'); at >= 0 {
+		// An address in the name without quotes is no valid header, and the usual way to pretend.
+		name, address = strings.Trim(strings.TrimSpace(from[:at]), `"`), strings.TrimSuffix(strings.TrimSpace(from[at+1:]), ">")
+	}
+	return name, address
+}
+
+// DetectWaysIn reads a message that was cached before its journeys and parcels were looked for, as a JSON array of mail.Way. from is the
+// sender as the header has it, and receivedMs when the message came: its Date header is not kept.
+func DetectWaysIn(subject, from, text, html string, receivedMs int64) string {
+	sender, _ := netmail.ParseAddressList(from)
+	return waysJSON(subject, sender, text, html, time.UnixMilli(receivedMs).In(deviceZone()), nil)
+}
+
+// deviceOffset is how far the device's clock is from UTC. Go does not know it on iOS, where its local zone is UTC.
+var deviceOffset atomic.Int64
+
+// SetDeviceOffset tells the device's own distance from UTC, in seconds: "arriving tomorrow" is read from the reader's day where the mail
+// does not say in which zone it was written.
+func SetDeviceOffset(seconds int) {
+	if seconds >= -18*3600 && seconds <= 18*3600 {
+		deviceOffset.Store(int64(seconds))
+	}
+}
+
+func deviceZone() *time.Location { return time.FixedZone("", int(deviceOffset.Load())) }
+
+func waysJSON(subject string, from []*netmail.Address, text, html string, sent time.Time, marked []map[string]any) string {
+	address := ""
+	if len(from) > 0 && from[0] != nil {
+		address = from[0].Address
+	}
+	ways := mail.DetectWays(subject, address, text, html, sent, marked)
+	if len(ways) == 0 {
+		return "[]"
+	}
+	encoded, err := json.Marshal(ways)
+	if err != nil {
+		return "[]"
+	}
+	return string(encoded)
+}
+
+// messageDate is the Date header, in the zone it was written in, or in the device's where that is UTC, which most senders' machines write
+// wherever they stand; zero without one.
+func messageDate(raw []byte) time.Time {
+	message, err := netmail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return time.Time{}
+	}
+	date, err := message.Header.Date()
+	if err != nil {
+		return time.Time{}
+	}
+	if _, offset := date.Zone(); offset == 0 {
+		return date.In(deviceZone())
+	}
+	return date
+}
+
 // OTPScanText is the text the Apple OTP pipeline extracts from: its extractor
 // reads plain text only, and an HTML-only message's raw markup or glued
 // fallback text yields no code or the wrong one.
@@ -1829,6 +1997,11 @@ func (s *Session) usable() error {
 // from the command timeout, so a server that never answers cannot hold it
 // longer; and from the handle when the method takes one.
 func (s *Session) operationContext(handle *CancelHandle) (context.Context, context.CancelFunc) {
+	return s.operationContextFor(handle, 0)
+}
+
+// operationContextFor is operationContext for a command that may take so much longer than others.
+func (s *Session) operationContextFor(handle *CancelHandle, longer time.Duration) (context.Context, context.CancelFunc) {
 	base := s.lifetime
 	if base == nil {
 		base = context.Background()
@@ -1837,7 +2010,7 @@ func (s *Session) operationContext(handle *CancelHandle) (context.Context, conte
 	if timeout <= 0 {
 		timeout = commandTimeout
 	}
-	ctx, cancel := context.WithTimeout(base, timeout)
+	ctx, cancel := context.WithTimeout(base, timeout+longer)
 	stopHandle := func() bool { return false }
 	if handle != nil {
 		stopHandle = context.AfterFunc(handle.ctx, cancel)

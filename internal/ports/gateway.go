@@ -83,9 +83,11 @@ type TempIngestResult struct {
 // TempMessageFilter specifies query parameters for temp message listings.
 type TempMessageFilter struct {
 	MailboxID *int64
-	Query     string
-	Cursor    string
-	Limit     int
+	// MailboxIDs are the mailboxes the list may have at all, nil for every one. MailboxID narrows within it.
+	MailboxIDs []int64
+	Query      string
+	Cursor     string
+	Limit      int
 }
 
 // TempMessagePage represents a page of temp messages with cursor.
@@ -134,6 +136,21 @@ type MailPolicyRepo interface {
 	UpdateMailPolicy(context.Context, *domain.MailPolicy, int) error
 	ReorderMailPolicies(context.Context, []int64) error
 	DeleteMailPolicy(context.Context, int64) error
+}
+
+// PolicyRetryRepo keeps the actions of policies that are to be tried again.
+type PolicyRetryRepo interface {
+	// AddPolicyRetry keeps one, unless limit are waiting already: it reports whether it did. One that is there for the same
+	// action of the same message stays as it is.
+	AddPolicyRetry(ctx context.Context, retry domain.PolicyRetry, limit int) (bool, error)
+	// DuePolicyRetries lists what is due at now, the longest waiting first.
+	DuePolicyRetries(ctx context.Context, now int64, limit int) ([]domain.PolicyRetry, error)
+	// InterruptedPolicyRetries lists those a try of which never ended.
+	InterruptedPolicyRetries(context.Context) ([]domain.PolicyRetry, error)
+	// StartPolicyRetry marks a try as begun; EndPolicyRetry as over, with when the next one is due.
+	StartPolicyRetry(ctx context.Context, id, at int64) error
+	EndPolicyRetry(ctx context.Context, id int64, attempts int, nextAt int64) error
+	DeletePolicyRetry(context.Context, int64) error
 }
 
 // PublicShareRepo manages external share tokens for messages and mailboxes.

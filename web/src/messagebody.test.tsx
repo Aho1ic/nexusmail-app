@@ -46,7 +46,7 @@ describe('message body rendering', () => {
       const url = String(input)
       if (url === '/api/v1/accounts') return json({ items: [account] })
       if (url.includes('/mailboxes')) return json({ items: [] })
-      if (/^\/api\/v1\/messages\/\d+$/.test(url)) return json({ message: detail, attachments: [] })
+      if (/^\/api\/v1\/messages\/\d+(?:\?earlier=fold)?$/.test(url)) return json({ message: detail, attachments: [] })
       if (url.startsWith('/api/v1/messages')) return json({ items: [detail], unread_total: 1 })
       return json({})
     }))
@@ -91,6 +91,8 @@ describe('message body rendering', () => {
     expect(sandbox).not.toContain('allow-scripts')
     expect(sandbox).not.toContain('allow-same-origin')
     expect(sandbox).not.toContain('allow-top-navigation')
+    // The picture servers get no cookie of theirs along with a request from this frame.
+    expect(frame).toHaveAttribute('credentialless')
   })
 
   // overflow-wrap:anywhere also shrinks a cell's min-content width to one character,
@@ -181,7 +183,7 @@ describe('message body rendering', () => {
     expect(image?.getAttribute('alt')).toBe('prepare')
     expect(srcDoc).toContain('img[data-nexusmail-blocked]{visibility:hidden}')
 
-    fireEvent.click(screen.getByText(/点击临时加载/))
+    fireEvent.click(screen.getByRole('button', { name: '显示图片' }))
     const loaded = await waitFor(() => {
       const next = new DOMParser()
         .parseFromString((screen.getByTitle('邮件正文') as HTMLIFrameElement).getAttribute('srcdoc') ?? '', 'text/html')
@@ -190,6 +192,15 @@ describe('message body rendering', () => {
       return next
     })
     expect(loaded?.hasAttribute('data-nexusmail-blocked')).toBe(false)
+  })
+
+  // The server takes the address of a tracker out and leaves a mark. That is no picture to wait for.
+  it('asks nothing about a mail whose only picture was a tracker', async () => {
+    detail = message({ body_html: '<p>正文</p><img data-nexusmail-tracker="">' })
+    const frame = await openMessage()
+    expect(screen.queryByRole('button', { name: '显示图片' })).not.toBeInTheDocument()
+    expect(screen.getByText('拦下 1 个追踪像素')).toBeInTheDocument()
+    expect(frame.getAttribute('srcdoc')).toContain('img[data-nexusmail-tracker]{display:none}')
   })
 
   // Craft-style newsletters ship content art as CSS background-image, not <img>.
@@ -201,15 +212,14 @@ describe('message body rendering', () => {
     const frame = await openMessage()
     const srcDoc = frame.getAttribute('srcdoc') ?? ''
     expect(srcDoc).toContain('data-nexusmail-remote-style-bg')
-    expect(screen.getByText(/点击临时加载/)).toBeInTheDocument()
-    expect(screen.getByText(/本邮件包含已阻止的远程图片/)).toBeInTheDocument()
+    expect(screen.getByText('图片没有加载')).toBeInTheDocument()
     // Blocked art is marked so the stylesheet can paint an in-place hatch instead
     // of a silent grey box that reads like a layout bug.
     const blocked = new DOMParser().parseFromString(srcDoc, 'text/html')
       .querySelector('[data-nexusmail-remote-style-bg]')
     expect(blocked?.hasAttribute('data-nexusmail-blocked')).toBe(true)
 
-    fireEvent.click(screen.getByText(/点击临时加载/))
+    fireEvent.click(screen.getByRole('button', { name: '显示图片' }))
     const loaded = await waitFor(() => {
       const next = new DOMParser()
         .parseFromString((screen.getByTitle('邮件正文') as HTMLIFrameElement).getAttribute('srcdoc') ?? '', 'text/html')
@@ -239,20 +249,19 @@ describe('message body rendering', () => {
     expect(after).toBe(before)
   })
 
-  it('persists the global auto-load preference from the reading-pane banner', async () => {
-    const body = '<div data-nexusmail-remote-style-bg="https://resv2.craft.do/preview.png" style="padding-bottom:55%;width:100%"></div>'
-    detail = message({ body_html: body })
-    await openMessage()
-    expect(localStorage.getItem('nexusmail.preferences') ?? '').not.toContain('"autoLoadRemoteImages":true')
-
-    fireEvent.click(screen.getByRole('button', { name: '以后自动加载' }))
-
-    await waitFor(() => {
-      const stored = JSON.parse(localStorage.getItem('nexusmail.preferences') ?? '{}') as { autoLoadRemoteImages?: boolean }
-      expect(stored.autoLoadRemoteImages).toBe(true)
-    })
-    // The same click also loads the open message, so the banner disappears.
-    await waitFor(() => expect(screen.queryByRole('button', { name: /点击临时加载/ })).not.toBeInTheDocument())
+  // The size belongs to the frame: a document written anew would load again and lose its place.
+  it('makes the text larger without loading the mail again', async () => {
+    const frame = await openMessage()
+    const before = frame.getAttribute('srcdoc')
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '大一号' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '大一号' }))
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    expect(screen.getByTitle('邮件正文')).toBe(frame)
+    expect(frame.getAttribute('srcdoc')).toBe(before)
+    expect(frame.style.transform).toBe('scale(1.125)')
+    expect(parseFloat(frame.style.width)).toBeCloseTo(100 / 1.125)
+    expect(JSON.parse(localStorage.getItem('nexusmail.preferences')!)).toMatchObject({ textSize: 18 })
   })
 
   it('renders the sender name in the same face as the subject', async () => {

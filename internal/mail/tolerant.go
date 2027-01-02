@@ -3,6 +3,7 @@ package mail
 import (
 	"bufio"
 	"encoding/base64"
+	"errors"
 	"io"
 	"strings"
 
@@ -51,7 +52,22 @@ func (m *lenientMultipart) NextPart() (*message.Entity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newEntity(message.Header{Header: part.Header}, part)
+	return newEntity(message.Header{Header: part.Header}, unendedPart{part})
+}
+
+// unendedPart reads a part whose message ends inside it as a part that ends there. Programs leave out the closing
+// boundary, and copies are cut short on the way: what did arrive is all there is to show. A message this package cut
+// itself, at its size limit, is told apart by cappedReader.
+type unendedPart struct {
+	reader io.Reader
+}
+
+func (p unendedPart) Read(target []byte) (int, error) {
+	read, err := p.reader.Read(target)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		err = io.EOF
+	}
+	return read, err
 }
 
 func (m *lenientMultipart) Close() error { return nil }

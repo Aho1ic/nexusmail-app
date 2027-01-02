@@ -14,6 +14,8 @@ interface GatewayLogsProps {
   onModuleChange: (m: string) => void
   onQueryChange: (q: string) => void
   onRefresh: () => void
+  // Opens the temporary mail an entry is about.
+  onOpenMessage?: (id: number) => void
 }
 
 export function GatewayLogs({
@@ -26,6 +28,7 @@ export function GatewayLogs({
   onModuleChange,
   onQueryChange,
   onRefresh,
+  onOpenMessage,
 }: GatewayLogsProps) {
   const modules = [
     { id: '', label: '全部模块' },
@@ -156,7 +159,18 @@ export function GatewayLogs({
                     </span>
                   </td>
                   <td className="max-w-[150px] truncate p-3 text-black/60">{log.target}</td>
-                  <td className="p-3 text-black/80">{log.message}</td>
+                  <td className="p-3 text-black/80">
+                    {log.message}
+                    {onOpenMessage && log.ref_type === 'message' && log.ref_id != null && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenMessage(log.ref_id!)}
+                        className="ml-2 whitespace-nowrap font-sans font-semibold text-pine hover:underline"
+                      >
+                        查看邮件
+                      </button>
+                    )}
+                  </td>
                 </tr>
               )
             })}

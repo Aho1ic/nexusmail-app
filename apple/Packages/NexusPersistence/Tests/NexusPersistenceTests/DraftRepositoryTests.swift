@@ -332,6 +332,33 @@ struct DraftRepositoryTests {
         #expect(try otherRepo.fetchDraft(id: otherSending.id)?.revision == 1)
     }
 
+    /// What would go by itself waits for the person; another mailbox's mail, and a record that cannot be read, are left alone.
+    @Test func theOutboxOfOneAccountIsHeld() throws {
+        let fixture = try DraftFixture()
+        defer { fixture.db.close() }
+        for account in ["a", "b"] {
+            try fixture.db.executeStatement(
+                sql: "INSERT INTO mail_accounts(id, profile_id, provider, credential_ref) VALUES (?, ?, 'qq', 'r');", bindings: [account, fixture.profileId.rawValue]
+            )
+        }
+        func draft(_ account: String, _ state: OutboxState) throws -> DraftID {
+            let draft = DraftEntity(profileId: fixture.profileId, accountId: AccountID(rawValue: account), revision: 4, state: state)
+            try fixture.repo.saveDraft(draft)
+            return draft.id
+        }
+        let later = try draft("a", .scheduled(sendAtMs: 9_000)), saved = try draft("a", .draftSaved), odd = try draft("a", .queued)
+        let other = try draft("b", .scheduled(sendAtMs: 9_000))
+        try fixture.db.executeStatement(sql: "UPDATE drafts SET state = 'from a later version' WHERE id = ?;", bindings: [odd.rawValue])
+        let held = try fixture.repo.holdOutbox(accountId: AccountID(rawValue: "a"), nowMs: 5_000) { state in
+            if case .scheduled(let due) = state { "held \(due)" } else { nil }
+        }
+        #expect(held == [later])
+        let waiting = try #require(try fixture.repo.fetchDraft(id: later))
+        #expect(waiting.state == .failed(reason: "held 9000") && waiting.revision == 5 && waiting.updatedAtMs == 5_000)
+        #expect(try fixture.repo.fetchDraft(id: saved)?.state == .draftSaved)
+        #expect(try fixture.repo.fetchDraft(id: other)?.state == .scheduled(sendAtMs: 9_000))
+    }
+
     @Test(arguments: ["not json", "{}", "[1]", "null"])
     func corruptedReferencesFailClosed(json: String) throws {
         let fixture = try DraftFixture()

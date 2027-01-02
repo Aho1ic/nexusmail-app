@@ -25,6 +25,8 @@ type scriptedSession struct {
 	*imapmemserver.UserSession
 	user   *imapmemserver.User
 	script *script
+	// readOnly is whether the mailbox opened last was opened to read only.
+	readOnly bool
 }
 
 type script struct {
@@ -32,6 +34,7 @@ type script struct {
 	status    func(mailbox string) error
 	fetch     func(uids goimap.UIDSet, options *goimap.FetchOptions) error
 	search    func(criteria *goimap.SearchCriteria) error
+	appending func(mailbox string, readOnly bool) error
 	// noCopyUID keeps back where a copied message landed.
 	noCopyUID bool
 }
@@ -58,7 +61,17 @@ func (s *scriptedSession) Select(name string, options *goimap.SelectOptions) (*g
 			return nil, err
 		}
 	}
+	s.readOnly = options != nil && options.ReadOnly
 	return s.UserSession.Select(name, options)
+}
+
+func (s *scriptedSession) Append(name string, message goimap.LiteralReader, options *goimap.AppendOptions) (*goimap.AppendData, error) {
+	if s.script.appending != nil {
+		if err := s.script.appending(name, s.readOnly); err != nil {
+			return nil, err
+		}
+	}
+	return s.UserSession.Append(name, message, options)
 }
 
 func (s *scriptedSession) Status(name string, options *goimap.StatusOptions) (*goimap.StatusData, error) {

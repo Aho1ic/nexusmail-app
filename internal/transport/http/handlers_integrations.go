@@ -2,12 +2,15 @@ package http
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"slices"
 
+	"nexusmail/internal/domain"
+	"nexusmail/internal/ports"
 	"nexusmail/internal/service/apitoken"
 	"nexusmail/internal/service/pushnotify"
 
@@ -182,15 +185,15 @@ func (s *Server) createAPIToken(c *gin.Context) {
 	if !s.tokensEnabled(c) {
 		return
 	}
-	var input struct {
-		Name          string   `json:"name"`
-		Scopes        []string `json:"scopes"`
-		ExpiresInDays int      `json:"expires_in_days"`
-	}
+	var input apitoken.Input
 	if !bindIntegrationJSON(c, &input) {
 		return
 	}
-	created, err := s.gateway.APITokens.Create(c.Request.Context(), input.Name, input.Scopes, input.ExpiresInDays)
+	if err := s.checkTokenMailboxes(c.Request.Context(), input); err != nil {
+		writeError(c, err)
+		return
+	}
+	created, err := s.gateway.APITokens.Create(c.Request.Context(), input)
 	if errors.Is(err, apitoken.ErrLimit) {
 		fail(c, http.StatusConflict, "api_token_limit", err.Error(), nil)
 		return
@@ -202,6 +205,38 @@ func (s *Server) createAPIToken(c *gin.Context) {
 	// The token is in this answer and nowhere else; it must not be kept by a cache on the way.
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusCreated, created)
+}
+
+// checkTokenMailboxes refuses a token for a mailbox there is not: the next one made could not get its id, but somebody would
+// wait for mail that never comes.
+func (s *Server) checkTokenMailboxes(ctx context.Context, input apitoken.Input) error {
+	if len(input.AccountIDs) > 0 {
+		accounts, err := s.accounts.List(ctx)
+		if err != nil {
+			return err
+		}
+		for _, id := range input.AccountIDs {
+			if !slices.ContainsFunc(accounts, func(account domain.Account) bool { return account.ID == id }) {
+				return ports.Invalidf("no account %d", id)
+			}
+		}
+	}
+	if len(input.TempMailboxIDs) == 0 {
+		return nil
+	}
+	var mailboxes []ports.TempMailboxSummary
+	if s.gateway.TempService != nil {
+		var err error
+		if mailboxes, err = s.gateway.TempService.ListMailboxes(ctx); err != nil {
+			return err
+		}
+	}
+	for _, id := range input.TempMailboxIDs {
+		if !slices.ContainsFunc(mailboxes, func(mailbox ports.TempMailboxSummary) bool { return mailbox.Mailbox.ID == id }) {
+			return ports.Invalidf("no temporary mailbox %d", id)
+		}
+	}
+	return nil
 }
 
 // apiTokenSelf answers a token request with the token's own name, scopes and expiry, so a script can check what it

@@ -89,8 +89,12 @@ func (s *Supervisor) buildFetchedMessage(mailbox domain.Mailbox, fetched *imapcl
 			if !ok {
 				return true
 			}
-			filename := single.Filename()
 			disposition := single.Disposition()
+			var dispositionParams map[string]string
+			if disposition != nil {
+				dispositionParams = disposition.Params
+			}
+			filename := mailparser.AttachmentFilename(dispositionParams, single.Params)
 			if filename == "" && disposition == nil {
 				return true
 			}

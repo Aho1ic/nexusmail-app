@@ -9,7 +9,10 @@ import NexusCore
 /// IDLE watch on the bridge's second connection; a server that does not
 /// advertise IDLE fails there explicitly, and the caller polls instead.
 public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
-    public init() {}
+    public init() { Self.tellZone() }
+
+    /// Before mail is read, and again at each connection: the device may have travelled.
+    static func tellZone() { MobilebridgeSetDeviceOffset(TimeZone.current.secondsFromGMT()) }
 
     /// Whether a subject alone carries a verification code, by the same detector the parser uses. A notification
     /// built from headers checks this before putting the subject on the lock screen.
@@ -22,11 +25,44 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         !MobilebridgeDetectOTPIn(subject, preview, "").isEmpty
     }
 
+    /// The link that confirms an address or signs in, of a message the parser did not read. It reads the whole text: not for a view's body.
+    public static func signInLink(from: String, subject: String, text: String, html: String) -> URL? {
+        guard let url = URL(string: MobilebridgeSignInLinkIn(from, subject, text, html)), url.scheme == "https", url.host() != nil else { return nil }
+        return url
+    }
+
+    /// The same for the link that sets a new password.
+    public static func passwordLink(from: String, subject: String, text: String, html: String) -> URL? {
+        guard let url = URL(string: MobilebridgePasswordLinkIn(from, subject, text, html)), url.scheme == "https", url.host() != nil else { return nil }
+        return url
+    }
+
+    /// What the sender alone gives away, of a message whose body is not there yet: part of what `MessageDetailDTO.phishing` says then.
+    public static func phishing(sender: String) -> [PhishingSignalDTO] {
+        let json = MobilebridgeSenderPhishingJSON(sender)
+        return json.isEmpty ? [] : (try? JSONDecoder().decode([PhishingSignalDTO].self, from: Data(json.utf8))) ?? []
+    }
+
     /// The plain text the OTP pipeline extracts from: the subject, then the HTML flattened at block boundaries (or
     /// the text part when there is none), capped at the extractor's scan limit. The extractor reads plain text only;
     /// raw markup or the parser's glued fallback text gives it no code, or the wrong one.
     public static func otpScanText(_ detail: MessageDetailDTO) -> String {
         MobilebridgeOTPScanText(detail.subject, detail.textBody, detail.htmlBody)
+    }
+
+    /// The journeys and parcels of a message that was cached before they were looked for. `receivedMs`: its "tomorrow" is the day after that.
+    public static func ways(in detail: MessageDetailDTO, receivedMs: Int64) -> [MailWayDTO] {
+        tellZone()
+        let json = MobilebridgeDetectWaysIn(detail.subject, detail.from, detail.textBody, detail.htmlBody, receivedMs)
+        return (try? JSONDecoder().decode([MailWayDTO].self, from: Data(json.utf8))) ?? []
+    }
+
+    /// A message from its original, for whoever has one that no server gave.
+    public static func detail(of original: Data, uid: UInt32) throws -> MessageDetailDTO {
+        var error: NSError?
+        let json = MobilebridgeParseReaderMIMEJSON(original, Int64(uid), &error)
+        if let error { throw map(error) }
+        return try MailCoreSession.parsedDetail(json)
     }
 
     /// The message with the domain that signed it, for whoever hands its code to AutoFill. The text of a mail does not wait
@@ -51,6 +87,7 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
     }
 
     private func connect(config: MailAccountConfig, interactive: Bool) async throws -> any MailEngineSession {
+        Self.tellZone()
         guard !config.host.isEmpty, config.port > 0, !config.username.isEmpty else {
             throw PlatformError(code: .invalidRequest, message: "Invalid mail account configuration")
         }
@@ -79,6 +116,7 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         } onCancel: {
             boxedHandle.handle.cancel()
         }
+        MailConnectionTrace.current?.note(json: handle.stepsJSON())
         guard let session = outcome.session else {
             if Task.isCancelled { throw CancellationError() }
             throw Self.map(outcome.error)
@@ -105,10 +143,12 @@ public final class GoMailEngine: MailEngineProtocol, @unchecked Sendable {
         case "unsupported": return PlatformError(code: .capabilityNotAllowed, message: text)
         // A POP3 message number that no longer names the message meant: nothing was read or deleted.
         case "mismatch": return PlatformError(code: .revisionConflict, message: text)
+        case PlatformErrorReason.folderExists, PlatformErrorReason.folderName, PlatformErrorReason.folderRefused:
+            return PlatformError(code: .invalidRequest, message: text, reason: code)
         // A message over the size the device parses (2026-12-01 R49): its own code, so a prefetch passes it by.
         case "too_large": return PlatformError(code: .messageTooLarge, message: text)
         // A message that arrived but cannot be parsed: not a connection fault, so nothing retries and a prefetch goes on.
-        case "malformed": return PlatformError(code: .unknown, message: text)
+        case "malformed": return PlatformError(code: .unknown, message: text, reason: PlatformErrorReason.messageUnreadable)
         default: return PlatformError(code: .unknown, message: text)
         }
     }
@@ -183,11 +223,27 @@ actor MailCoreSession: MailEngineSession {
         return rows.map { FolderDTO(name: $0.name, delimiter: $0.delimiter, attributes: $0.attributes) }
     }
 
+    func isFolderMissing(name: String) async throws -> Bool? {
+        try ensureOpen()
+        return try await bridge { session, _ in
+            var missing = ObjCBool(false)
+            try session.mailboxMissing(name, ret0_: &missing)
+            return missing.boolValue
+        }
+    }
+
     func setSeen(folder: String, uidvalidity: UInt32, uids: [UInt32]) async throws {
         try ensureOpen()
         let json = "[" + uids.map(String.init).joined(separator: ",") + "]"
         try await bridge { session, _ in
             try session.setSeen(folder, uidValidity: Int64(uidvalidity), uidsJSON: json, handle: nil)
+        }
+    }
+
+    func setReceiptSent(folder: String, uidvalidity: UInt32, uid: UInt32) async throws {
+        try ensureOpen()
+        try await bridge { session, _ in
+            try session.setReceiptSent(folder, uidValidity: Int64(uidvalidity), uid: Int64(uid), handle: nil)
         }
     }
 
@@ -252,6 +308,29 @@ actor MailCoreSession: MailEngineSession {
         }
     }
 
+    func createFolder(named: String, in parent: String?) async throws -> String {
+        try ensureOpen()
+        return try await bridge { session, error in session.createMailbox(parent ?? "", name: named, handle: nil, error: &error) }
+    }
+
+    func renameFolder(_ name: String, to named: String, in parent: String?) async throws -> [FolderRenamed] {
+        try ensureOpen()
+        let json = try await bridge { session, error in
+            session.renameMailboxJSON(name, parent: parent ?? "", name: named, handle: nil, error: &error)
+        }
+        return try decode([FolderRenamed].self, from: json)
+    }
+
+    func appendMessage(_ copy: MailCopyDTO, to folder: String) async throws -> MailCopyEnd {
+        try ensureOpen()
+        let path = copy.file.standardizedFileURL.path, flags = String(decoding: try JSONEncoder().encode(copy.flags), as: UTF8.self)
+        let received = max(0, copy.receivedAtMs)
+        let end = try await bridge { session, error in
+            session.appendMessage(folder, path: path, flagsJSON: flags, receivedMs: received, handle: nil, error: &error)
+        }
+        return MailCopyEnd(rawValue: end) ?? .refused
+    }
+
     func selectFolder(name: String) async throws -> (uidvalidity: UInt32, uidnext: UInt32) {
         let state = try await folderState(name: name)
         return (state.uidvalidity, state.uidnext)
@@ -288,13 +367,21 @@ actor MailCoreSession: MailEngineSession {
         return try decode([BridgeMessage].self, from: json).map(\.dto)
     }
 
-    func search(folder: String, uidvalidity: UInt32, query: String, limit: Int) async throws -> [MessageHeaderDTO] {
+    func search(folder: String, uidvalidity: UInt32, for search: MailServerSearch, limit: Int) async throws -> [MessageHeaderDTO] {
         try ensureOpen()
         guard limit > 0, uidvalidity > 0 else { return [] }
+        let request = try search.bridgeJSON
         let json = try await bridge { session, error in
-            session.searchMessagesJSON(folder, uidValidity: Int64(uidvalidity), query: query, limit: limit, error: &error)
+            session.searchMessagesJSON(folder, uidValidity: Int64(uidvalidity), requestJSON: request, limit: limit, error: &error)
         }
-        return try decode([BridgeMessage].self, from: json).map(\.dto)
+        return try decode([BridgeMessage].self, from: json).map(\.dto).filter { !$0.isUnavailable }
+    }
+
+    func storage() async throws -> MailStorageDTO? {
+        try ensureOpen()
+        struct Answer: Decodable { let used: Int64?, limit: Int64? }
+        let answer = try decode(Answer.self, from: try await bridge { session, error in session.quotaJSON(&error) })
+        return answer.used.map { MailStorageDTO(used: $0, limit: answer.limit) }
     }
 
     func find(folder: String, uidvalidity: UInt32, messageID: String) async throws -> [MessageHeaderDTO] {
@@ -305,13 +392,28 @@ actor MailCoreSession: MailEngineSession {
         return try decode([BridgeMessage].self, from: json).map(\.dto)
     }
 
+    func find(folder: String, uidvalidity: UInt32, messageIDs: [String]) async throws -> [MessageHeaderDTO]? {
+        try ensureOpen()
+        guard !messageIDs.isEmpty else { return [] }
+        let request = String(decoding: try JSONEncoder().encode(messageIDs), as: UTF8.self)
+        do {
+            let json = try await bridge { session, error in
+                session.findMessagesJSON(folder, uidValidity: Int64(uidvalidity), messageIDsJSON: request, error: &error)
+            }
+            return try decode([BridgeMessage].self, from: json).map(\.dto)
+        } catch let error as PlatformError where error.code == .capabilityNotAllowed {
+            // The server refused to search that way.
+            return nil
+        }
+    }
+
     func flaggedHeaders(folder: String, uidvalidity: UInt32, limit: Int) async throws -> [MessageHeaderDTO] {
         try ensureOpen()
         guard limit > 0, uidvalidity > 0 else { return [] }
         let json = try await bridge { session, error in
             session.listFlaggedJSON(folder, uidValidity: Int64(uidvalidity), limit: limit, error: &error)
         }
-        return try decode([BridgeMessage].self, from: json).map(\.dto)
+        return try decode([BridgeMessage].self, from: json).map(\.dto).filter { !$0.isUnavailable }
     }
 
     func compareCache(folder: String, uidvalidity: UInt32, with cached: CachedMessagesDTO) async throws -> CacheDifferencesDTO? {
@@ -407,6 +509,7 @@ actor MailCoreSession: MailEngineSession {
             from: parsed.from,
             to: parsed.to,
             cc: parsed.cc,
+            bcc: parsed.bcc ?? "",
             subject: parsed.subject,
             textBody: parsed.text,
             htmlBody: parsed.html,
@@ -422,10 +525,17 @@ actor MailCoreSession: MailEngineSession {
                 oneClick: parsed.unsubscribeOneClick ?? false, listID: parsed.unsubscribeListID ?? ""
             ),
             signInLink: parsed.signInLink.flatMap { $0.isEmpty ? nil : URL(string: $0) },
+            passwordLink: parsed.passwordLink.flatMap { $0.isEmpty ? nil : URL(string: $0) },
+            maskCodes: parsed.maskCodesJSON.flatMap { $0.isEmpty ? nil : try? JSONDecoder().decode([String].self, from: Data($0.utf8)) },
+            maskLinks: parsed.maskLinksJSON.flatMap { $0.isEmpty ? nil : try? JSONDecoder().decode([String].self, from: Data($0.utf8)) },
             phishing: parsed.phishingJSON.flatMap { $0.isEmpty ? nil : try? JSONDecoder().decode([PhishingSignalDTO].self, from: Data($0.utf8)) } ?? [],
             verifiedDomain: parsed.verifiedDomain,
             calendarICS: parsed.calendarICS,
-            security: parsed.securityJSON.flatMap { try? JSONDecoder().decode(MailSecurityDTO.self, from: Data($0.utf8)) }
+            security: parsed.securityJSON.flatMap { try? JSONDecoder().decode(MailSecurityDTO.self, from: Data($0.utf8)) },
+            receiptRequest: parsed.receiptRequestJSON.flatMap { try? JSONDecoder().decode(MailReceiptRequestDTO.self, from: Data($0.utf8)) },
+            report: parsed.reportJSON.flatMap { try? JSONDecoder().decode(MailReportDTO.self, from: Data($0.utf8)) },
+            isImportant: parsed.important ?? false,
+            ways: parsed.waysJSON.flatMap { try? JSONDecoder().decode([MailWayDTO].self, from: Data($0.utf8)) }
         )
     }
 
@@ -618,6 +728,8 @@ struct BridgeMessage: Decodable {
     let subject: String
     let from: String
     let dateMs: Int64
+    /// Absent over IMAP, where `dateMs` is the time of arrival, and from a MailCore built before it.
+    let arrivedMs: Int64?
     let sizeBytes: Int64
     let isRead: Bool?
     let isStarred: Bool?
@@ -628,9 +740,18 @@ struct BridgeMessage: Decodable {
     let category: String?
     /// Absent (nil) from a MailCore built before it.
     let isAutoReply: Bool?
+    /// Absent (nil) from a MailCore built before them, and the first also for a header nobody read.
+    let asksReceipt: [String]?
+    let report: String?
+    let isReceiptSent: Bool?
+    let isCopied: Bool?
     let inReplyTo: String?
+    /// Absent where the mail names no other address than its sender's, and from a MailCore built before it.
+    let replyTo: [String]?
     let to: [String]?
     let cc: [String]?
+    /// Absent unless the server has the message and does not hand it over.
+    let unavailable: Bool?
 
     var dto: MessageHeaderDTO {
         MessageHeaderDTO(
@@ -639,14 +760,17 @@ struct BridgeMessage: Decodable {
             from: from,
             subject: subject,
             dateMs: dateMs,
+            arrivedMs: arrivedMs,
             flags: (isRead == true ? ["\\Seen"] : []) + (isStarred == true ? ["\\Flagged"] : [])
-                + (isAnswered == true ? ["\\Answered"] : []),
+                + (isAnswered == true ? ["\\Answered"] : []) + (isReceiptSent == true ? [MessageHeaderDTO.receiptSentFlag] : []),
             sizeBytes: sizeBytes,
             hasAttachments: hasAttachments == true,
             inReplyTo: inReplyTo.flatMap { $0.isEmpty ? nil : $0 },
             to: to ?? [], cc: cc ?? [], isBulk: isBulk == true,
             category: category,
-            isAutoReply: isAutoReply
+            isAutoReply: isAutoReply,
+            asksReceipt: asksReceipt, report: report,
+            isUnavailable: unavailable == true, isCopied: isCopied == true, replyTo: replyTo ?? []
         )
     }
 }
@@ -657,6 +781,7 @@ private struct BridgeParsed: Decodable {
     let from: String
     let to: String
     let cc: String
+    let bcc: String?
     let messageId: String
     let inReplyTo: String
     let replyTo: String?
@@ -676,10 +801,17 @@ private struct BridgeParsed: Decodable {
     let unsubscribeOneClick: Bool?
     let unsubscribeListID: String?
     let signInLink: String?
+    let passwordLink: String?
+    let maskCodesJSON: String?
+    let maskLinksJSON: String?
     let phishingJSON: String?
     let verifiedDomain: String?
     let calendarICS: String?
     let securityJSON: String?
+    let receiptRequestJSON: String?
+    let reportJSON: String?
+    let important: Bool?
+    let waysJSON: String?
 
     /// ParsedMessage carries no JSON tags, so the wire keys are Go's exported
     /// field names. Mapping them here keeps the rest of the engine in Swift
@@ -691,6 +823,7 @@ private struct BridgeParsed: Decodable {
         case from = "From"
         case to = "To"
         case cc = "Cc"
+        case bcc = "Bcc"
         case messageId = "MessageID"
         case inReplyTo = "InReplyTo"
         case replyTo = "ReplyTo"
@@ -710,9 +843,15 @@ private struct BridgeParsed: Decodable {
         case unsubscribeOneClick = "UnsubscribeOneClick"
         case unsubscribeListID = "UnsubscribeListID"
         case signInLink = "SignInLink"
+        case passwordLink = "PasswordLink"
+        case maskCodesJSON = "MaskCodesJSON"
+        case maskLinksJSON = "MaskLinksJSON"
         case phishingJSON = "PhishingJSON"
         case verifiedDomain = "VerifiedDomain"
         case calendarICS = "CalendarICS"
         case securityJSON = "SecurityJSON"
+        case receiptRequestJSON = "ReceiptRequestJSON"
+        case reportJSON = "ReportJSON"
+        case important = "Important", waysJSON = "WaysJSON"
     }
 }

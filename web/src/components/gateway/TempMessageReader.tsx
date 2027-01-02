@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react'
 import { ArrowLeft, Download, Share2, Trash2, File, Paperclip } from 'lucide-react'
 import { formatBytes, formatFullDate, displaySender } from '../../lib/format'
-import { messageDocument, prepareMessageHTML } from '../../lib/messagehtml'
+import { messageDocument, prepareMessageHTML, withoutCookies } from '../../lib/messagehtml'
+import { loadPreferences } from '../../lib/preferences'
 import { Avatar } from '../shared'
 import { OtpChip } from '../OtpChip'
+import { SignInLinkBar } from '../SignInLinkBar'
 import type { TempMessage, TempAttachment } from '../../types'
 
 const noInlineSources = new Map<string, string>()
@@ -49,7 +51,7 @@ export function TempMessageReader({
   // uses for the primary mailbox. Memoized: a fresh string per render navigates
   // the frame and resets its scroll on every parent update.
   const frameDoc = useMemo(() => {
-    const body = hasHTMLBody ? prepareMessageHTML(bodyHTML, noInlineSources, loadRemoteImages) : `<pre style="white-space: pre-wrap; font-family: sans-serif; font-size: 14px; line-height: 1.6; color: #1a1a1a;">${escapeHTML(bodyText)}</pre>`
+    const body = hasHTMLBody ? prepareMessageHTML(bodyHTML, noInlineSources, loadRemoteImages, loadPreferences().askBeforeLinks) : `<pre style="white-space: pre-wrap; font-family: sans-serif; font-size: 14px; line-height: 1.6; color: #1a1a1a;">${escapeHTML(bodyText)}</pre>`
     return messageDocument(body)
   }, [bodyHTML, bodyText, hasHTMLBody, loadRemoteImages])
 
@@ -143,6 +145,7 @@ export function TempMessageReader({
         {message.otp_code && (
           <OtpChip code={message.otp_code} onNotice={onNotice} />
         )}
+        <SignInLinkBar message={message} />
       </div>
 
       {/* Attachments bar */}
@@ -188,6 +191,7 @@ export function TempMessageReader({
             title="邮件正文预览"
             sandbox="allow-popups allow-popups-to-escape-sandbox"
             referrerPolicy="no-referrer"
+            {...withoutCookies}
             srcDoc={frameDoc}
             className="h-full w-full rounded-card border border-black/5 bg-white"
           />
@@ -214,7 +218,7 @@ function hasHTMLContent(html: string): boolean {
   const content = template.content
   content.querySelectorAll('script, style, template, title').forEach(node => node.remove())
   if (hasTextContent(content.textContent ?? '')
-    || content.querySelector('img, [data-nexusmail-remote-src], [data-nexusmail-remote-style-bg]')) return true
+    || content.querySelector('img:not([data-nexusmail-tracker]), [data-nexusmail-remote-src], [data-nexusmail-remote-style-bg]')) return true
   return Array.from(content.querySelectorAll<HTMLElement>('[style]'))
     .some(element => element.style.backgroundImage.includes('url('))
 }

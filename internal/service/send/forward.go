@@ -48,6 +48,22 @@ func NewForwarder(
 	}
 }
 
+// ForwardMayPass reports whether a forward that failed can be tried again later. Not when the provider refused it, when the
+// account is gone, or when nobody knows whether it went out: a second copy is worse than a line in the log.
+func ForwardMayPass(err error) bool {
+	if err == nil || errors.Is(err, ports.ErrNotFound) || errors.Is(err, ports.ErrInvalidInput) || errors.Is(err, errForwardFinal) {
+		return false
+	}
+	var delivery *smtpprovider.DeliveryError
+	if errors.As(err, &delivery) {
+		return delivery.Temporary && !delivery.Unknown
+	}
+	return true
+}
+
+// errForwardFinal marks what another try cannot change.
+var errForwardFinal = errors.New("not to be tried again")
+
 type ForwardInput struct {
 	AccountID  int64
 	To         []string
@@ -69,13 +85,13 @@ func (f *Forwarder) Forward(ctx context.Context, input ForwardInput) error {
 	// 1. Resolve credentials
 	credential, err := f.accounts.Credential(account)
 	if err != nil {
-		return fmt.Errorf("resolve account credential: %w", err)
+		return fmt.Errorf("resolve account credential (%w): %w", errForwardFinal, err)
 	}
 
 	smtpCredential := smtpprovider.Credential{Password: credential.Password}
 	if account.AuthType == "oauth2" {
 		if f.tokens == nil {
-			return errors.New("no token provider configured for oauth2 forward")
+			return fmt.Errorf("no token provider configured for oauth2 forward: %w", errForwardFinal)
 		}
 		smtpCredential.AccessToken, err = f.tokens.AccessToken(ctx, account, credential.RefreshToken)
 		if err != nil {
@@ -116,7 +132,7 @@ func (f *Forwarder) Forward(ctx context.Context, input ForwardInput) error {
 		Attachments:  attachments,
 	})
 	if err != nil {
-		return fmt.Errorf("compose forward email: %w", err)
+		return fmt.Errorf("compose forward email (%w): %w", errForwardFinal, err)
 	}
 
 	if int64(len(composed)) > f.maxBytes {

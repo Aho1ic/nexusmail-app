@@ -45,6 +45,8 @@ describe('the composer persists exactly one draft', () => {
   // The draft another device has sent or deleted.
   let gone: number
   let failCreate: boolean
+  // The next draft is stored, and the answer that says so is lost on the way.
+  let loseCreate: boolean
   // What the server has of each draft: another window can have changed it.
   let drafts: Map<number, ReturnType<typeof draft>>
   let files: { id: number; filename: string }[]
@@ -65,6 +67,7 @@ describe('the composer persists exactly one draft', () => {
     releaseCreate = null
     gone = 0
     failCreate = false
+    loseCreate = false
     drafts = new Map()
     files = []
     sentRevisions = []
@@ -81,6 +84,7 @@ describe('the composer persists exactly one draft', () => {
       if (url === '/api/v1/accounts') return json({ items: accounts })
       if (url.includes('/mailboxes')) return json({ items: [] })
       if (url === '/api/v1/drafts' && method === 'POST' && failCreate) return json({ error: { code: 'internal', message: 'down' } }, 500)
+      if (url === '/api/v1/drafts' && method === 'GET') return json({ items: [...drafts.values()] })
       if (url === '/api/v1/drafts' && method === 'POST') {
         created++
         createdBodies.push(JSON.parse(String(init?.body)))
@@ -88,7 +92,8 @@ describe('the composer persists exactly one draft', () => {
         if (releaseCreate) {
           await new Promise<void>(resolve => { releaseCreate = resolve })
         }
-        drafts.set(id, { ...draft(id, 1), ...stored(init?.body) })
+        drafts.set(id, { ...draft(id, 1), updated_at: Date.now(), ...stored(init?.body) })
+        if (loseCreate) { loseCreate = false; throw new TypeError('Failed to fetch') }
         return json(drafts.get(id), 201)
       }
       const patch = url.match(/^\/api\/v1\/drafts\/(\d+)$/)
@@ -279,6 +284,22 @@ describe('the composer persists exactly one draft', () => {
     expect(created).toBe(1)
   })
 
+  it('finds the draft whose first answer was lost, instead of storing it twice', async () => {
+    const to = await openComposer()
+    // Somebody's own draft with the same words, from last week.
+    drafts.set(50, { ...draft(50, 1), to: '["a@example.com"]', body_text: '', updated_at: Date.now() - 7 * 86400000 })
+    loseCreate = true
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await screen.findByText('没有保存：Failed to fetch')
+    fireEvent.change(bodyField(), { target: { value: 'and more' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await waitFor(() => expect(drafts.get(101)?.body_text).toBe('and more'))
+    expect(created).toBe(1)
+    expect(updates).toEqual(['101@1'])
+    expect(drafts.get(50)?.body_text).toBe('')
+  })
+
   // 2026-12-28 C1-02: closed while it was being sent, a mail that failed looked sent.
   it('stays open while a send is under way', async () => {
     releaseCreate = () => undefined
@@ -419,6 +440,23 @@ describe('the composer persists exactly one draft', () => {
     expect(created).toBe(1)
   })
 
+  it('asks once when a file is spoken of and none is there, and sends on a word', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    fireEvent.change(screen.getByPlaceholderText('写点什么…'), { target: { value: '确认单见附件。' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    const question = screen.getByRole('alertdialog', { name: '没有添加附件' })
+    expect(question).toHaveTextContent('信里写了“见附件”，但没有添加附件')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(sent).toEqual([])
+    // Without the words there is nothing left to ask.
+    fireEvent.change(screen.getByPlaceholderText('写点什么…'), { target: { value: '确认单稍后再发。' } })
+    expect(screen.queryByRole('alertdialog', { name: '没有添加附件' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByPlaceholderText('写点什么…'), { target: { value: '确认单见附件。' } })
+    fireEvent.click(screen.getByRole('button', { name: '直接发送' }))
+    await waitFor(() => expect(sent).toEqual([101]))
+  })
+
   // Second review of 2026-12-28, N-01: the save was under way, so the window took the text for stored and went; then the
   // server refused it.
   it('waits for a save that is under way before it closes, and stays when that fails', async () => {
@@ -503,11 +541,149 @@ describe('the composer persists exactly one draft', () => {
       return json({ ...draft(101, 2), to: '["a@example.com"]' })
     }
     fireEvent.click(screen.getByRole('button', { name: /发送/ }))
-    expect(await screen.findByText('这封草稿刚在别处改过。再点一次发送，会按这个窗口里的内容发出')).toBeInTheDocument()
+    expect(await screen.findByText('这封草稿在别处改过，那一版已另存为「[冲突副本]」。仍要发送，请再点一次')).toBeInTheDocument()
+    expect(createdBodies[1]).toMatchObject({ to: ['b@example.com'] })
     expect(sent).toEqual([])
     fireEvent.click(screen.getByRole('button', { name: /发送/ }))
     await waitFor(() => expect(sent).toEqual([101]))
     expect(drafts.get(101)?.to).toBe('["a@example.com"]')
+  })
+
+  const conflict = async () => json({ error: { code: 'conflict', message: 'revision conflict' } }, 409)
+
+  // The window read the new revision and stored its own text over what had been written on the phone, without a word.
+  it('keeps what another device wrote in the same draft, and says so', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+
+    drafts.set(101, { ...draft(101, 4), to: '["b@example.com"]', subject: '手机上写的', body_text: '另一台设备写的' })
+    answerUpdate = conflict
+    fireEvent.change(bodyField(), { target: { value: '网页上写的' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    expect(await screen.findByText('这封草稿在别处改过，那一版已另存为「[冲突副本] 手机上写的」。仍要发送，请再点一次')).toBeInTheDocument()
+    expect(createdBodies[1]).toMatchObject({ account_id: 1, to: ['b@example.com'], subject: '[冲突副本] 手机上写的', body_text: '另一台设备写的' })
+    expect(drafts.get(101)).toMatchObject({ to: '["a@example.com"]', body_text: '网页上写的' })
+    expect(bodyField()).toHaveValue('网页上写的')
+
+    // By now the phone shows this window's text, and a word is added to that. What it wrote first is in the copy only.
+    drafts.set(101, { ...draft(101, 9), subject: '手机上写的', body_text: '网页上写的，加一句' })
+    answerUpdate = conflict
+    fireEvent.change(bodyField(), { target: { value: '网页上接着写' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await waitFor(() => expect(created).toBe(3))
+    expect(drafts.get(102)?.body_text).toBe('另一台设备写的')
+    expect(drafts.get(103)).toMatchObject({ subject: '[冲突副本] 手机上写的', body_text: '网页上写的，加一句' })
+    expect(drafts.get(101)?.body_text).toBe('网页上接着写')
+
+    // The person has seen it by the second click.
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }))
+    expect(sent).toEqual([])
+    fireEvent.click(await screen.findByRole('button', { name: /发送/ }))
+    await waitFor(() => expect(sent).toEqual([101]))
+  })
+
+  // Two windows typing in turn, each from its own text: one copy that grows, not one for every save.
+  it('goes on in the same copy while the other window only adds to its text', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    const elsewhere = async (revision: number, text: string, typed: string) => {
+      drafts.set(101, { ...draft(101, revision), to: '["b@example.com"]', body_text: text })
+      answerUpdate = conflict
+      fireEvent.change(bodyField(), { target: { value: typed } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+      await waitFor(() => expect(drafts.get(101)?.body_text).toBe(typed))
+    }
+    await elsewhere(4, '你好\n\n-- \n签名', 'one')
+    await elsewhere(8, '你好，我是小王\n\n-- \n签名', 'one two')
+    expect(created).toBe(2)
+    expect(drafts.get(102)?.body_text).toBe('你好，我是小王\n\n-- \n签名')
+    // Something of it was taken out: that text is kept too.
+    await elsewhere(12, '你好，小王\n\n-- \n签名', 'one two three')
+    expect(created).toBe(3)
+    expect(drafts.get(102)?.body_text).toBe('你好，我是小王\n\n-- \n签名')
+    expect(drafts.get(103)?.body_text).toBe('你好，小王\n\n-- \n签名')
+  })
+
+  it('goes on quietly when only the revision has moved', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    drafts.set(101, { ...drafts.get(101)!, revision: 6 })
+    answerUpdate = conflict
+    fireEvent.change(bodyField(), { target: { value: 'typed' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await waitFor(() => expect(drafts.get(101)?.body_text).toBe('typed'))
+    expect(created).toBe(1)
+    expect(screen.queryByText(/在别处改过/)).not.toBeInTheDocument()
+  })
+
+  // The save arrived and its answer did not: the text on the server is this window's own.
+  it('does not take its own save for another device', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: '"Doe, John" <john@example.com>' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    answerUpdate = async () => {
+      // Go writes the angle brackets of a list as escapes.
+      drafts.set(101, { ...draft(101, 2), to: '["\\"Doe, John\\" \\u003cjohn@example.com\\u003e"]', body_text: 'first' })
+      throw new TypeError('Failed to fetch')
+    }
+    fireEvent.change(bodyField(), { target: { value: 'first' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await screen.findByText('没有保存：Failed to fetch')
+    answerUpdate = conflict
+    fireEvent.change(bodyField(), { target: { value: 'first and second' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await waitFor(() => expect(drafts.get(101)?.body_text).toBe('first and second'))
+    expect(created).toBe(1)
+  })
+
+  // On a train: the answer to one save is lost, the next save does not get there at all.
+  it('knows its own save again after another one failed', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    const type = async (text: string, answer: () => Promise<Response>) => {
+      answerUpdate = answer
+      fireEvent.change(bodyField(), { target: { value: text } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    }
+    const lost = async () => { throw new TypeError('Failed to fetch') }
+    await type('one', () => { drafts.set(101, { ...draft(101, 2), to: '["a@example.com"]', body_text: 'one' }); return lost() })
+    await type('one two', lost)
+    await screen.findByText('没有保存：Failed to fetch')
+    await type('one two three', conflict)
+    await waitFor(() => expect(drafts.get(101)?.body_text).toBe('one two three'))
+    expect(created).toBe(1)
+    expect(screen.queryByText(/在别处改过/)).not.toBeInTheDocument()
+
+    // An answer ends that: whoever writes the same words now is somebody else.
+    drafts.set(101, { ...draft(101, 9), to: '["a@example.com"]', body_text: 'one' })
+    await type('one two three four', conflict)
+    await waitFor(() => expect(created).toBe(2))
+    expect(drafts.get(102)?.body_text).toBe('one')
+  })
+
+  // The other version has files this client cannot keep, so it must not be written over at all.
+  it('stores its own text apart when the other version cannot be edited here', async () => {
+    const to = await openComposer()
+    fireEvent.change(to, { target: { value: 'a@example.com' } })
+    await vi.advanceTimersByTimeAsync(2100)
+    await waitFor(() => expect(created).toBe(1))
+    drafts.set(101, { ...draft(101, 4), body_text: '带附件的那一版', remote_incomplete: true } as never)
+    answerUpdate = conflict
+    fireEvent.change(bodyField(), { target: { value: '网页上写的' } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(2100) })
+    await waitFor(() => expect(created).toBe(2))
+    expect(createdBodies[1]).toMatchObject({ to: ['a@example.com'], body_text: '网页上写的' })
+    expect(drafts.get(101)?.body_text).toBe('带附件的那一版')
+    expect(screen.getByText(/这封草稿在别处改过，带有这里存不了的内容，内容已另存为新草稿/)).toBeInTheDocument()
   })
 
   async function signIn() {

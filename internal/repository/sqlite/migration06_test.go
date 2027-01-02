@@ -25,7 +25,8 @@ func TestMigration000006RevertAndReapply(t *testing.T) {
 		t.Fatalf("foreign key violations found: %v", fkErrors)
 	}
 
-	// Revert migration 6.
+	// Revert migration 6, and first 32, whose table refers to what 6 made.
+	revert(t, store, 32)
 	revert(t, store, 6)
 	if err := store.Close(); err != nil {
 		t.Fatalf("close after revert: %v", err)

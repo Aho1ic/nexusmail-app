@@ -167,3 +167,33 @@ func TestAnUnknownTransferEncodingIsReadAsItStands(t *testing.T) {
 		t.Errorf("inline images = %d, %v", len(images), err)
 	}
 }
+
+// An HTML part that shows nothing gives way to the plain text beside it, on every client at once: they all show the HTML
+// when there is any.
+func TestABlankHTMLPartGivesWayToTheText(t *testing.T) {
+	for name, page := range map[string]string{
+		"line ends":           "\r\n\r\n",
+		"empty tags":          "<html><body><div><br></div><p>&nbsp;</p><table><tr><td> </td></tr></table></body></html>",
+		"invisible letters":   "<div>&zwnj;&#847;\u200b\ufeff&shy;</div>",
+		"a counting pixel":    `<img src="https://t.example.com/o.gif" width="1" height="1" alt="">`,
+		"a styled pixel":      `<div><img src="https://t.example.com/o.gif" style="width:1px;height:1px"></div>`,
+		"only a style":        "<style>p { color: red }</style><title>Notice</title>",
+		"only what is hidden": "<!-- the whole letter -->",
+	} {
+		parsed := parseEntity(t, multipartOf("alternative", "b", textPart("plain", "the letter"), textPart("html", page)))
+		if parsed.HTML != "" || parsed.Text != "the letter" {
+			t.Errorf("%s: html %q, text %q", name, parsed.HTML, parsed.Text)
+		}
+	}
+	for name, page := range map[string]string{
+		"a word":               "<p>.</p>",
+		"a picture":            `<img src="cid:poster" width="600">`,
+		"a remote picture":     `<a href="https://shop.example.com"><img src="https://shop.example.com/poster.jpg"></a>`,
+		"a background picture": `<table><tr><td style="background-image:url(https://shop.example.com/poster.jpg);height:300px"></td></tr></table>`,
+	} {
+		parsed := parseEntity(t, multipartOf("alternative", "b", textPart("plain", "the letter"), textPart("html", page)))
+		if parsed.HTML == "" {
+			t.Errorf("%s: the HTML was left out", name)
+		}
+	}
+}

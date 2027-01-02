@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import type { Message } from '../types'
 
 // dialogOpen suppresses every shortcut while a modal is up. The handler is bound to
@@ -42,4 +42,25 @@ export function useKeyboard(enabled: boolean, dialogOpen: boolean, messages: Mes
     addEventListener('keydown', handler)
     return () => removeEventListener('keydown', handler)
   }, [enabled, dialogOpen, messages, selected, open, compose, archive, actions])
+}
+
+// The keys of the list itself. They are the ones every list has, with their modifier, so the setting for single keys does
+// not turn them off. In a text field they stay with the text.
+export function useListKeys(enabled: boolean, actions: { undo: () => boolean; chooseAll?: () => void; chooseNone?: () => void }) {
+  const latest = useRef(actions)
+  useEffect(() => { latest.current = actions })
+  useEffect(() => {
+    if (!enabled) return
+    const handler = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null
+      if (event.defaultPrevented || target && (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || target.isContentEditable)) return
+      if (event.key === 'Escape') { latest.current.chooseNone?.(); return }
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
+      const key = event.key.toLowerCase()
+      if (key === 'z' && latest.current.undo()) event.preventDefault()
+      if (key === 'a' && latest.current.chooseAll) { event.preventDefault(); latest.current.chooseAll() }
+    }
+    addEventListener('keydown', handler)
+    return () => removeEventListener('keydown', handler)
+  }, [enabled])
 }

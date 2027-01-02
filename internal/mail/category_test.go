@@ -36,6 +36,8 @@ func TestParseHeaderCategory(t *testing.T) {
 		{"chinese display name", "From: =?UTF-8?B?6aG65Liw?= <noreply@sf.example>\r\n", CategoryNotification},
 		// The registrable domain is the sender's own name and may hold any word.
 		{"domain name word", "From: <lin@alertlogic.example>\r\n", CategoryPrimary},
+		{"domain name word under a suffix of two", "From: <lin@alertlogic.com.cn>\r\n", CategoryPrimary},
+		{"alerts subdomain under a suffix of two", "From: <info@alerts.bank.com.cn>\r\n", CategoryNotification},
 		{"no from", "Subject: hi\r\n", CategoryPrimary},
 	}
 	for _, c := range cases {

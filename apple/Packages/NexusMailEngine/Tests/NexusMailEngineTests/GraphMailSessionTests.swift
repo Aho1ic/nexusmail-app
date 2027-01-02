@@ -158,7 +158,7 @@ final class FakeGraph: GraphHTTP, @unchecked Sendable {
         }
         if parts.count == 3, parts[1] == "mailFolders" {
             let id = wellKnown[parts[2]] ?? parts[2]
-            guard wellKnown.values.contains(id) else { return (404, [:]) }
+            guard wellKnown.values.contains(id) || id == "F-2025" else { return (404, [:]) }
             return (200, ["id": id, "totalItemCount": messages.filter { $0.folder == id }.count])
         }
         if parts.count == 4, parts[1] == "mailFolders", parts[3] == "messages" {
@@ -168,9 +168,11 @@ final class FakeGraph: GraphHTTP, @unchecked Sendable {
                 list = list.filter { Double($0.ms) / 1000 <= limit.timeIntervalSince1970 }
             }
             if let filter = query["$filter"], let range = filter.range(of: "ge ") {
-                let limit = try! Date(String(filter[range.upperBound...]), strategy: .iso8601)
+                let limit = try! Date(String(filter[range.upperBound...].prefix { $0 != " " }), strategy: .iso8601)
                 list = list.filter { Double($0.ms) / 1000 >= limit.timeIntervalSince1970 }
             }
+            if query["$filter"]?.hasSuffix("and isRead eq false") == true { list = list.filter { !$0.read } }
+            if let words = query["$search"]?.trimmingCharacters(in: ["\""]) { list = list.filter { $0.subject.contains(words) } }
             let byMessageID = query["$filter"]?.hasPrefix("internetMessageId eq ") == true
             if byMessageID { list = list.filter { query["$filter"] == "internetMessageId eq '<\($0.id)@example.test>'" } }
             let top = Int(query["$top"] ?? "10") ?? 10
@@ -344,6 +346,24 @@ struct GraphMailSessionTests {
         #expect(graph.message("m2")?.folder == "F-trash")
         await #expect(throws: PlatformError.self) { try await mail.startIdle(folder: "INBOX") }
         #expect(mail.pollSeconds == 20)
+    }
+
+    @Test func allThatIsUnreadSinceADay() async throws {
+        let (db, _, account) = try fixture()
+        let graph = FakeGraph(), day: Int64 = 86_400_000, now: Int64 = 1_800_000_000_000
+        graph.messages = [
+            .init(id: "new", folder: "F-2025", ms: now), .init(id: "read", folder: "F-2025", ms: now - day, read: true),
+            .init(id: "older", folder: "F-2025", ms: now - 9 * day), .init(id: "oldest", folder: "F-2025", ms: now - 60 * day),
+        ]
+        let mail = session(db, account, graph)
+        let state = try await mail.folderState(name: "Archive/2025")
+        let search = MailServerSearch(words: "", after: Date(timeIntervalSince1970: Double(now - 30 * day) / 1000), isUnread: true)
+        let found = try await mail.search(folder: "Archive/2025", uidvalidity: state.uidvalidity, for: search, limit: 100)
+        #expect(found.map(\.dateMs) == [now, now - 9 * day])
+        // Unread mail without a day would be years of it: nothing is asked.
+        let count = graph.requests.count
+        #expect(try await mail.search(folder: "Archive/2025", uidvalidity: state.uidvalidity, for: .init(words: "", isUnread: true), limit: 100).isEmpty)
+        #expect(graph.requests.count == count)
     }
 
     /// The foreground check is one delta request: the first starts the chain from a few minutes ago (one short page,
@@ -566,6 +586,162 @@ struct GraphMailSessionTests {
         let lowest = try db.query(sql: "SELECT MIN(uid) AS uid FROM graph_messages WHERE graph_id != 'm1';").first?["uid"] as? Int64
         let m1 = try #require(try uid(db, "m1"))
         #expect(m1 < lowest!)
+    }
+
+    /// A search found one of the mails that then move up into the newest page. It says nothing about the ones above it, which nobody has
+    /// read yet: as new mail they would be announced.
+    @Test func olderMailAboveAFoundOneIsNotNewMail() async throws {
+        let (db, profile, account) = try fixture()
+        let graph = FakeGraph()
+        for minute in 1...60 { graph.add("m\(minute)", minutes: Int64(minute), subject: minute == 8 ? "Invoice" : "m\(minute)") }
+        let mail = session(db, account, graph)
+        let coordinator = SyncCoordinator(db: db, profileId: profile, accountId: account, session: mail)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(try await coordinator.searchServer(folderName: "INBOX", for: MailServerSearch(words: "Invoice"), limit: 10).count == 1)
+        let before = try await mail.folderState(name: "INBOX")
+        for id in ["m60", "m59", "m58"] { graph.remove(id) }
+        #expect(try await mail.folderState(name: "INBOX").uidnext == before.uidnext)
+        let summary = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(summary.headers.contains { $0.subject == "m9" } && summary.headers.allSatisfy { $0.uid < before.uidnext })
+        // Read back past it, it stands among mail that was read, and mail moved in above it is new again.
+        #expect(try await coordinator.syncOlder(folderName: "INBOX") == 7)
+        graph.add("late", minutes: 57)
+        #expect(try await mail.folderState(name: "INBOX").uidnext == before.uidnext + 1)
+    }
+
+    enum MovedMail: CaseIterable { case isHere, wasCountedByAnEarlierVersion, wasCountedAndIsGone }
+
+    /// Mail moved in is numbered below all that was read, and stands at the end of the newest page. The folder is not read back to it:
+    /// the next page would begin at its date and pass over everything here, and past two thousand of them came back empty, which says
+    /// that the mailbox begins there. Where an earlier version left it so, it is put right, also once that mail has left again.
+    @Test(arguments: MovedMail.allCases) func mailMovedInDoesNotEndTheMailbox(_ kind: MovedMail) async throws {
+        let (db, profile, account) = try fixture()
+        let graph = FakeGraph()
+        for minute in 1...2300 { graph.add("m\(minute)", minutes: Int64(minute)) }
+        let mail = session(db, account, graph)
+        let coordinator = SyncCoordinator(db: db, profileId: profile, accountId: account, session: mail)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        while try cached(db).count < 2100 { _ = try await coordinator.syncOlder(folderName: "INBOX", limit: 230) }
+        let before = try place(db), count = try cached(db).count
+        // The last of the fifty newest.
+        graph.add("moved", minutes: 2251)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        let moved = try #require(try uid(db, "moved"))
+        #expect(moved < before.pagedTo)
+        #expect(try place(db) == before)
+        if kind == .wasCountedAndIsGone {
+            graph.remove("moved")
+            _ = try await coordinator.syncFolder(folderName: "INBOX")
+            #expect(try cached(db).count == count)
+        }
+        if kind != .isHere {
+            try db.executeStatement(sql: "UPDATE folders SET paged_to_uid = ?, history_start = 1;", bindings: [moved])
+            _ = try await coordinator.syncFolder(folderName: "INBOX")
+            #expect(try !place(db).isWhole)
+        }
+        while try await coordinator.syncOlder(folderName: "INBOX", limit: 230) > 0 {}
+        #expect(try cached(db).count == (kind == .wasCountedAndIsGone ? 2300 : 2301) && count < 2300)
+        #expect(try place(db).isWhole)
+        // Read to its beginning, it stays read.
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(try place(db).isWhole)
+    }
+
+    private struct Place: Equatable { let pagedTo: Int64, isWhole: Bool }
+
+    private func place(_ db: SQLiteDatabase) throws -> Place {
+        let row = try #require(try db.query(sql: "SELECT paged_to_uid, history_start FROM folders;").first)
+        return Place(pagedTo: try #require(row["paged_to_uid"] as? Int64), isWhole: row["history_start"] as? Int64 == 1)
+    }
+
+    /// Who archives everything has no mail left from the last page that was read. The place is put right all the same, and once: each time
+    /// more the history of the mailbox would be fetched again.
+    @Test func aPlaceIsPutRightOnceInAnEmptiedInbox() async throws {
+        let (db, profile, account) = try fixture()
+        let graph = FakeGraph()
+        for minute in 1...60 { graph.add("m\(minute)", minutes: Int64(minute)) }
+        let mail = session(db, account, graph)
+        let coordinator = SyncCoordinator(db: db, profileId: profile, accountId: account, session: mail)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(try await coordinator.syncOlder(folderName: "INBOX") == 10)
+        for minute in 1...60 { graph.remove("m\(minute)") }
+        graph.add("moved", minutes: 40)
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        #expect(try cached(db).count == 1)
+        let moved = try #require(try uid(db, "moved"))
+        try db.executeStatement(sql: "UPDATE folders SET paged_to_uid = ?, history_start = 1;", bindings: [moved])
+        _ = try await coordinator.syncFolder(folderName: "INBOX")
+        // The newest mail of the last page that was read, which is long gone.
+        let last = try #require(try db.query(sql: "SELECT uid FROM graph_messages WHERE graph_id = 'm10';").first?["uid"] as? Int64)
+        #expect(try place(db) == Place(pagedTo: last, isWhole: false))
+        #expect(try await coordinator.syncOlder(folderName: "INBOX") == 0)
+        let after = try place(db)
+        #expect(after.isWhole)
+        for _ in 1...2 {
+            _ = try await coordinator.syncFolder(folderName: "INBOX")
+            #expect(try place(db) == after)
+        }
+    }
+
+    /// A folder nobody has opened is searched and nothing else: no newest page, and what is found stands below what is still to come.
+    @Test func aFolderNeverOpenedIsSearchedByItself() async throws {
+        let (db, profile, account) = try fixture()
+        let graph = FakeGraph()
+        for minute in 1...130 { graph.add("m\(minute)", minutes: Int64(minute), folder: "F-2025", subject: [30, 125].contains(minute) ? "Invoice" : "m\(minute)") }
+        let mail = session(db, account, graph)
+        let coordinator = SyncCoordinator(db: db, profileId: profile, accountId: account, session: mail)
+        #expect(try await coordinator.searchServer(folderName: "Archive/2025", for: MailServerSearch(words: "Invoice"), limit: 10).count == 2)
+        #expect(try cached(db).count == 2)
+        #expect(!graph.urls.contains { $0.contains("orderby") })
+        // Opened later, it gets one page like any folder opened for the first time, and it is all above.
+        let summary = try await coordinator.syncFolder(folderName: "Archive/2025")
+        #expect(summary.headers.count == 50 && summary.messagesAdded == 49)
+        #expect(try cached(db).count == 51)
+        let found = try #require(try uid(db, "m125")), others = summary.headers.filter { $0.subject != "Invoice" }.map { Int64($0.uid) }
+        #expect(others.allSatisfy { $0 >= GraphMailSession.firstUID } && found < GraphMailSession.firstUID)
+        #expect(others == others.sorted(by: >))
+        // And the pages back go on from there, with nothing between them left out.
+        #expect(try await coordinator.syncOlder(folderName: "Archive/2025") == 50)
+        // m30 is here already.
+        #expect(try await coordinator.syncOlder(folderName: "Archive/2025") == 29)
+        #expect(try await coordinator.syncOlder(folderName: "Archive/2025") == 0)
+        #expect(try cached(db).count == 130)
+    }
+
+    /// A search found every mail of a folder. Opened after that it counts as read, and an old mail filed into it is old mail.
+    @Test func aFolderFoundWholeIsReadOnceItIsOpened() async throws {
+        let (db, profile, account) = try fixture()
+        let graph = FakeGraph()
+        for minute in 1...10 { graph.add("m\(minute)", minutes: Int64(minute), folder: "F-2025", subject: "Invoice") }
+        let mail = session(db, account, graph)
+        let coordinator = SyncCoordinator(db: db, profileId: profile, accountId: account, session: mail)
+        #expect(try await coordinator.searchServer(folderName: "Archive/2025", for: MailServerSearch(words: "Invoice"), limit: 20).count == 10)
+        let before = try await coordinator.syncFolder(folderName: "Archive/2025")
+        #expect(before.headers.count == 10 && before.messagesAdded == 0)
+        let next = try await mail.folderState(name: "Archive/2025").uidnext
+        graph.add("filed", minutes: -5, folder: "F-2025")
+        #expect(try await mail.folderState(name: "Archive/2025").uidnext == next)
+        _ = try await coordinator.syncFolder(folderName: "Archive/2025")
+        #expect(try #require(try uid(db, "filed")) < GraphMailSession.firstUID)
+        // Mail that is new still is.
+        graph.add("new", minutes: 20, folder: "F-2025")
+        #expect(try await mail.folderState(name: "Archive/2025").uidnext == next + 1)
+    }
+
+    @Test func aSearchIsWrittenInTheWordsOfEachServer() throws {
+        let day = Date(timeIntervalSince1970: 1_762_000_200)  // 2025-11-01, 12:30 UTC
+        let all = MailServerSearch(words: #" from:bo "a \ b" (x) "#, person: "ann@example.test", after: day, before: day.addingTimeInterval(86_400), isUnread: true)
+        #expect(GraphMailSession.terms(of: all) == "from:bo a  b (x) participants:ann@example.test received>=2025-10-31 received<2025-11-04")
+        #expect(EWSMailSession.terms(of: all) == #"from:bo "a \ b" (x) participants:"ann@example.test""#)
+        #expect(GraphMailSession.terms(of: MailServerSearch(words: "合同")) == "合同" && EWSMailSession.terms(of: MailServerSearch(words: "合同")) == "合同")
+        // An address that would end its value.
+        #expect(GraphMailSession.terms(of: MailServerSearch(words: "", person: #"a@b.test" OR (x"#)) == "participants:a@b.testORx")
+        #expect(EWSMailSession.terms(of: MailServerSearch(words: "", person: #"a@b.test" OR x"#)) == #"participants:"a@b.testORx""#)
+        // Days or unread mail alone are nothing to ask for.
+        #expect(GraphMailSession.terms(of: MailServerSearch(words: " ", after: day, isUnread: true)).isEmpty)
+        let bridge = try #require(try JSONSerialization.jsonObject(with: Data(all.bridgeJSON.utf8)) as? [String: AnyHashable])
+        #expect(bridge == ["words": #" from:bo "a \ b" (x) "#, "person": "ann@example.test", "after": "2025-11-01", "before": "2025-11-02", "unread": true, "larger": 0])
+        #expect(try MailServerSearch(words: "x").bridgeJSON.contains("after") == false)
     }
 
     /// F-01: an older message moved in stands behind the newest page, where neither that page nor the one before the oldest read

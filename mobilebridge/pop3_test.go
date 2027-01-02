@@ -318,17 +318,19 @@ func TestPOP3ListHeadersRetrieveAndDelete(t *testing.T) {
 }
 
 // A header without a usable Date takes the time its last server received it; the Received line on top is that server's.
+// The app goes by that time to know a mail again that it had over IMAP, so it is given beside the Date.
 func TestPOP3HeadersFallBackToTheReceivedDate(t *testing.T) {
 	received := "Received: from mx.example.org by pop.example.org\r\n\twith ESMTP id 1; Tue, 22 Dec 2026 10:00:00 +0800 (CST)\r\n" +
 		"Received: from printer by mx.example.org; Mon, 21 Dec 2026 09:00:00 +0800\r\n"
 	rest := "From: printer@example.org\r\nSubject: scan\r\n"
 	config, stub := startPOP3Stub(t, func(stub *pop3Stub) {
-		stub.uidls = []string{"u-1", "u-2", "u-3", "u-4"}
+		stub.uidls = []string{"u-1", "u-2", "u-3", "u-4", "u-5"}
 		stub.messages = []string{
 			received + rest + "\r\nx\r\n",
 			received + rest + "Date: 2026-12-22 10:00:00\r\n\r\nx\r\n",
 			received + rest + "Date: Mon, 14 Dec 2026 08:00:00 +0000\r\n\r\nx\r\n",
 			rest + "\r\nx\r\n",
+			rest + "Date: Mon, 14 Dec 2026 08:00:00 +0000\r\n\r\nx\r\n",
 		}
 	})
 	session, err := DialPOP3(config, stub.password, nil)
@@ -336,19 +338,19 @@ func TestPOP3HeadersFallBackToTheReceivedDate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
-	raw, err := session.HeadersJSON(`[{"n":1,"uidl":"u-1"},{"n":2,"uidl":"u-2"},{"n":3,"uidl":"u-3"},{"n":4,"uidl":"u-4"}]`, nil)
+	raw, err := session.HeadersJSON(`[{"n":1,"uidl":"u-1"},{"n":2,"uidl":"u-2"},{"n":3,"uidl":"u-3"},{"n":4,"uidl":"u-4"},{"n":5,"uidl":"u-5"}]`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var infos []MessageInfo
-	if err := json.Unmarshal([]byte(raw), &infos); err != nil || len(infos) != 4 {
+	if err := json.Unmarshal([]byte(raw), &infos); err != nil || len(infos) != 5 {
 		t.Fatalf("headers = %s, %v", raw, err)
 	}
 	arrived := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC).UnixMilli()
 	written := time.Date(2026, 12, 14, 8, 0, 0, 0, time.UTC).UnixMilli()
-	for i, want := range []int64{arrived, arrived, written, 0} {
-		if infos[i].DateMs != want {
-			t.Errorf("message %d: DateMs = %d, want %d", i+1, infos[i].DateMs, want)
+	for i, want := range []struct{ date, arrived int64 }{{arrived, arrived}, {arrived, arrived}, {written, arrived}, {0, 0}, {written, written}} {
+		if infos[i].DateMs != want.date || infos[i].ArrivedMs != want.arrived {
+			t.Errorf("message %d: DateMs = %d, ArrivedMs = %d, want %v", i+1, infos[i].DateMs, infos[i].ArrivedMs, want)
 		}
 	}
 }

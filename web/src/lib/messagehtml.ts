@@ -17,6 +17,7 @@ const bodyStyles = `
   body{margin:0;min-height:100%;font:15px/1.75 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#24332d;overflow-wrap:break-word}
   img{max-width:100%;height:auto}
   a{color:#256b50}
+  a:not([href]){color:inherit;text-decoration:none}
   pre{white-space:pre-wrap}
   table{max-width:100%}
   td,th{overflow-wrap:break-word}
@@ -47,6 +48,15 @@ const bodyStyles = `
      alt stays in the DOM for assistive tech and the opt-in button restores the
      real image. */
   img[data-nexusmail-blocked]{visibility:hidden}
+  /* What the server leaves of a picture that was only there to be fetched: a mark with no address. */
+  img[data-nexusmail-tracker]{display:none}
+  /* The history a reply quotes, folded by the server (FoldEarlier). What the fold says is written here and not into the
+     page, so that no words come into the mail that nobody sent. */
+  details[data-nexusmail-earlier]>summary{display:inline-flex;align-items:center;max-width:100%;min-height:32px;padding:0 14px;margin:16px 0 4px;border-radius:999px;background:#eef2ee;color:#214f3b;font:600 12.5px/20px system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;list-style:none;cursor:pointer;user-select:none}
+  details[data-nexusmail-earlier]>summary:hover{background:#dce7dc}
+  details[data-nexusmail-earlier]>summary::-webkit-details-marker{display:none}
+  details[data-nexusmail-earlier][open]>summary{margin-bottom:12px}
+  details[data-nexusmail-earlier] blockquote{margin:12px 0!important;padding:2px 0 2px 13px!important;border:0 solid #c3d3c6!important;border-left-width:3px!important;color:#5d6a64}
   /* Craft-style blocked art used to be a silent grey box, which read as broken
      layout rather than a privacy choice. No position:relative on the cell —
      that is unreliable on td and could disturb table layout/height. The hatch
@@ -65,8 +75,30 @@ const bodyStyles = `
 // scripting, same-origin access or top-level navigation.
 export function messageDocument(body: string) {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">`
-    + `<base target="_blank"><style>${bodyStyles}</style></head><body>${body}</body></html>`
+    + `<base target="_blank"><style>${bodyStyles}${foldLabel(body)}</style></head><body>${body}</body></html>`
 }
+
+// foldLabel is what the fold in this body says, with the number of letters in it where the server could tell.
+function foldLabel(body: string) {
+  const found = /<details data-nexusmail-earlier="(\d{0,4})"/.exec(body)
+  if (!found) return ''
+  const closed = found[1] ? `前面还有 ${found[1]} 封往来` : '前面的往来'
+  return `details[data-nexusmail-earlier]>summary::before{content:"⋯  ${closed}"}details[data-nexusmail-earlier][open]>summary::before{content:"⋯  收起往来"}`
+}
+
+// countTrackers counts the marks the server left in place of pictures that were only there to be fetched. A sender cannot
+// write one: the cleaner drops attributes it does not know, and "<" is escaped in text and in attributes.
+export function countTrackers(body: string) { return body.split('<img data-nexusmail-tracker=').length - 1 }
+
+// leaveAddress is the page of this site that shows where a link goes before it is opened (LeavePage). The address stands
+// behind "#", so it is never sent to the server.
+export function leaveAddress(href: string) { return `${window.location.origin}/leave#${href}` }
+
+// withoutCookies goes on every frame that shows a message. Once pictures are allowed the browser fetches them itself, and
+// Chrome would send each picture's server the cookies it holds for it, which name the reader to a company they have an
+// account with. In a credentialless frame it has none to send; links still open in an ordinary tab. Safari and Firefox do
+// not know the attribute and keep such cookies back by themselves. React has no type for it.
+export const withoutCookies = { credentialless: '' } as const
 
 // Inline images cannot be loaded by the frame itself: it is a sandboxed opaque
 // origin, so a request it makes carries no session cookie and the attachment
@@ -118,11 +150,21 @@ export function forwardedFiles(body: string | undefined, attachments: Attachment
   return attachments.filter(item => !item.content_id || !pictures.has(item.content_id.replace(/[<>]/g, '')))
 }
 
+// remoteImageURL is the address an allowed picture is fetched from, or null for one that stays blocked. A name and password
+// in an address are refused, as the apps refuse them (readerImageURL): the sender would choose where the browser signs in.
+// One without a scheme names its host all the same.
+function remoteImageURL(value: string) {
+  let url: URL
+  try { url = new URL(value.trim().replace(/^[\\/]{2}/, 'https://')) } catch { return null }
+  return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password ? url.href : null
+}
+
 // prepareMessageHTML stays synchronous and pure. inlineSources holds the parts the
 // caller has already resolved; anything missing from it — not yet fetched, or a
 // fetch that failed — is presented as a blocked image rather than left with a src
 // no browser can load.
-export function prepareMessageHTML(input: string, inlineSources: Map<string, string>, loadRemote: boolean) {
+// askBeforeLinks sends every link to another site through LeavePage.
+export function prepareMessageHTML(input: string, inlineSources: Map<string, string>, loadRemote: boolean, askBeforeLinks = false) {
   const document = new DOMParser().parseFromString(input, 'text/html')
   document.querySelectorAll<HTMLImageElement>('img[src^="cid:"]').forEach(element => {
     const contentID = element.getAttribute('src')?.slice(4).replace(/[<>]/g, '') ?? ''
@@ -140,7 +182,7 @@ export function prepareMessageHTML(input: string, inlineSources: Map<string, str
     element.setAttribute('data-nexusmail-blocked', '')
   })
   document.querySelectorAll<HTMLElement>('[data-nexusmail-remote-src]').forEach(element => {
-    const source = element.dataset.nexusmailRemoteSrc
+    const source = remoteImageURL(element.dataset.nexusmailRemoteSrc ?? '')
     if (loadRemote && source) { element.setAttribute('src', source); element.removeAttribute('data-nexusmail-blocked'); return }
     // Marking the element lets the stylesheet suppress the alt text a src-less
     // image would otherwise paint into the message body.
@@ -152,15 +194,30 @@ export function prepareMessageHTML(input: string, inlineSources: Map<string, str
   document.querySelectorAll<HTMLElement>('[data-nexusmail-remote-style-bg]').forEach(element => {
     const raw = element.dataset.nexusmailRemoteStyleBg
     if (!raw) return
-    if (!loadRemote) {
+    const layers = loadRemote ? raw.split('|||').map(remoteImageURL).filter(url => url !== null).map(url => `url(${JSON.stringify(url)})`) : []
+    if (layers.length === 0) {
       element.style.backgroundImage = ''
       element.setAttribute('data-nexusmail-blocked', '')
       return
     }
-    const layers = raw.split('|||').filter(Boolean).map(url => `url(${JSON.stringify(url)})`)
-    if (layers.length === 0) return
     element.style.backgroundImage = layers.join(', ')
     element.removeAttribute('data-nexusmail-blocked')
+  })
+  // A link without a scheme ("/unsubscribe", "page.html") was written for the sender's own site, which the mail does not
+  // name. This document has no address of its own either, so the browser took NexusMail's and opened that. One that
+  // begins with two slashes names its host and lacks only the scheme.
+  document.querySelectorAll('a[href],area[href]').forEach(element => {
+    const href = element.getAttribute('href')!.trim()
+    if (/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(href)) return
+    // A browser reads a backslash here as a slash.
+    const named = /^[\\/]{2,}([^\\/].*)$/s.exec(href)
+    if (named) element.setAttribute('href', `https://${named[1]}`)
+    else element.removeAttribute('href')
+  })
+  if (askBeforeLinks) document.querySelectorAll('a[href],area[href]').forEach(element => {
+    let url: URL
+    try { url = new URL(element.getAttribute('href')!.trim()) } catch { return }
+    if (url.protocol === 'https:' || url.protocol === 'http:') element.setAttribute('href', leaveAddress(url.href))
   })
   annotateTables(document)
   return document.body.innerHTML

@@ -1,8 +1,8 @@
 import type {
-  Account, Attachment, Draft, DraftAttachment, DraftInput, Mailbox, MarkReadResult, Message, MessageDetails,
-  MessagePage, OAuthClientStatus, TempDomain, TempMailbox, TempMailboxesResponse,
+  Account, Attachment, BatchResult, Draft, DraftAttachment, DraftInput, Mailbox, MarkReadResult, Message, MessageDetails,
+  MessagePage, MessagePatch, OAuthClientStatus, TempDomain, TempMailbox, TempMailboxesResponse,
   TempMessage, TempMessagePage, GatewayConfig, MailPolicy, PublicShare, PublicShareView, GatewayLog, DomainDNSInfo,
-  TranslateDisclosure, PushTarget, PushTargetInput, PushTargetList, APIToken, APITokenList, APITokenScope,
+  TranslateDisclosure, SignInCodeStatus, SignInCodeSetup, BackupSummary, BackupPlan, PushTarget, PushTargetInput, PushTargetList, APIToken, APITokenList, NewAPIToken,
 } from '../types'
 const csrfKey = 'nexusmail.csrf'
 const expiryKey = 'nexusmail.session-expires'
@@ -79,6 +79,19 @@ export class APIError extends Error {
   constructor(public status: number, public code: string, message: string, public details?: unknown) { super(message) }
 }
 
+// fetchBlob is for an answer that is a file. With a body it asks for one that is made from it.
+async function fetchBlob(path: string, body?: unknown) {
+  const csrf = csrfToken()
+  const response = await fetch(path, body === undefined ? { credentials: 'include' }
+    : { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(body) })
+  if (response.status === 401 && csrf === csrfToken()) clearSession()
+  if (!response.ok) {
+    const payload = (response.headers.get('content-type') ?? '').includes('json') ? await response.json() : null
+    throw new APIError(response.status, payload?.error?.code ?? 'request_failed', payload?.error?.message ?? `HTTP ${response.status}`)
+  }
+  return response.blob()
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   if (init.body && !(init.body instanceof FormData)) headers.set('Content-Type', 'application/json')
@@ -113,9 +126,19 @@ async function publicRequest<T>(path: string): Promise<T> {
   return payload as T
 }
 
+const signInCodePath = '/api/v1/auth/sign-in-code'
+
+function backupForm(file: File, passphrase: string) {
+  const form = new FormData()
+  form.set('file', file)
+  form.set('passphrase', passphrase)
+  return form
+}
+
 export const api = {
-  async login(apiKey: string) {
-    const result = await request<{ csrf_token: string; expires_at: number }>(sessionPath, { method: 'POST', body: JSON.stringify({ api_key: apiKey }) })
+  // code is the second step, when the server answered sign_in_code_required to the key alone.
+  async login(apiKey: string, code?: string) {
+    const result = await request<{ csrf_token: string; expires_at: number }>(sessionPath, { method: 'POST', body: JSON.stringify(code ? { api_key: apiKey, code } : { api_key: apiKey }) })
     localStorage.setItem(csrfKey, result.csrf_token)
     localStorage.removeItem(pendingRevokeKey)
     // The server already reports when the cookie it just set stops being sent.
@@ -143,13 +166,48 @@ export const api = {
   logoutPending: () => revokePending(),
   accounts: () => request<{ items: Account[] }>('/api/v1/accounts'),
   addAccount: (input: unknown) => request<Account | { authorization_url: string }>('/api/v1/accounts', { method: 'POST', body: JSON.stringify(input) }),
+  // A connected account's new credential, or the consent page to open when it signs in with the provider: the
+  // password is left out for those. The account keeps its mail and drafts.
+  renewAccount: (id: number, password?: string) => request<Account | { authorization_url: string }>(`/api/v1/accounts/${id}/credential`, { method: 'POST', body: password === undefined ? undefined : JSON.stringify({ password }) }),
   deleteAccount: (id: number) => request(`/api/v1/accounts/${id}`, { method: 'DELETE' }),
   mailboxes: (accountID: number) => request<{ items: Mailbox[] }>(`/api/v1/accounts/${accountID}/mailboxes`),
   messages: (params: URLSearchParams) => request<MessagePage>(`/api/v1/messages?${params}`),
   markAllRead: (params: URLSearchParams) => request<MarkReadResult>(`/api/v1/messages/mark-read?${params}`, { method: 'POST' }),
-  message: (id: number) => request<MessageDetails>(`/api/v1/messages/${id}`),
-  patchMessage: (id: number, patch: object) => request<Message>(`/api/v1/messages/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
-  // An attachment's bytes, for re-attaching it to a forward. Kept here so the
+  // The history a reply quotes comes folded; see FoldEarlier on the server.
+  message: (id: number) => request<MessageDetails>(`/api/v1/messages/${id}?earlier=fold`),
+  // The provider takes the messages one by one, so many are asked for in parts: a proxy gives up on an answer after a
+  // minute. leaving: the page is going away, and the browser finishes the one request there is time for without it.
+  async patchMessages(ids: number[], patch: MessagePatch, leaving = false): Promise<BatchResult> {
+    const most = leaving ? 500 : 50
+    const result: BatchResult = { done: [], failed: [] }
+    for (let at = 0; at < ids.length; at += most) {
+      const part = ids.slice(at, at + most)
+      try {
+        const answer = await request<BatchResult>('/api/v1/messages/batch', { method: 'POST', body: JSON.stringify({ ids: part, ...patch }), ...(leaving && { keepalive: true }) })
+        result.done.push(...answer.done)
+        result.failed.push(...answer.failed)
+      } catch (err) {
+        // What is done is done, whatever became of the rest.
+        if (at === 0) throw err
+        const code = err instanceof APIError ? err.code : 'unreachable'
+        return { done: result.done, failed: [...result.failed, ...ids.slice(at).map(id => ({ id, code }))] }
+      }
+    }
+    return result
+  },
+  messageSource: (id: number) => fetchBlob(`/api/v1/messages/${id}/raw`),
+  diagnosticsReport: () => fetchBlob('/api/v1/diagnostics'),
+  signInCode: () => request<SignInCodeStatus>(signInCodePath),
+  beginSignInCode: () => request<SignInCodeSetup>(`${signInCodePath}/setup`, { method: 'POST' }),
+  // The answer is the only place the recovery codes ever appear.
+  enableSignInCode: (code: string) => request<{ recovery_codes: string[] }>(signInCodePath, { method: 'POST', body: JSON.stringify({ code }) }),
+  disableSignInCode: (code: string) => request<void>(signInCodePath, { method: 'DELETE', body: JSON.stringify({ code }) }),
+  backupSummary: () => request<BackupSummary>('/api/v1/backup'),
+  createBackup: (input: { api_key: string; passphrase: string; preferences: unknown }) => fetchBlob('/api/v1/backup', input),
+  previewBackup: (file: File, passphrase: string) => request<BackupPlan>('/api/v1/backup/preview', { method: 'POST', body: backupForm(file, passphrase) }),
+  restoreBackup: (file: File, passphrase: string) => request<BackupPlan>('/api/v1/backup/restore', { method: 'POST', body: backupForm(file, passphrase) }),
+  patchMessage: (id: number, patch: MessagePatch) => request<Message>(`/api/v1/messages/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  // An attachment's bytes, for saving it or re-attaching it to a forward. Kept here so the
   // credentials and the 401 handling stay the one transport's business.
   async attachmentFile(messageID: number, attachment: { id: number; filename: string; content_type: string }) {
     const csrf = csrfToken()
@@ -157,6 +215,12 @@ export const api = {
     if (response.status === 401 && csrf === csrfToken()) clearSession()
     if (!response.ok) throw new APIError(response.status, 'attachment_unavailable', `附件 ${attachment.filename} 读取失败（HTTP ${response.status}）`)
     const blob = await response.blob()
+    // A transfer cut short behind a proxy can still end without an error. The header counts what was sent, so it only
+    // compares when that was not compressed on the way.
+    const size = response.headers.get('content-length')
+    if (size !== null && !response.headers.get('content-encoding') && Number(size) !== blob.size) {
+      throw new APIError(502, 'attachment_incomplete', `附件 ${attachment.filename} 没有下载完整`)
+    }
     return new File([blob], attachment.filename || 'attachment', { type: attachment.content_type || blob.type })
   },
   translateDisclosure: () => request<TranslateDisclosure>('/api/v1/translate/disclosure'),
@@ -186,15 +250,16 @@ export const api = {
   testPushTarget: (id: string) => request<{ delivered: boolean }>(`/api/v1/push-targets/${id}/test`, { method: 'POST' }),
   apiTokens: () => request<APITokenList>('/api/v1/api-tokens'),
   // The answer is the only place the token ever appears.
-  createAPIToken: (name: string, scopes: APITokenScope[], expiresInDays: number) =>
-    request<{ token: string; item: APIToken }>('/api/v1/api-tokens', { method: 'POST', body: JSON.stringify({ name, scopes, expires_in_days: expiresInDays }) }),
+  createAPIToken: (input: NewAPIToken) =>
+    request<{ token: string; item: APIToken }>('/api/v1/api-tokens', { method: 'POST', body: JSON.stringify(input) }),
   deleteAPIToken: (id: string) => request(`/api/v1/api-tokens/${id}`, { method: 'DELETE' }),
   // The manual channel: `startOAuth` hands back the same consent URL the popup flow
   // navigates to, plus the state the server will only accept once, and `completeOAuth`
   // trades a pasted code for the account. Both exist because a deployment behind a
   // redirect the browser cannot reach still has to be able to connect a mailbox.
-  startOAuth: (provider: string, displayName: string) =>
-    request<{ authorization_url: string; state: string; redirect_uri: string }>(`/api/v1/oauth/${provider}/authorize`, { method: 'POST', body: JSON.stringify({ display_name: displayName }) }),
+  // accountID names a connected account to sign in to again.
+  startOAuth: (provider: string, displayName: string, accountID?: number) =>
+    request<{ authorization_url: string; state: string; redirect_uri: string }>(`/api/v1/oauth/${provider}/authorize`, { method: 'POST', body: JSON.stringify({ display_name: displayName, account_id: accountID }) }),
   completeOAuth: (provider: string, state: string, code: string) =>
     request<Account>(`/api/v1/oauth/${provider}/code`, { method: 'POST', body: JSON.stringify({ state, code }) }),
   gatewayConfig: () => request<GatewayConfig>('/api/v1/gateway/config'),

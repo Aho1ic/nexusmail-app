@@ -108,3 +108,40 @@ func TestReaderInlineImagesAreBoundedRasterPresentations(t *testing.T) {
 		t.Fatalf("unexpected inline presentation: %#v", images)
 	}
 }
+
+// "Load images" makes the reader's own device ask for them, from inside its network.
+func TestPicturesInsideTheReadersNetworkAreNeverLoaded(t *testing.T) {
+	for _, address := range []string{
+		"http://localhost/a.gif", "http://LOCALHOST:8080/a.gif", "http://localhost./a.gif", "https://app.localhost/a.gif", "http://nas/a.gif",
+		"http://printer.local/a.gif", "http://router.lan/a.gif", "http://wiki.internal/a.gif", "http://box.home.arpa/a.gif",
+		"http://127.0.0.1/a.gif", "http://127.0.0.1:9/a.gif", "http://10.0.0.8/a.gif", "http://172.20.1.1/a.gif", "http://192.168.1.1/cgi-bin/reboot",
+		"http://169.254.169.254/latest/meta-data", "http://100.64.0.1/a.gif", "http://0.0.0.0/a.gif", "http://0/a.gif",
+		"http://127.1/a.gif", "http://2130706433/a.gif", "http://0x7f000001/a.gif", "http://0x7f.0.0.1/a.gif", "http://017700000001/a.gif",
+		"http://[::1]/a.gif", "http://[::ffff:192.168.1.1]/a.gif", "http://[fe80::1]/a.gif", "http://[fd00::1]:80/a.gif",
+		"http:192.168.1.1/a.gif", "https:\\\\192.168.1.1/a.gif", "//192.168.1.1/a.gif", "http://pics.example.com@192.168.1.1/a.gif",
+		"http://１２７.０.０.１/a.gif", "http://127%2e0%2e0%2e1/a.gif", "http:///192.168.1.1/a.gif",
+	} {
+		if !leadsInside(address) {
+			t.Errorf("%s: host %q passes for a public one", address, remoteHost(address))
+		}
+		cleaned := sanitizeHTML(`<p>hi</p><img src="` + address + `" alt="x"><table><tr><td style="background-image:url('` + address + `')">y</td></tr></table>`)
+		for _, page := range []string{cleaned, ReaderHTML(cleaned, true)} {
+			if strings.Contains(page, "a.gif") || strings.Contains(page, "reboot") || strings.Contains(page, "meta-data") {
+				t.Errorf("%s is still in %q", address, page)
+			}
+		}
+	}
+	for _, address := range []string{
+		"https://pics.example.com/a.gif", "http://203.0.113.9/a.gif", "http://8.8.8.8:8080/a.gif", "//cdn.example.co.uk/a.gif", "https://例え.jp/a.gif",
+		"https://my_shop.example.com/a.gif", "https://[2606:4700::1111]/a.gif", "https://localhost.example.com/a.gif", "https://1.example.com/a.gif",
+	} {
+		cleaned := sanitizeHTML(`<img src="` + address + `">`)
+		if leadsInside(address) || !strings.Contains(cleaned, "a.gif") || !strings.Contains(ReaderHTML(cleaned, true), "a.gif") {
+			t.Errorf("%s is refused: %q", address, cleaned)
+		}
+	}
+	// A box keeps its own colour when its picture is dropped.
+	if cleaned := sanitizeHTML(`<div style="background: #0a0 url(http://192.168.1.1/a.png)">hi</div>`); !strings.Contains(cleaned, "#0a0") || strings.Contains(cleaned, "192.168") {
+		t.Errorf("shorthand: %q", cleaned)
+	}
+}

@@ -66,7 +66,7 @@ func TestTokensExpireAndAreStoredOnlyAsHashes(t *testing.T) {
 	svc := New(repo)
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	svc.now = func() time.Time { return now }
-	created, err := svc.Create(context.Background(), " script ", []string{ScopeTempRead, ScopeMailRead, ScopeMailRead}, 7)
+	created, err := svc.Create(context.Background(), Input{Name: " script ", Scopes: []string{ScopeTempRead, ScopeMailRead, ScopeMailRead}, ExpiresInDays: 7})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,5 +106,32 @@ func TestTokensExpireAndAreStoredOnlyAsHashes(t *testing.T) {
 func TestAStoredScopeNoLongerKnownGrantsNothing(t *testing.T) {
 	if got := parseScopes("mail.read mail.send admin"); len(got) != 1 || got[0] != ScopeMailRead {
 		t.Fatalf("scopes = %v", got)
+	}
+}
+
+func TestATokenIsForTheMailboxesItNames(t *testing.T) {
+	repo := &memoryRepo{}
+	svc := New(repo)
+	input := Input{Name: "script", Scopes: []string{ScopeMailRead, ScopeTempRead}, ExpiresInDays: 7, AccountIDs: []int64{9, 4, 9}}
+	created, err := svc.Create(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := repo.tokens[0]; got.AccountIDs != "4 9" || got.TempMailboxIDs != "" {
+		t.Fatalf("stored = %q, %q", got.AccountIDs, got.TempMailboxIDs)
+	}
+	token, err := svc.Authenticate(context.Background(), created.Token)
+	if err != nil || !token.MayAccount(4) || !token.MayAccount(9) || token.MayAccount(5) || !token.MayTempMailbox(5) {
+		t.Fatalf("token = %#v, %v", token, err)
+	}
+	for _, ids := range [][]int64{{0}, {-1}, make([]int64, maxMailboxes+1)} {
+		input.AccountIDs = ids
+		if _, err := svc.Create(context.Background(), input); !errors.Is(err, ports.ErrInvalidInput) {
+			t.Errorf("ids %v: %v", ids, err)
+		}
+	}
+	// A list nobody can read is for no mailbox, not for every one.
+	if broken := (View{AccountIDs: parseIDs("4 x")}); broken.MayAccount(4) || broken.MayAccount(1) {
+		t.Fatalf("broken = %#v", broken)
 	}
 }

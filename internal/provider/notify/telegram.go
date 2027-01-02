@@ -21,6 +21,13 @@ func NewTelegramSender() *TelegramSender {
 	}
 }
 
+// StatusError is an answer of Telegram's that refused the message.
+type StatusError int
+
+func (e StatusError) Error() string {
+	return fmt.Sprintf("telegram request failed with status %d", int(e))
+}
+
 type telegramPayload struct {
 	ChatID    int64  `json:"chat_id"`
 	Text      string `json:"text"`
@@ -50,7 +57,7 @@ func (t *TelegramSender) SendMessage(ctx context.Context, botToken string, chatI
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("telegram request failed with status %d", resp.StatusCode)
+		return StatusError(resp.StatusCode)
 	}
 	return nil
 }

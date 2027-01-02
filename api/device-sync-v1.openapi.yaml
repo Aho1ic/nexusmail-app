@@ -27,6 +27,20 @@ paths:
                   expires_at_ms: { type: integer, format: int64 }
         '401': { $ref: '#/components/responses/Error' }
 
+  /pair/invites/{id}:
+    delete:
+      summary: Withdraw a pairing invitation nobody has used
+      description: Its code stops working at once. A device paired with it before stays paired.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Invitation withdrawn }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+
   /pair/redeem:
     post:
       summary: Redeem pairing invitation and establish device credentials

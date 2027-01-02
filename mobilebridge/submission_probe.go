@@ -2,8 +2,6 @@ package mobilebridge
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -11,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/emersion/go-sasl"
 	gosmtp "github.com/emersion/go-smtp"
 
 	"nexusmail/internal/mailcore/smtpclient"
@@ -22,6 +19,8 @@ const probeTimeout = 30 * time.Second
 
 // ProbeSubmission logs in to the SMTP submission server and quits without sending anything. An account being added is
 // checked with it, so wrong SMTP settings show up while the user is still on the form rather than at the first send.
+// It goes the way a send goes (smtpclient.Client.Check), the server's other standard port included where the network
+// blocks the configured one.
 //
 // A failure says where and how it failed, in a message built only from fixed words and the server's status codes:
 // "submission stage=<connect|starttls|hello|auth> kind=<kind>[ code=<n>][ enhanced=<x.y.z>]", plus the network
@@ -42,80 +41,15 @@ func ProbeSubmission(smtpConfig *ConnectConfig, secret string, handle *CancelHan
 	}
 	ctx, cancel := context.WithTimeout(base, probeTimeout)
 	defer cancel()
-	failure := probeSubmissionOnce(ctx, smtpConfig, secret, roots)
-	if failure != nil && failure.stage == "auth" && smtpConfig.usesOAuth() && smtpConfig.TwoStepXOAUTH2 && ctx.Err() == nil &&
-		smtpclient.TwoStepXOAUTH2Unsupported(failure.err) {
-		// The same fallback as a real send (smtpclient.Client.Send): the response on the AUTH line, once more.
-		oneStep := *smtpConfig
-		oneStep.TwoStepXOAUTH2 = false
-		failure = probeSubmissionOnce(ctx, &oneStep, secret, roots)
+	client := smtpclient.NewWithRoots(probeTimeout, roots, smtpclient.WithDialContext(func(ctx context.Context, _, address string) (net.Conn, error) {
+		return mailDial(ctx, address, 0)
+	}))
+	err = client.Check(ctx, submissionClientConfig(smtpConfig), submissionCredential(smtpConfig, secret))
+	var failure *smtpclient.DeliveryError
+	if errors.As(err, &failure) {
+		return submissionFailed(failure.Stage, failure.Err, ctx)
 	}
-	if failure != nil {
-		return submissionFailed(failure.stage, failure.err, ctx)
-	}
-	return nil
-}
-
-// probeFailure is the stage one attempt failed at and its unclassified cause.
-type probeFailure struct {
-	stage string
-	err   error
-}
-
-// probeSubmissionOnce is one connection's check; nil when the login went through.
-func probeSubmissionOnce(ctx context.Context, smtpConfig *ConnectConfig, secret string, roots *x509.CertPool) *probeFailure {
-	raw, err := mailDial(ctx, net.JoinHostPort(smtpConfig.Host, strconv.Itoa(smtpConfig.Port)), 0)
-	if err != nil {
-		return &probeFailure{"connect", err}
-	}
-	defer raw.Close()
-	// Closing the socket is the only way to interrupt go-smtp mid-command, on cancellation and on the deadline alike.
-	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
-	defer stop()
-	_ = raw.SetDeadline(time.Now().Add(probeTimeout))
-
-	tlsConfig := tlsConfigFor(smtpConfig.Host)
-	if roots != nil {
-		tlsConfig.RootCAs = roots
-	}
-	var wire net.Conn = raw
-	if smtpConfig.TLSMode == "implicit" {
-		secure := tls.Client(raw, tlsConfig)
-		if err := secure.HandshakeContext(ctx); err != nil {
-			return &probeFailure{"connect", err}
-		}
-		wire = secure
-	}
-	var client *gosmtp.Client
-	if smtpConfig.TLSMode == "starttls" {
-		// The greeting, the first EHLO and STARTTLS; the TLS handshake itself runs on the next command, the EHLO below.
-		if client, err = gosmtp.NewClientStartTLS(wire, tlsConfig); err != nil {
-			return &probeFailure{"starttls", err}
-		}
-	} else {
-		client = gosmtp.NewClient(wire)
-	}
-	defer client.Close()
-	// The EHLO that Auth would otherwise send itself, under the same name go-smtp uses ("localhost"), so a server
-	// refusing it is not taken for a refused login.
-	if err := client.Hello("localhost"); err != nil {
-		return &probeFailure{"hello", err}
-	}
-	// The same mechanism choice as a real send (internal/mailcore/smtpclient), so a probe that passes means sending
-	// will log in the same way.
-	var auth sasl.Client
-	if smtpConfig.usesOAuth() {
-		auth = smtpclient.NewXOAUTH2ClientFor(smtpclient.Config{Username: smtpConfig.Username, XOAUTH2TwoStep: smtpConfig.TwoStepXOAUTH2}, secret)
-	} else if !client.SupportsAuth("LOGIN") && client.SupportsAuth("PLAIN") {
-		auth = sasl.NewPlainClient("", smtpConfig.Username, secret)
-	} else {
-		auth = sasl.NewLoginClient(smtpConfig.Username, secret)
-	}
-	if err := client.Auth(auth); err != nil {
-		return &probeFailure{"auth", err}
-	}
-	_ = client.Quit()
-	return nil
+	return err
 }
 
 // submissionFailed describes a failed check at one stage; see ProbeSubmission for the message.

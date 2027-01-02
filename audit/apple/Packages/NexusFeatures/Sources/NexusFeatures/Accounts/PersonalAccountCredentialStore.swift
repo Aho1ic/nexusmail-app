@@ -69,7 +69,7 @@ public final class PersonalKeychainCredentialStore: PersonalAccountCredentialSto
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         // References are new UUIDs. Never delete/replace another account's credential.
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else {
-            throw PlatformError(code: .unknown, message: String(localized: "无法安全保存邮箱凭据，请解锁设备后重试。"))
+            throw PlatformError(code: .unknown, message: String(localized: "无法安全保存邮箱凭据，请解锁设备后重试。"), reason: PlatformErrorReason.keychainNotSaved)
         }
     }
 
@@ -77,7 +77,7 @@ public final class PersonalKeychainCredentialStore: PersonalAccountCredentialSto
         let attributes: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(credential)]
         // SecItemAdd on the same reference fails as a duplicate; an existing item can only be updated in place.
         guard SecItemUpdate(query(reference: reference) as CFDictionary, attributes as CFDictionary) == errSecSuccess else {
-            throw PlatformError(code: .unknown, message: String(localized: "无法安全保存邮箱凭据，请解锁设备后重试。"))
+            throw PlatformError(code: .unknown, message: String(localized: "无法安全保存邮箱凭据，请解锁设备后重试。"), reason: PlatformErrorReason.keychainNotSaved)
         }
     }
 
@@ -90,7 +90,7 @@ public final class PersonalKeychainCredentialStore: PersonalAccountCredentialSto
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data,
               let credential = try? JSONDecoder().decode(PersonalAccountCredential.self, from: data) else {
-            throw PlatformError(code: .unknown, message: String(localized: "无法读取邮箱凭据，请解锁设备后重试。"))
+            throw PlatformError(code: .unknown, message: String(localized: "无法读取邮箱凭据，请解锁设备后重试。"), reason: PlatformErrorReason.keychainUnreadable)
         }
         return credential
     }

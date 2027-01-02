@@ -2,14 +2,17 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FlipWorkspace, useFlipChrome } from './components/flip/FlipWorkspace'
 import { APIError, api, isAuthenticated, onSessionInvalidated, type LogoutOutcome } from './lib/api'
 import { listenForCopyRequests, registerServiceWorker, showOTPNotification } from './lib/notifications'
-import { accountTag, loadPreferences, savePreferences, type Preferences } from './lib/preferences'
+import { accountTag, loadPreferences, rememberPictures, savePreferences, type Preferences } from './lib/preferences'
 import { accountColor } from './lib/accountColors'
 import { messageOf } from './lib/format'
 import { buildListEntries, resolveStackMode, type ListEntry } from './lib/stack'
 import { senderEmail, senderLabel } from './lib/sender'
 import { notificationsEnabled, notify, useRealtime } from './hooks/useRealtime'
-import { useKeyboard } from './hooks/useKeyboard'
+import { useKeyboard, useListKeys } from './hooks/useKeyboard'
+import { useDepartures, type Move, type Settled } from './hooks/useDepartures'
+import { applyConditions, noConditions, type Conditions } from './lib/conditions'
 import { AccountDialog } from './components/AccountDialog'
+import { ChoiceSummary, type Choice } from './components/ChoiceBar'
 import { Composer } from './components/Composer'
 import { Login } from './components/Login'
 import { MailboxNav } from './components/MailboxNav'
@@ -18,8 +21,9 @@ import { MessageList } from './components/MessageList'
 import { SenderThreadPane } from './components/SenderThreadPane'
 import { OutboxDialog } from './components/OutboxDialog'
 import { SettingsDialog } from './components/SettingsDialog'
+import { UndoCapsule } from './components/UndoCapsule'
 import { Welcome } from './components/shared'
-import type { Account, Attachment, Draft, EventEnvelope, Mailbox, Message, MessageDetails, MessagePage } from './types'
+import type { Account, Attachment, Draft, EventEnvelope, Mailbox, Message, MessageDetails, MessagePage, MessagePatch } from './types'
 import type { ComposeMode } from './lib/compose'
 import { forgetHeldCompose, heldCompose } from './lib/heldCompose'
 import { forwardedFiles } from './lib/messagehtml'
@@ -55,7 +59,14 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   // Entering it releases the other two, and any scope change releases it.
   const [starredView, setStarredView] = useState(false)
   const [foldersCollapsed, setFoldersCollapsed] = useState(false)
-  const [messages, setMessages] = useState<Message[]>([])
+  const [messages, showMessages] = useState<Message[]>([])
+  // The list as it is now, which the last render need not have shown yet: two answers can come in before the next one,
+  // and the second has to start from what the first left.
+  const currentMessages = useRef(messages)
+  const setMessages = useCallback((change: Message[] | ((items: Message[]) => Message[])) => {
+    currentMessages.current = typeof change === 'function' ? change(currentMessages.current) : change
+    showMessages(currentMessages.current)
+  }, [])
   const [selected, setSelected] = useState<Message | null>(null)
   // The open message's id as of the last render, for work that settles later.
   const openMessageID = useRef<number | null>(null)
@@ -63,6 +74,8 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   const [details, setDetails] = useState<MessageDetails | null>(null)
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
+  // What a search asks for beside its words. Like the query it narrows whichever view is on screen.
+  const [conditions, setConditions] = useState<Conditions>(noConditions)
   const [cursor, setCursor] = useState<string | undefined>()
   const [unreadTotal, setUnreadTotal] = useState(0)
   const [revealID, setRevealID] = useState<number | null>(null)
@@ -70,6 +83,8 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   const [error, setError] = useState('')
   const [pane, setPane] = useState<Pane>('list')
   const [showAccounts, setShowAccounts] = useState(false)
+  // The account being signed in to again, from its card in the settings.
+  const [renewing, setRenewing] = useState<Account | null>(null)
   // Mail the last session ended under is opened again.
   const [restored, setRestored] = useState(heldCompose)
   useEffect(forgetHeldCompose, [])
@@ -138,9 +153,10 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
       if (selectedMailbox) params.set('mailbox_id', String(selectedMailbox)); else params.set('folder', 'inbox')
     }
     applyListFilter(params, listFilter)
+    applyConditions(params, conditions)
     if (debouncedQuery) params.set('query', debouncedQuery)
     return params
-  }, [starredView, selectedAccount, selectedMailbox, debouncedQuery, listFilter])
+  }, [starredView, selectedAccount, selectedMailbox, debouncedQuery, listFilter, conditions])
 
   // Applies in-flight mark-reads onto a freshly loaded page so switching views,
   // refreshing, or a realtime quiet reload cannot resurrect a row the user already
@@ -195,11 +211,61 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   // True once the user has pulled extra pages. A quiet realtime refresh must not
   // collapse a paginated list back to page 1 and lose the loaded history.
   const loadedExtra = useRef(false)
-  const shownMessages = useRef(messages)
-  shownMessages.current = messages
+  // The next page has a generation of its own: only a list that starts over voids it. It used to share the one above,
+  // and mail arriving while the page was on its way threw the page away.
+  const listStart = useRef(0)
+  const loadingMore = useRef(false)
+
+  // A refresh of a list that was paged down puts the first page on top of the rows below it. Older mail that came in among those, as
+  // when the history of an account is being fetched, is in neither: once the refreshes pause, the rows are read again too.
+  const rereadTimer = useRef<number | undefined>(undefined)
+  const reread = useCallback(async () => {
+    const start = listStart.current, newest = generation.current
+    const moved = () => start !== listStart.current || newest !== generation.current
+    const deepest = currentMessages.current.at(-1)
+    if (loadingMore.current || !deepest) return
+    const rows: Message[] = []
+    let next: string | undefined
+    let covered = false
+    try {
+      for (let pages = 0; pages < 10 && !covered; pages++) {
+        const params = viewParams()
+        params.set('limit', '100')
+        if (next) params.set('cursor', next)
+        const page = applyPendingReads(await api.messages(params))
+        if (moved()) return
+        rows.push(...page.items)
+        next = page.next_cursor
+        // The last row of the list may be gone itself.
+        covered = !next || page.items.some(item => item.id === deepest.id) || (rows.at(-1)?.received_at ?? 0) < deepest.received_at
+      }
+    } catch { return } // The list stays as it is; the next refresh tries again.
+    // Another page came meanwhile, or is on its way: it belongs below the rows that are there.
+    if (loadingMore.current || currentMessages.current.at(-1)?.id !== deepest.id) return
+    if (covered) {
+      setMessages(rows)
+      setCursor(next)
+      return
+    }
+    // Paged down farther than this looks: what is below stays, and the cursor is theirs.
+    const there = new Set(rows.map(item => item.id))
+    const last = currentMessages.current.reduce((found, item, index) => there.has(item.id) ? index : found, -1)
+    setMessages([...rows, ...currentMessages.current.slice(last + 1)])
+  }, [viewParams, applyPendingReads, setMessages])
+  const rereadSoon = useCallback(() => {
+    window.clearTimeout(rereadTimer.current)
+    rereadTimer.current = window.setTimeout(() => void reread(), 5000)
+  }, [reread])
+  useEffect(() => () => window.clearTimeout(rereadTimer.current), [viewParams])
 
   const loadMessages = useCallback(async (append = false, nextCursor?: string, quiet = false) => {
-    const current = ++generation.current
+    const newest = append ? generation.current : ++generation.current
+    // A list that starts over: whatever page was on its way belongs to the old one.
+    const startOver = () => { listStart.current += 1; loadingMore.current = false }
+    if (append) loadingMore.current = true
+    else if (!quiet) startOver()
+    const start = listStart.current
+    const superseded = () => append ? start !== listStart.current : newest !== generation.current
     if (!quiet) setLoading(true)
     setError('')
     const params = viewParams()
@@ -212,22 +278,24 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     if (nextCursor) params.set('cursor', nextCursor)
     try {
       const page = applyPendingReads(await api.messages(params))
-      if (current !== generation.current) return
+      if (superseded()) return
       if (append) {
         loadedExtra.current = true
         setMessages(items => [...items, ...page.items.filter(item => !items.some(existing => existing.id === item.id))])
         setCursor(page.next_cursor)
-      } else if (quiet && loadedExtra.current) {
+      } else if (quiet && (loadedExtra.current || loadingMore.current)) {
         // Page 1 goes on top of what load-more already pulled, and the cursor still
         // points past the deepest loaded row - as long as the two meet. More new mail
         // than a page holds leaves a gap between them that neither load-more nor a
         // later refresh would fill, so the list starts over from page 1 then. It also
         // does when page 1 is all there is.
         const pageIDs = new Set(page.items.map(item => item.id))
-        const deepest = shownMessages.current.reduce((last, item, index) => pageIDs.has(item.id) ? index : last, -1)
+        const deepest = currentMessages.current.reduce((last, item, index) => pageIDs.has(item.id) ? index : last, -1)
         if (page.next_cursor && deepest >= 0) {
-          setMessages([...page.items, ...shownMessages.current.slice(deepest + 1)])
+          setMessages([...page.items, ...currentMessages.current.slice(deepest + 1)])
+          rereadSoon()
         } else {
+          startOver()
           loadedExtra.current = false
           setMessages(page.items)
           setCursor(page.next_cursor)
@@ -237,7 +305,8 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
         setMessages(page.items)
         setCursor(page.next_cursor)
       }
-      setUnreadTotal(page.unread_total ?? 0)
+      // A refresh that began after this page was asked for has the newer count.
+      if (newest === generation.current) setUnreadTotal(page.unread_total ?? 0)
       if (revealing) {
         // Same predicate as the badge's server-side count, so the row picked here is
         // one the badge is actually counting.
@@ -245,10 +314,14 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
         setRevealID(target?.id ?? null)
         if (!target && (page.unread_total ?? 0) > 0) announce('未读邮件不在最近 100 封内，可继续向下加载')
       }
-    } catch (err) { if (current === generation.current) setError(messageOf(err)) }
-    // The spinner belongs to the newest load, so a superseded one must leave it up.
-    finally { if (current === generation.current) setLoading(false) }
-  }, [viewParams, announce, applyPendingReads])
+    } catch (err) { if (!superseded()) setError(messageOf(err)) }
+    // The spinner belongs to the newest load, so a superseded one must leave it up, and so must a refresh that ends
+    // while the next page is still on its way.
+    finally {
+      if (append && !superseded()) loadingMore.current = false
+      if (!superseded() && !loadingMore.current) setLoading(false)
+    }
+  }, [viewParams, announce, applyPendingReads, setMessages, rereadSoon])
 
   useEffect(() => { loadAccounts() }, [loadAccounts])
   // A stack belongs to one view. Leaving it must not keep the previous sender's
@@ -364,6 +437,66 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   }, [])
   useRealtime(refreshQuietly, handleEvent, resync, checkSession)
 
+  // --- mail that leaves the list, and mail that is ticked ---
+  const afterDeparture = (result: Settled) => {
+    if (result.done.size > 0) {
+      const gone = currentMessages.current.filter(message => result.done.has(message.id) && !message.is_read && message.direction === 'incoming').length
+      const stays = (message: Message) => !result.done.has(message.id)
+      setMessages(items => items.filter(stays))
+      setStackFocus(current => current && { ...current, messages: current.messages.filter(stays) })
+      setUnreadTotal(total => Math.max(total - gone, 0))
+      // A list asked for before the mail was gone may still be on its way, with the mail in it. This one takes its place.
+      latestQuietRefresh.current()
+    }
+    if (result.failed.size > 0 && result.code !== 'authentication_required' && result.code !== 'unauthorized') {
+      const why = result.code === 'provider_unavailable' ? '邮箱暂时连不上' : result.code === 'unreachable' ? '和服务器的连接断开了' : result.code === 'not_found' ? '邮箱里已经没有了' : '邮箱没有接受'
+      announce(`${result.failed.size} 封没能${result.verb}，已放回列表：${why}`)
+    }
+  }
+  const departures = useDepartures(afterDeparture)
+  const latestQuietRefresh = useRef(refreshQuietly)
+  useEffect(() => { latestQuietRefresh.current = refreshQuietly }, [refreshQuietly])
+  // The list as it is shown: without the mail that is on its way out.
+  const shown = useMemo(() => departures.hidden.size > 0 ? messages.filter(message => !departures.hidden.has(message.id)) : messages, [messages, departures.hidden])
+  const accountMap = useMemo(() => new Map(accounts.map(account => [account.id, account])), [accounts])
+  const ownAddresses = useMemo(() => accounts.map(account => account.email), [accounts])
+  // The open folder's role decides which moves make sense: trashing from the trash
+  // would be a no-op the list could not show.
+  const currentRole = !starredView && selectedMailbox ? mailboxes.find(box => box.id === selectedMailbox)?.role ?? '' : ''
+  const stackMode = resolveStackMode(preferences.stackBySender, preferences.stackConsecutive)
+  const listEntries = useMemo(() => buildListEntries(shown, stackMode), [shown, stackMode])
+  // Ticks belong to the view they were made in. Another folder, filter or search has none, and nobody has to clear them.
+  const view = viewParams().toString()
+  const [chosen, setChosen] = useState<Chosen>(none)
+  const anchor = useRef<number | null>(null)
+  const chosenMessages = useMemo(() => chosen.view === view ? shown.filter(message => chosen.ids.has(message.id)) : [], [chosen, view, shown])
+  function choose(targets: Message[], range: boolean) {
+    const order = listEntries.flatMap(entry => entry.kind === 'message' ? [entry.message] : entry.messages)
+    const ids = new Set(chosenMessages.map(message => message.id))
+    const from = range ? order.findIndex(message => message.id === (anchor.current ?? selected?.id)) : -1
+    const to = order.findIndex(message => message.id === targets[targets.length - 1].id)
+    if (from >= 0 && to >= 0) order.slice(Math.min(from, to), Math.max(from, to) + 1).concat(targets).forEach(message => ids.add(message.id))
+    else if (targets.every(message => ids.has(message.id))) targets.forEach(message => ids.delete(message.id))
+    else targets.forEach(message => ids.add(message.id))
+    anchor.current = targets[0].id
+    setChosen({ view, ids })
+  }
+
+  const choice: Choice | null = chosenMessages.length === 0 ? null : {
+    messages: chosenMessages,
+    isAll: chosenMessages.length === shown.length,
+    hasMore: cursor !== undefined,
+    canArchive: currentRole !== 'archive',
+    canTrash: currentRole !== 'trash',
+    currentMailboxID: starredView ? null : selectedMailbox,
+    onAll: () => setChosen({ view, ids: new Set(shown.map(message => message.id)) }),
+    onNone: () => setChosen(none),
+    onArchive: () => archive(chosenMessages),
+    onMove: box => moveTo(chosenMessages, box),
+    onRead: read => { void markChosen(chosenMessages, read) },
+    onTrash: () => trash(chosenMessages),
+  }
+
   async function markViewRead() {
     setMarkingRead(true)
     try {
@@ -431,24 +564,18 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   // One PATCH on one message, from the reading pane, a list row or a shortcut.
   // The message a change is for is fixed when the button is pressed; a response
   // that lands after another message was opened updates the list and nothing else.
-  // The provider answers first, so nothing changes on screen until it agreed; a
-  // move (archive, junk, trash, another folder) then takes the row out of the list
-  // and, when it was the open message, closes the reading pane.
-  async function mutate(target: Message, patch: { is_read?: boolean; is_starred?: boolean; archive?: boolean; junk?: boolean; trash?: boolean; mailbox_id?: number }, notice?: string) {
+  // The provider answers first, so nothing changes on screen until it agreed.
+  async function mutate(target: Message, patch: Pick<MessagePatch, 'is_read' | 'is_starred'>, notice?: string) {
     try {
       const updated = await api.patchMessage(target.id, patch)
       if (patch.is_read === false) pendingReads.current.delete(target.id)
       if (patch.is_read !== undefined && patch.is_read !== target.is_read && target.direction === 'incoming') {
         setUnreadTotal(total => Math.max(total + (patch.is_read ? -1 : 1), 0))
       }
-      const moved = Boolean(patch.archive || patch.junk || patch.trash || patch.mailbox_id)
-      setMessages(items => moved ? items.filter(item => item.id !== target.id) : items.map(item => item.id === updated.id ? updated : item))
-      setStackFocus(current => current && current.messages.some(item => item.id === target.id)
-        ? { ...current, messages: moved ? current.messages.filter(item => item.id !== target.id) : current.messages.map(item => item.id === updated.id ? updated : item) }
-        : current)
+      replaceRows([updated])
       if (openMessageID.current === target.id) {
-        if (moved) { setSelected(null); setDetails(null); setStackFocus(null); setPane('list') }
-        else { setSelected(updated); setDetails(current => current && current.message.id === updated.id ? { ...current, message: { ...current.message, ...updated } } : current) }
+        setSelected(updated)
+        setDetails(current => current && current.message.id === updated.id ? { ...current, message: { ...current.message, ...updated } } : current)
       }
       if (notice) announce(notice)
     } catch (err) {
@@ -458,11 +585,60 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   }
   const mutateMessage = (patch: Parameters<typeof mutate>[1], notice?: string) => { if (selected) void mutate(selected, patch, notice) }
 
+  function replaceRows(rows: Message[]) {
+    const byID = new Map(rows.map(row => [row.id, row]))
+    const replaced = (items: Message[]) => items.map(item => byID.get(item.id) ?? item)
+    setMessages(replaced)
+    setStackFocus(current => current && { ...current, messages: replaced(current.messages) })
+  }
+
+  // Mail leaves the list at once and the provider is told a little later, so that it can be taken back (useDepartures).
+  // said takes the count behind it when there are several: "已归档", "已归档 3 封".
+  function depart(targets: Message[], move: Move, said: (count: string) => string, verb: string) {
+    // A local copy of sent mail has nothing at the provider to move; archiving it is noted here alone.
+    const going = move.archive ? targets : targets.filter(message => message.direction === 'incoming')
+    if (going.length === 0) { announce('这是存在本机的已发送副本，只能归档'); return }
+    departures.leave(going, move, said(going.length > 1 ? ` ${going.length} 封` : ''), verb)
+    setChosen(none)
+    if (openMessageID.current !== null && going.some(message => message.id === openMessageID.current)) {
+      setSelected(null); setDetails(null); setStackFocus(null); setPane('list')
+    }
+  }
+  const archive = (targets: Message[]) => depart(targets, { archive: true }, count => `已归档${count}`, '归档')
+  const trash = (targets: Message[]) => depart(targets, { trash: true }, count => count ? `已把${count}移到废纸篓` : '已移到废纸篓', '删除')
+  const junk = (targets: Message[]) => depart(targets, { junk: true }, count => count ? `已把${count}移到垃圾邮件` : '已移到垃圾邮件', '移到垃圾邮件')
+  const moveTo = (targets: Message[], box: Mailbox) => {
+    const name = `「${box.display_name || box.remote_name}」`
+    depart(targets, { mailbox_id: box.id }, count => count ? `已把${count}移到${name}` : `已移到${name}`, '移动')
+  }
+
   function rowAction(target: Message, action: RowAction) {
     if (action === 'read') void mutate(target, { is_read: !target.is_read })
     else if (action === 'star') void mutate(target, { is_starred: !target.is_starred })
-    else if (action === 'archive') void mutate(target, { archive: true }, '已归档')
-    else void mutate(target, { trash: true }, '已移到废纸篓')
+    else if (action === 'archive') archive([target])
+    else trash([target])
+  }
+
+  // One request for an account's mail, like a departure; the rows change once the provider agreed.
+  async function markChosen(targets: Message[], read: boolean) {
+    setChosen(none)
+    const going = targets.filter(message => message.is_read !== read)
+    const accountsOf = new Map<number, number[]>()
+    for (const message of going) accountsOf.set(message.account_id, [...accountsOf.get(message.account_id) ?? [], message.id])
+    const done = new Set<number>()
+    let problem = ''
+    await Promise.all(Array.from(accountsOf.values(), async ids => {
+      try { (await api.patchMessages(ids, { is_read: read })).done.forEach(id => done.add(id)) }
+      catch (err) { if (!(err instanceof APIError && err.status === 401)) problem = messageOf(err) }
+    }))
+    const changed = going.filter(message => done.has(message.id))
+    if (!read) changed.forEach(message => pendingReads.current.delete(message.id))
+    replaceRows(changed.map(message => ({ ...message, is_read: read })))
+    const counted = changed.filter(message => message.direction === 'incoming').length
+    setUnreadTotal(total => Math.max(total + (read ? -counted : counted), 0))
+    if (openMessageID.current !== null && done.has(openMessageID.current)) setSelected(current => current && { ...current, is_read: read })
+    if (changed.length < going.length) announce(`${going.length - changed.length} 封没能标记${problem ? `：${problem}` : ''}`)
+    else announce(`已把 ${changed.length} 封标为${read ? '已读' : '未读'}`)
   }
 
   // Reply, reply all and forward start from the loaded detail when there is one:
@@ -538,6 +714,7 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
       else if (selectedMailbox) params.set('mailbox_id', String(selectedMailbox))
       else params.set('folder', 'inbox')
       applyListFilter(params, listFilter)
+      applyConditions(params, { period: conditions.period })
       const page = await api.messages(params)
       const merged = applyPendingReads(page).items
       setStackFocus(current => current && current.key === entry.key
@@ -560,24 +737,34 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
   // still-mounted mailbox, so without this 'e' archived the message behind an open
   // dialog — destructive, and not undoable from this UI — and 'c' mounted a second
   // composer over the first.
-  const dialogOpen = showAccounts || showComposer || showOutbox || showSettings
+  const dialogOpen = showAccounts || renewing !== null || showComposer || showOutbox || showSettings
   useEffect(() => { setBlocking(dialogOpen) }, [dialogOpen, setBlocking])
   const keyActions = {
     reply: () => answer('reply'),
     replyAll: () => answer('replyAll'),
     forward: () => answer('forward'),
-    trash: () => { if (selected && selected.direction === 'incoming' && currentRole !== 'trash') mutateMessage({ trash: true }, '已移到废纸篓') },
+    trash: () => { if (selected && selected.direction === 'incoming' && currentRole !== 'trash') trash([selected]) },
     toggleRead: () => { if (selected) mutateMessage({ is_read: !selected.is_read }) },
     toggleStar: () => { if (selected) mutateMessage({ is_starred: !selected.is_starred }) },
   }
-  useKeyboard(active && preferences.keyboardShortcuts, dialogOpen, messages, selected, openMessage, () => compose(), () => mutateMessage({ archive: true }), keyActions)
+  useKeyboard(active && preferences.keyboardShortcuts && !choice, dialogOpen, shown, selected, openMessage, () => compose(), () => { if (selected) archive([selected]) }, keyActions)
+  useListKeys(active && !dialogOpen, {
+    undo: departures.undo,
+    chooseAll: shown.length > 0 ? () => setChosen({ view, ids: new Set(shown.map(message => message.id)) }) : undefined,
+    chooseNone: choice ? () => setChosen(none) : undefined,
+  })
 
   // The local session ends either way. Swallowing the failure rather than letting
   // `finally` re-throw keeps a rejected DELETE from escaping the click handler as
   // an unhandled rejection, which is all the caller would ever see of it.
   // api.logout never leaves this browser signed in; it reports whether the server
   // revoked the session too, which the login screen then says.
-  async function logout() { onLogout(await api.logout()) }
+  // What is still held back is sent first: nobody would be left to send it. The server goes on without us, so a slow
+  // provider keeps nobody from signing out.
+  async function logout() {
+    await Promise.race([departures.flush(), new Promise(resolve => window.setTimeout(resolve, 3000))])
+    onLogout(await api.logout())
+  }
 
   // The deleted account may be the one on screen, and its mailboxes and mail went
   // with it. Releasing the scope is enough to reload both: the folder effect and the
@@ -589,17 +776,15 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
     if (selectedAccount !== id) { loadMessages(); return }
     setSelectedAccount(null); setSelectedMailbox(null); setSelected(null); setDetails(null); setPane('list')
   }
-  const accountMap = useMemo(() => new Map(accounts.map(account => [account.id, account])), [accounts])
-  // The open folder's role decides which moves make sense: trashing from the trash
-  // would be a no-op the list could not show.
-  const currentRole = !starredView && selectedMailbox ? mailboxes.find(box => box.id === selectedMailbox)?.role ?? '' : ''
-  const stackMode = resolveStackMode(preferences.stackBySender, preferences.stackConsecutive)
-  const listEntries = useMemo(() => buildListEntries(messages, stackMode), [messages, stackMode])
   // The server counts the whole view; the loaded page only holds 40 rows, so
   // counting locally reported "0 unread" on any view whose unread mail sits past
   // the first page and left mark-all-read disabled with work still to do. The page
   // count is the floor for the case where a local read has not been counted yet.
-  const unreadCount = useMemo(() => Math.max(unreadTotal, messages.filter(item => !item.is_read).length), [unreadTotal, messages])
+  // Mail that is leaving is not counted any more, though the server still counts it.
+  const unreadCount = useMemo(() => {
+    const leaving = messages.filter(item => departures.hidden.has(item.id) && !item.is_read && item.direction === 'incoming').length
+    return Math.max(unreadTotal - leaving, shown.filter(item => !item.is_read).length)
+  }, [unreadTotal, messages, shown, departures.hidden])
   const listTitle = starredView
     ? '收藏夹'
     : selectedMailbox
@@ -681,36 +866,47 @@ function MailboxApp({ onLogout }: { onLogout: (outcome: LogoutOutcome) => void }
         onShowOutbox={() => setShowOutbox(true)} onShowAccounts={() => setShowAccounts(true)} onShowSettings={() => setShowSettings(true)} onLogout={logout} />
 
       <MessageList visible={pane === 'list'} title={listTitle} entries={listEntries} accountMap={accountMap} selected={selected} selectedStackKey={stackFocus?.key ?? null} unreadCount={unreadCount} accountColors={preferences.accountColors} accountTags={preferences.accountTags}
-        filter={listFilter} onFilterChange={setListFilter} showStarredFilter={!starredView} canTrash={currentRole !== 'trash'} onRowAction={rowAction}
+        filter={listFilter} onFilterChange={setListFilter} showStarredFilter={!starredView} canTrash={currentRole !== 'trash'} onRowAction={rowAction} rowActions={preferences.rowActions}
         markingRead={markingRead} loading={loading} error={error} query={query} cursor={cursor}
         onOpenNav={() => setPane('nav')} onMarkViewRead={markViewRead} onRefresh={refresh} onQueryChange={setQuery}
-        onOpen={openMessage} onOpenStack={openStack} onLoadMore={() => loadMessages(true, cursor)} revealID={revealID} />
+        onOpen={openMessage} onOpenStack={openStack} onLoadMore={() => loadMessages(true, cursor)} revealID={revealID}
+        conditions={conditions} onConditionsChange={setConditions} choice={choice} onChoose={choose} />
 
       {/* The reading pane is the top layer: pure white and the strongest shadow of
           the three. The radius and shadow are inline rather than via .pane-light so
           the higher elevation cannot be overwritten by that class's own lg rule. */}
       <main className={`${pane === 'detail' ? 'flex' : 'hidden'} md:flex min-w-0 flex-1 flex-col overflow-hidden bg-white lg:rounded-panel lg:shadow-glass-high`}>
-        {stackFocus
-          ? <SenderThreadPane label={stackFocus.label} email={stackFocus.email} messages={stackFocus.messages} loading={stackFocus.loading} error={stackError}
+        {choice
+          ? <ChoiceSummary messages={choice.messages} accountName={id => accountMap.get(id)?.display_name || accountMap.get(id)?.email || '邮箱'} />
+          : stackFocus
+          ? <SenderThreadPane label={stackFocus.label} email={stackFocus.email} messages={stackFocus.messages.filter(message => !departures.hidden.has(message.id))} loading={stackFocus.loading} error={stackError}
               onBack={() => { setStackFocus(null); setPane('list') }}
               onOpen={openMessage} />
           : selected
             ? <MessageDetail selected={selected} details={details} loadError={detailError} autoLoadRemoteImages={preferences.autoLoadRemoteImages} tag={accountTag(preferences, selected.account_id)} accountColor={accountColor(selected.account_id, preferences.accountColors)} currentMailboxID={starredView ? null : selectedMailbox} canTrash={selected.direction === 'incoming' && currentRole !== 'trash'}
-                onBack={() => setPane('list')} onStar={() => mutateMessage({ is_starred: !selected.is_starred })} onArchive={() => mutateMessage({ archive: true }, '已归档')} onJunk={() => mutateMessage({ junk: true }, '已移到垃圾邮件')}
-                onTrash={() => mutateMessage({ trash: true }, '已移到废纸篓')} onToggleRead={() => mutateMessage({ is_read: !selected.is_read }, selected.is_read ? '已标为未读' : '已标为已读')}
-                onMove={box => mutateMessage({ mailbox_id: box.id }, `已移到「${box.display_name || box.remote_name}」`)}
+                onBack={() => setPane('list')} onStar={() => mutateMessage({ is_starred: !selected.is_starred })} onArchive={() => archive([selected])} onJunk={() => junk([selected])}
+                onTrash={() => trash([selected])} onToggleRead={() => mutateMessage({ is_read: !selected.is_read }, selected.is_read ? '已标为未读' : '已标为已读')}
+                onMove={box => moveTo([selected], box)}
                 onReply={() => { void answer('reply') }} onReplyAll={() => { void answer('replyAll') }} onForward={() => { void answer('forward') }}
-                onNotice={announce} onEnableAutoLoadRemoteImages={() => updatePreferences({ autoLoadRemoteImages: true })} />
+                onNotice={announce} own={ownAddresses} mailbox={accountMap.get(selected.account_id)?.email} askBeforeLinks={preferences.askBeforeLinks}
+                textSize={preferences.textSize} onTextSize={textSize => updatePreferences({ textSize })}
+                pictureSenders={preferences.pictureSenders} onRememberPictures={(address, remember) => updatePreferences({ pictureSenders: rememberPictures(preferences.pictureSenders, address, remember) })} />
             : <Welcome count={unreadCount} />}
       </main>
     </div>
     {showAccounts && <AccountDialog onClose={() => setShowAccounts(false)} onCreated={() => { setShowAccounts(false); loadAccounts() }} />}
+    {renewing && <AccountDialog account={renewing} onClose={() => setRenewing(null)} onCreated={() => { setRenewing(null); announce(`${renewing.email} 已重新登录`); loadAccounts() }} />}
     {showOutbox && <OutboxDialog onClose={() => setShowOutbox(false)} onEdit={draft => { setShowOutbox(false); compose(draft) }} />}
     {showComposer && <Composer accounts={accounts} restored={restored} replyTo={restored ? restored.replyTo : composerDraft ? null : composeSource?.message ?? null} mode={restored ? restored.mode : composeSource?.mode} sourceAttachments={composeSource?.attachments} signatures={preferences.signatures} initialDraft={composerDraft} onClose={closeComposer} onSent={() => { closeComposer(); refresh() }} />}
-    {showSettings && <SettingsDialog preferences={preferences} accounts={accounts} onChange={updatePreferences} onClose={() => setShowSettings(false)} onAddAccount={() => { setShowSettings(false); setShowAccounts(true) }} onDeleted={forgetAccount} onLogout={logout} />}
-    {toast && <div role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-pine px-5 py-2.5 text-xs font-semibold text-white shadow-lift-4">{toast}</div>}
+    {showSettings && <SettingsDialog preferences={preferences} accounts={accounts} onChange={updatePreferences} onClose={() => setShowSettings(false)} onAddAccount={() => { setShowSettings(false); setShowAccounts(true) }} onRenewAccount={account => { setShowSettings(false); setRenewing(account) }} onDeleted={forgetAccount} onRestored={() => void loadAccounts()} onLogout={logout} />}
+    {departures.current && <UndoCapsule departure={departures.current} onUndo={departures.undo} />}
+    {toast && <div role="status" className={`pointer-events-none fixed left-1/2 ${departures.current ? 'bottom-20' : 'bottom-6'} z-50 -translate-x-1/2 rounded-full bg-pine px-5 py-2.5 text-xs font-semibold text-white shadow-lift-4`}>{toast}</div>}
   </div>
 }
+
+// The ticked mail and the view it was ticked in.
+type Chosen = { view: string; ids: ReadonlySet<number> }
+const none: Chosen = { view: '', ids: new Set() }
 
 // The list filter as feed parameters. "starred" inside the favourites view is
 // already the scope, so setting it again changes nothing.

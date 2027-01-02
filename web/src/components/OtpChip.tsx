@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import { Copy } from 'lucide-react'
 import { copyText } from '../lib/notifications'
 
@@ -8,12 +9,13 @@ interface OtpChipProps {
 }
 
 export function OtpChip({ code, onNotice, compact = false }: OtpChipProps) {
+  const shown = useRef<HTMLSpanElement>(null)
   if (!code) return null
 
   async function handleCopy(e: React.MouseEvent) {
     e.stopPropagation()
     const copied = await copyText(code)
-    const notice = copied ? `已复制验证码 ${code}` : `复制失败，验证码为 ${code}`
+    const notice = copied ? `已复制验证码 ${code}` : selectText(shown.current) ? `复制失败，验证码为 ${code}，已在页面上选中` : `复制失败，验证码为 ${code}`
     onNotice?.(notice)
   }
 
@@ -25,7 +27,7 @@ export function OtpChip({ code, onNotice, compact = false }: OtpChipProps) {
         className="inline-flex items-center gap-1.5 rounded-md border border-pine/20 bg-sage/60 px-2 py-0.5 font-mono text-xs font-bold tracking-[.15em] text-pine transition hover:bg-sage hover:text-ink active:scale-95"
         aria-label={`复制验证码 ${code}`}
       >
-        <span>{code}</span>
+        <span ref={shown} className="select-text">{code}</span>
         <Copy size={12} className="opacity-70" />
       </button>
     )
@@ -42,11 +44,23 @@ export function OtpChip({ code, onNotice, compact = false }: OtpChipProps) {
         <Copy size={16} />
       </span>
       <span>
-        <span className="block font-mono text-lg font-bold tracking-[.18em] text-pine">
+        <span ref={shown} className="block select-text font-mono text-lg font-bold tracking-[.18em] text-pine">
           {code}
         </span>
         <span className="text-[11px] text-pine/55">检测到验证码，点击复制</span>
       </span>
     </button>
   )
+}
+
+// selectText marks the code when the browser would not copy it, so the copy key does. The notice alone was gone again
+// before anyone could type the code from it.
+function selectText(element: HTMLElement | null) {
+  const selection = window.getSelection()
+  if (!element || !selection) return false
+  const range = document.createRange()
+  range.selectNodeContents(element)
+  selection.removeAllRanges()
+  selection.addRange(range)
+  return selection.toString() !== ''
 }

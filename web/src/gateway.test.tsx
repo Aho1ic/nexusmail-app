@@ -11,6 +11,7 @@ import { DomainPoolPanel } from './components/gateway/DomainPoolPanel'
 import { PolicyEditor } from './components/gateway/PolicyEditor'
 import { CreateMailboxDialog } from './components/gateway/CreateMailboxDialog'
 import { AddDomainDialog } from './components/gateway/AddDomainDialog'
+import { APIError } from './lib/api'
 import type { MailPolicy, TempDomain } from './types'
 
 afterEach(() => {
@@ -58,6 +59,17 @@ describe('OtpChip', () => {
     expect(screen.getByText('882211')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /882211/ }))
     await vi.waitFor(() => expect(onNotice).toHaveBeenCalled())
+  })
+
+  // A page served over plain http has no clipboard, and the older way can be refused too.
+  it('selects the code when it cannot be copied', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    document.execCommand = vi.fn(() => false)
+    const onNotice = vi.fn()
+    render(<OtpChip code="882211" onNotice={onNotice} />)
+    fireEvent.click(screen.getByRole('button', { name: /882211/ }))
+    await vi.waitFor(() => expect(onNotice).toHaveBeenCalledWith('复制失败，验证码为 882211，已在页面上选中'))
+    expect(window.getSelection()?.toString()).toBe('882211')
   })
 })
 
@@ -318,6 +330,63 @@ describe('PolicyEditor', () => {
     fireEvent.click(screen.getByRole('button', { name: '创建策略' }))
     await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
     expect(onSave.mock.calls[0][0].actions_json[0].config.chat_ids).toEqual([-1001234567890, 42])
+  })
+
+  // A condition added and never filled in was saved as it was, and "contains nothing" matched every message: a forward
+  // action behind it sent all of them on.
+  it('refuses a condition without a value', async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(
+      <PolicyEditor policies={[]} messages={[]} accounts={[]} loading={false}
+        onSavePolicy={onSave} onDeletePolicy={vi.fn()} onTestPolicy={vi.fn()} onNotice={vi.fn()} />
+    )
+    fireEvent.click(screen.getByRole('button', { name: /新建策略/ }))
+    fireEvent.change(screen.getByPlaceholderText('例如：收到验证码即推送'), { target: { value: '转发账单' } })
+    fireEvent.click(screen.getByRole('button', { name: '+ 添加条件' }))
+    fireEvent.change(screen.getByLabelText('条件 1 匹配值'), { target: { value: ' ' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建策略' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('条件 1 还没有填匹配值。填上要匹配的内容，或者删掉这个条件。')
+    expect(screen.getByLabelText('条件 1 匹配值')).toHaveAttribute('aria-invalid', 'true')
+
+    fireEvent.change(screen.getByLabelText('条件 1 字段'), { target: { value: 'has_attachments' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建策略' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('条件 1「含附件」要填 true 或 false')
+    expect(onSave).not.toHaveBeenCalled()
+
+    fireEvent.change(screen.getByLabelText('条件 1 匹配值'), { target: { value: 'true' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建策略' }))
+    await vi.waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+  })
+
+  it('explains a refused plain-http webhook and points out a stored one', async () => {
+    const onSave = vi.fn().mockRejectedValue(new APIError(400, 'webhook_url_insecure', 'a webhook to a public address must use https'))
+    const stored = (id: number, url: string): MailPolicy => ({ ...savedPolicy, id, name: `策略 ${id}`, actions_json: [{ id: 'act-1', type: 'webhook', config: { url } }] })
+    render(
+      <PolicyEditor policies={[stored(1, 'http://hook.example/x'), stored(2, 'http://192.168.1.20:5678/x'), stored(3, 'http://n8n:5678/x'), stored(4, 'https://hook.example/x')]} messages={[]} accounts={[]} loading={false}
+        onSavePolicy={onSave} onDeletePolicy={vi.fn()} onTestPolicy={vi.fn()} onNotice={vi.fn()} />
+    )
+    // Only the one that crosses the internet: a service in the same network has no certificate to use.
+    expect(screen.getAllByText('Webhook 用的是明文 http，验证码和正文会不加密地传出，请改成 https。')).toHaveLength(1)
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑策略 策略 4' }))
+    fireEvent.change(screen.getByLabelText('动作 1 URL'), { target: { value: 'http://hook.example/x' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Webhook 发往公网地址必须用 https，否则验证码和正文会明文传出。')
+  })
+
+  it('points out a stored policy whose condition was never filled in', () => {
+    const blank = { field: 'subject', operator: 'contains', value: '' } as const
+    render(
+      <PolicyEditor policies={[
+        { ...savedPolicy, id: 1, conditions_json: [blank] },
+        // The filled one still decides, so this policy goes on working.
+        { ...savedPolicy, id: 2, conditions_json: [{ field: 'from_domain', operator: 'equals', value: 'bank.example' }, blank] },
+        { ...savedPolicy, id: 3, conditions_json: [{ field: 'has_otp', operator: 'equals', value: '' }] },
+      ]} messages={[]} accounts={[]} loading={false}
+        onSavePolicy={vi.fn()} onDeletePolicy={vi.fn()} onTestPolicy={vi.fn()} onNotice={vi.fn()} />
+    )
+    expect(screen.getAllByText('条件没有填匹配值，这条策略不会命中任何来信。')).toHaveLength(1)
+    expect(screen.getAllByText('有条件没有填匹配值。填上要匹配的内容，或者删掉这个条件。')).toHaveLength(1)
   })
 
   it('asks before deleting a policy and reports a failed delete', async () => {

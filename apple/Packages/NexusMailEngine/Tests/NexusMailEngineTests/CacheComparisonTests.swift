@@ -20,6 +20,7 @@ private actor ComparingSession: MailEngineSession {
     private var failingComparison: Int?
     private var failingFetch: Int?
     private var duringFetch: (@Sendable () throws -> Void)?
+    private var duringComparison: (@Sendable () throws -> Void)?
 
     init(count: UInt32) {
         messages = Dictionary(uniqueKeysWithValues: (1...count).map { ($0, Marks()) })
@@ -33,6 +34,8 @@ private actor ComparingSession: MailEngineSession {
     func failComparison(_ number: Int?) { failingComparison = number.map { compared.count + $0 } }
     func failFetch(_ number: Int?) { failingFetch = number.map { fetched.count + $0 } }
     func duringNextFetch(_ act: @escaping @Sendable () throws -> Void) { duringFetch = act }
+    /// Done once the server has its answer, and before that is here.
+    func duringNextComparison(_ act: @escaping @Sendable () throws -> Void) { duringComparison = act }
     func clear() { (compared, fetched) = ([], []) }
 
     private func header(_ uid: UInt32) -> MessageHeaderDTO {
@@ -40,7 +43,7 @@ private actor ComparingSession: MailEngineSession {
         return MessageHeaderDTO(
             uid: uid, messageId: "<\(uid)@x>", from: "s@example.test", subject: "Mail \(uid)", dateMs: Int64(uid) * 1000,
             flags: (marks.read ? ["\\Seen"] : []) + (marks.starred ? ["\\Flagged"] : []) + (marks.answered ? ["\\Answered"] : []),
-            to: ["me@example.test"], category: "", isAutoReply: false
+            to: ["me@example.test"], category: "", isAutoReply: false, asksReceipt: [], report: ""
         )
     }
     func listFolders() async throws -> [FolderDTO] { [FolderDTO(name: "INBOX")] }
@@ -73,7 +76,12 @@ private actor ComparingSession: MailEngineSession {
             if !marks.starred, starred.contains(uid) { found.unstarred.append(uid) }
             if marks.answered, !answered.contains(uid) { found.answered.append(uid) }
         }
+        try duringComparison?()
+        duringComparison = nil
         return found
+    }
+    func search(folder: String, uidvalidity: UInt32, for search: MailServerSearch, limit: Int) async throws -> [MessageHeaderDTO] {
+        messages.filter { !$0.value.read || !search.isUnread }.keys.sorted().suffix(limit).map(header)
     }
     func fetchMessage(folder: String, uid: UInt32) async throws -> MessageDetailDTO { throw CancellationError() }
     func startIdle(folder: String) async throws {}
@@ -108,13 +116,9 @@ struct CacheComparisonTests {
             let folder = try #require(db.query(sql: "SELECT id FROM folders;").first?["id"] as? String)
             try db.executeStatement(sql: """
                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
-                INSERT INTO messages (id, profile_id, account_id, folder_id, uid, from_addr, subject, received_at_ms, is_read, category, auto_reply)
-                SELECT 'm' || i, ?, ?, ?, i, 's@example.test', 'Mail ' || i, i * 1000, 1, '', 0 FROM n;
+                INSERT INTO messages (id, profile_id, account_id, folder_id, uid, from_addr, subject, received_at_ms, is_read, category, auto_reply, asks_receipt, report)
+                SELECT 'm' || i, ?, ?, ?, i, 's@example.test', 'Mail ' || i, i * 1000, 1, '', 0, '', '' FROM n;
                 """, bindings: [Int64(count) - 50, profile.rawValue, account.rawValue, folder])
-            try db.executeStatement(sql: """
-                INSERT INTO messages_fts (message_id, profile_id, subject, snippet)
-                SELECT id, profile_id, subject, '' FROM messages WHERE id LIKE 'm%';
-                """)
             await session.clear()
         }
 
@@ -122,6 +126,43 @@ struct CacheComparisonTests {
             try db.query(sql: "SELECT uid FROM messages WHERE \(condition) ORDER BY uid;").compactMap { $0["uid"] as? Int64 }
         }
         func count(_ table: String) throws -> Int64? { try db.query(sql: "SELECT COUNT(*) AS n FROM \(table);").first?["n"] as? Int64 }
+    }
+
+    /// "重新同步" on a server that compares by number reads no headers but those of mail an earlier version could not read.
+    @Test func garbledRowsAreReadAgainByACheckOfTheCache() async throws {
+        let f = try await Fixture(600)
+        try f.db.execute(sql: "UPDATE messages SET subject = 'a' || char(65533) WHERE uid = 7; UPDATE messages SET from_addr = '' WHERE uid = 9;")
+        _ = try await f.sync.checkCachedMail(folderName: "INBOX")
+        #expect(await f.session.fetched == [[7, 9]])
+        #expect(try f.cached("subject = 'Mail ' || uid AND from_addr = 's@example.test'").count == 600)
+    }
+
+    /// A folder nobody has open is asked for its unread mail: what was read on another device meanwhile is read here as well, however old.
+    @Test func whatIsNoLongerUnreadFollowsALookForUnreadMail() async throws {
+        let f = try await Fixture(600)
+        await f.session.change([3, 598, 599]) { $0.read = false }
+        try f.db.execute(sql: "UPDATE messages SET is_read = 0 WHERE uid IN (3, 5, 400);")
+        let search = MailServerSearch(words: "", after: Date(timeIntervalSince1970: 0), isUnread: true)
+        #expect(try await f.sync.searchServer(folderName: "INBOX", for: search, limit: 100).count == 3)
+        #expect(try f.cached("is_read = 0") == [3, 598, 599])
+        #expect(await f.session.compared == [2], "only those the server did not name")
+        // Nothing of the kind after a search for words.
+        try f.db.execute(sql: "UPDATE messages SET is_read = 0 WHERE uid = 5;")
+        _ = try await f.sync.searchServer(folderName: "INBOX", for: MailServerSearch(words: "x", after: Date(timeIntervalSince1970: 0), isUnread: true), limit: 100)
+        #expect(await f.session.compared == [2])
+    }
+
+    /// Moved to another folder, it is unread there: marked as read here it would hide that one.
+    @Test func whatHasLeftIsNotTakenForRead() async throws {
+        let f = try await Fixture(600)
+        await f.session.change([3, 598]) { $0.read = false }
+        await f.session.remove([3])
+        try f.db.execute(sql: "UPDATE messages SET is_read = 0 WHERE uid IN (3, 5);")
+        let search = MailServerSearch(words: "", after: Date(timeIntervalSince1970: 0), isUnread: true)
+        _ = try await f.sync.searchServer(folderName: "INBOX", for: search, limit: 100)
+        #expect(try f.cached("is_read = 0") == [3, 598])
+        #expect(await f.sync.hasMailThatLeft)
+        #expect(try await f.sync.syncFolder(folderName: "INBOX").removedUIDs == [3])
     }
 
     /// One message archived elsewhere among 600: the list is compared once and that message alone is asked for by
@@ -132,7 +173,6 @@ struct CacheComparisonTests {
         let summary = try await f.sync.syncFolder(folderName: "INBOX")
         #expect(summary.removedUIDs == [7])
         #expect(try f.cached().count == 599 && f.cached("uid = 7").isEmpty)
-        #expect(try f.count("messages_fts") == 599)
         #expect(await f.session.compared == [600])
         #expect(await f.session.fetched == [[7]])
         #expect(try await f.sync.syncFolder(folderName: "INBOX").removedUIDs.isEmpty)
@@ -203,7 +243,7 @@ struct CacheComparisonTests {
         #expect(try f.cached("is_answered = 1") == [8, 9])
         // The newest page is refreshed by every sync; below it, seven rows changed.
         #expect(try f.cached("revision > 1 AND uid <= 29950") == [3, 4, 9, 10, 15_000, 20_000, 25_000])
-        #expect(try f.count("messages") == 29_998 && f.count("messages_fts") == 29_998)
+        #expect(try f.count("messages") == 29_998)
     }
 
     /// Cut short on a slow line, a check keeps the parts that were answered, newest first; the position is not recorded,
@@ -227,7 +267,7 @@ struct CacheComparisonTests {
         await f.session.remove(Set(1...300))
         await f.session.failFetch(2)
         #expect(try await f.sync.syncFolder(folderName: "INBOX").removedUIDs == Set(1...200))
-        #expect(try f.cached().count == 400 && f.count("messages_fts") == 400)
+        #expect(try f.cached().count == 400)
         await f.session.failFetch(nil)
         await f.session.clear()
         #expect(try await f.sync.syncFolder(folderName: "INBOX").removedUIDs == Set(201...300))
@@ -275,15 +315,16 @@ struct CacheComparisonTests {
         try f.db.execute(sql: """
             UPDATE messages SET category = NULL WHERE uid BETWEEN 11 AND 260;
             UPDATE messages SET auto_reply = NULL WHERE uid = 300;
+            UPDATE messages SET (asks_receipt, report) = (NULL, NULL) WHERE uid IN (301, 302);
             """)
         await f.session.remove([20])
         await f.session.change([30, 400]) { $0.read = false }
         let check = try await f.sync.checkCachedMail(folderName: "INBOX")
         #expect(check == SyncCoordinator.CachedMailCheck(checked: 600, removed: 1))
         #expect(try f.cached("is_read = 0") == [30, 400])
-        #expect(try f.cached("category IS NULL OR auto_reply IS NULL").isEmpty)
-        #expect(try f.cached("recipients = ',me@example.test,'").count == 50 + 250)
-        #expect(await f.session.fetched.map(\.count) == [1, 200, 50])
+        #expect(try f.cached("category IS NULL OR auto_reply IS NULL OR asks_receipt IS NULL OR report IS NULL").isEmpty)
+        #expect(try f.cached("recipients = ',me@example.test,'").count == 50 + 252)
+        #expect(await f.session.fetched.map(\.count) == [1, 200, 52])
         await f.session.clear()
         #expect(try await f.sync.checkCachedMail(folderName: "INBOX") == SyncCoordinator.CachedMailCheck(checked: 599, removed: 0))
         #expect(await f.session.fetched.isEmpty)
@@ -298,5 +339,77 @@ struct CacheComparisonTests {
         encoder.outputFormatting = .sortedKeys
         let request = try encoder.encode(CachedMessagesDTO(uids: [4_294_967_295, 1], unread: [1]))
         #expect(String(decoding: request, as: UTF8.self) == #"{"answered":[],"starred":[],"uids":[4294967295,1],"unread":[1]}"#)
+    }
+
+    /// "全部标为已读" on the phone: a sync reads the marks of the newest page alone. The look at the rest goes part by part, reads no
+    /// header, takes nothing out and leaves a change alone that the server has not been told yet.
+    @Test func marksOfOlderMailFollowAPartAtATime() async throws {
+        let f = try await Fixture(600)
+        try f.db.execute(sql: """
+            UPDATE messages SET is_read = 0 WHERE uid IN (3, 200, 590);
+            INSERT INTO pending_flags(message_id,flag,value,previous,created_at_ms) SELECT id, 'read', 1, 0, 1 FROM messages WHERE uid = 20;
+            """)
+        await f.session.change([20]) { $0.read = false }
+        await f.session.change([30, 400]) { $0.starred = true }
+        await f.session.remove([7])
+        let first = try #require(try await f.sync.followMarks(folderName: "INBOX", limit: 250))
+        #expect(first.changed && first.next == 351)
+        #expect(try f.cached("is_read = 0") == [3, 200] && f.cached("is_starred = 1") == [400])
+        let second = try #require(try await f.sync.followMarks(folderName: "INBOX", before: 351, limit: 250))
+        #expect(second.changed && second.next == 101)
+        let last = try #require(try await f.sync.followMarks(folderName: "INBOX", before: 101, limit: 250))
+        #expect(last.changed && last.next == nil)
+        #expect(try f.cached("is_read = 0").isEmpty && f.cached("is_starred = 1") == [30, 400])
+        #expect(try f.cached().count == 600)
+        #expect(await f.session.compared == [250, 250, 100])
+        #expect(await f.session.fetched.isEmpty)
+        #expect(try await f.sync.followMarks(folderName: "INBOX")?.changed == false)
+    }
+
+    enum Tap: CaseIterable { case beforeTheQuestion, afterIt }
+
+    /// The person sets a mark, and the server confirms it, while its answer from before that is under way: nothing is pending any more, and
+    /// the answer took the mark away again.
+    @Test(arguments: [("read", "is_read"), ("starred", "is_starred")], Tap.allCases)
+    func aMarkConfirmedDuringTheLookStands(mark: (flag: String, column: String), tap: Tap) async throws {
+        let f = try await Fixture(60)
+        await f.session.change([5, 6]) { ($0.read, $0.starred) = (false, false) }
+        try f.db.execute(sql: "UPDATE messages SET \(mark.column) = 1 WHERE uid IN (5, 6);")
+        let pending = """
+            INSERT INTO pending_flags(message_id, flag, value, previous, created_at_ms) SELECT id, '\(mark.flag)', 1, 0, 1 FROM messages WHERE uid = 5;
+            """
+        if tap == .beforeTheQuestion { try f.db.execute(sql: pending) }
+        let db = f.db
+        await f.session.duringNextComparison {
+            // A star is confirmed without its row being written once more (`PersonalMailStore.sendStar`).
+            if tap == .afterIt { try db.execute(sql: pending + "UPDATE messages SET \(mark.column) = 1, revision = revision + 1 WHERE uid = 5;") }
+            try db.execute(sql: "DELETE FROM pending_flags;")
+        }
+        #expect(try await f.sync.followMarks(folderName: "INBOX")?.changed == true)
+        // The other mail, which nobody touched, follows.
+        #expect(try f.cached("uid IN (5, 6) AND \(mark.column) = 1") == [5])
+    }
+
+    /// Sent is read when nobody looks at it, and an action waits meanwhile. What has left there is looked for when somebody opens it.
+    @Test func whatHasLeftCanBeLookedForLater() async throws {
+        let f = try await Fixture(600)
+        await f.session.remove([7, 9])
+        for _ in 0..<2 {
+            #expect(try await f.sync.syncFolder(folderName: "INBOX", leavesRemovals: true).removedUIDs.isEmpty)
+        }
+        #expect(await f.session.compared.isEmpty)
+        #expect(try f.cached().count == 600)
+        #expect(try await f.sync.syncFolder(folderName: "INBOX").removedUIDs == [7, 9])
+        #expect(await f.session.compared == [600])
+        _ = try await f.sync.syncFolder(folderName: "INBOX")
+        #expect(await f.session.compared == [600])
+    }
+
+    /// Asked every quarter of an hour, a server that cannot compare would have every header read again.
+    @Test func marksAreNotReadByHeaders() async throws {
+        let f = try await Fixture(600)
+        await f.session.refuseToCompare()
+        #expect(try await f.sync.followMarks(folderName: "INBOX") == nil)
+        #expect(await f.session.fetched.isEmpty)
     }
 }

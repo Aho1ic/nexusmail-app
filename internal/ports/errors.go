@@ -38,6 +38,11 @@ var ErrDraftIncomplete = errors.New("draft incomplete")
 // many receiving mailboxes as it may (§9.1). Raise it through Conflictf with %w so it is a 409.
 var ErrActiveMailboxExists = errors.New("active mailbox exists")
 
+// ErrAccountExists is a conflict with its own machine code: the address is already connected with this
+// provider. Its credential is replaced on the existing account, so nothing stored for it is lost. Raise it
+// through Conflictf with %w so it is a 409.
+var ErrAccountExists = errors.New("account exists")
+
 // classified pairs a caller-facing message with the sentinel that decides its
 // status. The message is exactly what the constructor was given, so classifying
 // an error never changes what the client reads.

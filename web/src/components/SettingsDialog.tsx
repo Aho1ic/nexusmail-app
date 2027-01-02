@@ -1,18 +1,57 @@
-import { useEffect, useState } from 'react'
-import { AtSign, Bell, Image, Keyboard, KeyRound, LogOut, Plus, Trash2, X } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Archive, AtSign, Bell, FileText, Image, Keyboard, KeyRound, LockKeyhole, LogIn, LogOut, Plus, Trash2, X } from 'lucide-react'
 import { Dialog } from './shared'
 import { OAuthClientForm } from './OAuthClientForm'
-import { APITokensSection, PushTargetsSection } from './IntegrationSettings'
+import { APITokensSection, Chip, PushTargetsSection } from './IntegrationSettings'
+import { BackupPage, RestorePage, summaryOf } from './BackupPages'
+import { RecoveryCodesPage, SignInCodeOffPage, SignInCodeSetupPage } from './SignInCodePages'
 import { providerLabel } from './providers'
 import { accountStatusLabel, formatFullDate, messageOf } from '../lib/format'
 import { accountPalette, defaultAccountColor, normalizeHexColor } from '../lib/accountColors'
 import { APIError, api } from '../lib/api'
-import { notificationPermission, requestNotificationPermission, signatureLimit, tagLimit, type Preferences } from '../lib/preferences'
-import type { Account, OAuthClientStatus } from '../types'
+import { notificationPermission, requestNotificationPermission, restoredPreferences, rowActionChoices, signatureLimit, tagLimit, type Preferences, type RowAction } from '../lib/preferences'
+import { downloadBlob } from '../lib/messageActions'
+import type { Account, BackupPlan, OAuthClientStatus, SignInCodeStatus } from '../types'
 
-type Props = { preferences: Preferences; accounts: Account[]; onChange: (patch: Partial<Preferences>) => void; onClose: () => void; onAddAccount: () => void; onDeleted: (id: number) => void; onLogout: () => void }
+type Props = { preferences: Preferences; accounts: Account[]; onChange: (patch: Partial<Preferences>) => void; onClose: () => void; onAddAccount: () => void; onRenewAccount: (account: Account) => void; onDeleted: (id: number) => void; onRestored: () => void; onLogout: () => void }
 
-export function SettingsDialog({ preferences, accounts, onChange, onClose, onAddAccount, onDeleted, onLogout }: Props) {
+// A page in place of the settings. What it needs comes along with it.
+type Page = { name: 'code-on' } | { name: 'codes'; codes: string[] } | { name: 'code-off' } | { name: 'backup' } | { name: 'restore'; file: File }
+
+const pageTitles: Record<Page['name'], string> = { 'code-on': '打开登录验证码', codes: '存好恢复码', 'code-off': '关闭登录验证码', backup: '导出备份', restore: '从备份恢复' }
+
+export function SettingsDialog({ preferences, accounts, onChange, onClose, onAddAccount, onRenewAccount, onDeleted, onRestored, onLogout }: Props) {
+  const [page, setPage] = useState<Page | null>(null)
+  const [backupNote, setBackupNote] = useState('')
+  const [signInCode, setSignInCode] = useState<SignInCodeStatus | null>(null)
+  // Back from a page the settings stand where they were left, and the focus is on what opened it.
+  const list = useRef<HTMLDivElement>(null)
+  const left = useRef<{ top: number; opener: Element | null }>({ top: 0, opener: null })
+  function open(next: Page) { left.current = { top: list.current?.scrollTop ?? 0, opener: document.activeElement }; setBackupNote(''); setPage(next) }
+  useLayoutEffect(() => {
+    const panel = list.current?.closest<HTMLElement>('[role=dialog]')
+    if (!panel || !list.current) return
+    const { top, opener } = left.current
+    if (!page) {
+      list.current.scrollTop = top
+      if (opener instanceof HTMLElement && panel.contains(opener)) opener.focus({ preventScroll: true })
+    } else if (list.current.contains(document.activeElement) || !panel.contains(document.activeElement)) {
+      // A page without a field of its own. Outside the panel Tab would walk through the mailbox behind it.
+      panel.focus({ preventScroll: true })
+    }
+  }, [page])
+  useEffect(() => {
+    let live = true
+    // Without an answer the switch stays out of reach.
+    if (!page) api.signInCode().then(result => { if (live && typeof result?.enabled === 'boolean') setSignInCode(result) }, () => undefined)
+    return () => { live = false }
+  }, [page])
+  function restored(plan: BackupPlan) {
+    if (plan.preferences) onChange(restoredPreferences(preferences, plan.preferences, plan.accounts))
+    onRestored()
+    setBackupNote(summaryOf(plan))
+    setPage(null)
+  }
   const [permission, setPermission] = useState(notificationPermission)
   const [asking, setAsking] = useState(false)
   // Deletion is irreversible and takes the account's stored mail with it, so it is
@@ -51,9 +90,18 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
       setDeleteError(messageOf(err))
     } finally { setDeleting(null) }
   }
-  return <Dialog label="设置" onClose={onClose} className="flex max-h-[min(88vh,780px)] w-[min(94vw,540px)] flex-col overflow-hidden rounded-panel bg-white shadow-glass-high">
+  const back = () => setPage(null)
+  // Escape leaves the page first. The recovery codes are seen once, so a key pressed by mistake does not take them away.
+  const leave = !page ? onClose : page.name === 'codes' ? () => undefined : back
+  return <Dialog label={page ? pageTitles[page.name] : '设置'} onClose={leave} className="flex h-[min(88vh,780px)] w-[min(94vw,540px)] flex-col overflow-hidden rounded-panel bg-white shadow-glass-high outline-none">
+    {page?.name === 'code-on' && <SignInCodeSetupPage onBack={back} onEnabled={codes => setPage({ name: 'codes', codes })} />}
+    {page?.name === 'codes' && <RecoveryCodesPage codes={page.codes} onDone={back} />}
+    {page?.name === 'code-off' && <SignInCodeOffPage onBack={back} onDisabled={back} />}
+    {page?.name === 'backup' && <BackupPage preferences={preferences} onBack={back} onSaved={name => { setBackupNote(`已存成 ${name}。`); back() }} />}
+    {page?.name === 'restore' && <RestorePage file={page.file} onBack={back} onRestored={restored} />}
+    <div hidden={page !== null} className={page ? 'hidden' : 'contents'}>
       <header className="flex shrink-0 items-center justify-between border-b border-black/5 px-7 py-6"><div><p className="text-[10px] font-bold uppercase tracking-[.2em] text-pine/40">Preferences</p><h2 className="font-serif text-3xl">设置</h2></div><button onClick={onClose} className="icon-button" aria-label="关闭设置"><X size={19} /></button></header>
-      <div className="flex-1 overflow-y-auto px-7 py-2">
+      <div ref={list} className="flex-1 overflow-y-auto px-7 py-2">
         <SettingsSection icon={<Bell size={14} />} title="通知">
           <SettingsToggle label="新邮件桌面通知" hint="收到新邮件时弹出系统通知，需要浏览器授权。" checked={preferences.desktopNotifications} onChange={value => onChange({ desktopNotifications: value })} />
           <SettingsToggle label="验证码通知" hint="识别到验证码时改为弹出带「复制验证码」按钮的通知，点按钮即可复制。需先开启上面的桌面通知。" checked={preferences.verificationCodeNotifications} onChange={value => onChange({ verificationCodeNotifications: value })} />
@@ -64,14 +112,23 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
 
         <SettingsSection icon={<Image size={14} />} title="阅读">
           <SettingsToggle label="自动加载远程图片" hint="关闭时每封邮件的外部图片都需手动加载，可避免发件人通过图片追踪你的阅读行为。" checked={preferences.autoLoadRemoteImages} onChange={value => onChange({ autoLoadRemoteImages: value })} />
+          <SettingsToggle label="打开链接前先看地址" hint="点邮件里的链接时，先停在一页写着完整地址的页面，再点一下才打开。" checked={preferences.askBeforeLinks} onChange={value => onChange({ askBeforeLinks: value })} />
           <SettingsToggle label="相同的发信者进行折叠" hint="当前列表中同一发件人的多封邮件叠成一行，点击后在右侧查看该发件人的邮件列表。" checked={preferences.stackBySender} onChange={value => onChange({ stackBySender: value, stackConsecutive: value ? preferences.stackConsecutive : false })} />
           <SettingsToggle label="进阶：连续同发件人堆叠" hint="仅把时间上连续的同发件人邮件叠起来（更适合 All Inboxes）。打开堆叠时会自动将其中未读邮件标为已读。开启后覆盖上面的基础折叠。" checked={preferences.stackConsecutive} onChange={value => onChange({ stackConsecutive: value })} />
+          <div>
+            <span className="block text-sm font-semibold">鼠标停在邮件上时显示的按钮</span>
+            <span className="mt-1 block text-xs leading-5 text-black/40">一个都不选，就不显示按钮。</span>
+            <div className="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="鼠标停在邮件上时显示的按钮">
+              {rowActionChoices.map(action => <Chip key={action} label={rowActionNames[action]} pressed={preferences.rowActions.includes(action)}
+                onClick={() => onChange({ rowActions: rowActionChoices.filter(item => preferences.rowActions.includes(item) !== (item === action)) })} />)}
+            </div>
+          </div>
         </SettingsSection>
 
         <SettingsSection icon={<Keyboard size={14} />} title="快捷键">
           <SettingsToggle label="启用单键快捷键" hint="关闭后下面的单键不再触发操作，可避免误触归档或删除。" checked={preferences.keyboardShortcuts} onChange={value => onChange({ keyboardShortcuts: value })} />
           <div className={`grid grid-cols-2 gap-2 text-xs ${preferences.keyboardShortcuts ? 'text-black/55' : 'text-black/25'}`}>
-            {[['J', '下一封'], ['K', '上一封'], ['C', '写邮件'], ['R', '回复'], ['A', '全部回复'], ['F', '转发'], ['E', '归档当前邮件'], ['#', '移到废纸篓'], ['U', '标为已读 / 未读'], ['S', '收藏 / 取消收藏'], ['G', '切换到临时邮箱']].map(([key, label]) => <div key={key} className="flex items-center gap-2 rounded-2xl bg-paper/70 px-3 py-2"><kbd>{key}</kbd>{label}</div>)}
+            {[['J', '下一封'], ['K', '上一封'], ['C', '写邮件'], ['R', '回复'], ['A', '全部回复'], ['F', '转发'], ['E', '归档当前邮件'], ['#', '移到废纸篓'], ['U', '标为已读 / 未读'], ['S', '收藏 / 取消收藏'], ['G', '切换到临时邮箱'], ['⌘A', '全选列出的邮件'], ['⌘Z', '撤销归档、移动、删除']].map(([key, label]) => <div key={key} className="flex items-center gap-2 rounded-2xl bg-paper/70 px-3 py-2"><kbd>{key}</kbd>{label}</div>)}
           </div>
         </SettingsSection>
 
@@ -103,17 +160,69 @@ export function SettingsDialog({ preferences, accounts, onChange, onClose, onAdd
                   </div>
                   {deleteError && <p className="mt-2 break-words text-[11px] leading-4 text-red-700" role="alert">{deleteError}</p>}
                 </div>
-              : <button onClick={() => { setConfirming(account.id); setDeleteError('') }} aria-label={`删除账户 ${account.display_name || account.email}`} className="mt-2.5 flex items-center gap-1.5 text-[11px] font-semibold text-red-600 hover:text-red-700"><Trash2 size={13} />删除账户</button>}
+              : <div className="mt-2.5 flex items-center justify-between gap-3">
+                  {/* The way out of a refused authorization that does not cost the account its drafts. */}
+                  <button onClick={() => onRenewAccount(account)} aria-label={`重新登录 ${account.display_name || account.email}`} className="flex items-center gap-1.5 text-[11px] font-semibold text-pine hover:underline"><LogIn size={13} />重新登录</button>
+                  <button onClick={() => { setConfirming(account.id); setDeleteError('') }} aria-label={`删除账户 ${account.display_name || account.email}`} className="flex items-center gap-1.5 text-[11px] font-semibold text-red-600 hover:text-red-700"><Trash2 size={13} />删除账户</button>
+                </div>}
           </div>)}
           <button onClick={onAddAccount} className="button-secondary w-full justify-center"><Plus size={15} />连接邮箱</button>
         </SettingsSection>
 
         <PushTargetsSection accounts={accounts} />
-        <APITokensSection />
+        <APITokensSection accounts={accounts} />
         <OAuthClientSection />
+        <BackupSection note={backupNote} onExport={() => open({ name: 'backup' })} onRestore={file => open({ name: 'restore', file })} />
+        <SettingsSection icon={<LockKeyhole size={14} />} title="登录">
+          <SettingsToggle label="登录时再要一个验证码" hint={signInCode?.enabled ? `已打开，还剩 ${signInCode.recovery_codes_left} 个恢复码。` : '验证码由手机上的验证器 App 给出。'} checked={signInCode?.enabled ?? false} disabled={!signInCode}
+            onChange={on => open({ name: on ? 'code-on' : 'code-off' })} />
+        </SettingsSection>
+        <DiagnosticsSection />
       </div>
       <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-black/5 px-7 py-5"><button onClick={onLogout} className="flex items-center gap-2 text-xs font-semibold text-red-600 hover:text-red-700"><LogOut size={15} />退出登录</button><button onClick={onClose} className="button-primary">完成</button></footer>
+    </div>
   </Dialog>
+}
+
+const rowActionNames: Record<RowAction, string> = { read: '已读 / 未读', star: '收藏', archive: '归档', trash: '移到废纸篓' }
+
+function BackupSection({ note, onExport, onRestore }: { note: string; onExport: () => void; onRestore: (file: File) => void }) {
+  const picker = useRef<HTMLInputElement>(null)
+  return <SettingsSection icon={<Archive size={14} />} title="备份">
+    <div className="flex items-start justify-between gap-4">
+      <span className="min-w-0"><span className="block text-sm font-semibold">导出备份</span><span className="mt-1 block text-xs leading-5 text-black/40">账户、规则、推送和这个浏览器里的设置，装进一个用口令锁住的文件。邮件不在里面，恢复后会重新同步。</span></span>
+      <button type="button" onClick={onExport} className="button-secondary shrink-0">导出</button>
+    </div>
+    <div className="flex items-start justify-between gap-4">
+      <span className="min-w-0"><span className="block text-sm font-semibold">从备份恢复</span><span className="mt-1 block text-xs leading-5 text-black/40">换了服务器，或者重装以后用。</span></span>
+      <button type="button" onClick={() => picker.current?.click()} className="button-secondary shrink-0">选择文件</button>
+      <input ref={picker} type="file" aria-label="备份文件" className="hidden" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) onRestore(file) }} />
+    </div>
+    {note && <p role="status" className="text-xs leading-5 text-emerald-700">{note}</p>}
+  </SettingsSection>
+}
+
+// The report for when something does not work, so that nobody has to get at the container's log.
+function DiagnosticsSection() {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function download() {
+    setBusy(true); setError('')
+    try {
+      const now = new Date()
+      const pad = (value: number) => String(value).padStart(2, '0')
+      downloadBlob(`nexusmail-diagnostics-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}.txt`, await api.diagnosticsReport())
+    } catch (err) {
+      setError(err instanceof APIError && err.status === 404 ? '服务器的版本还没有这个功能，请先更新。' : messageOf(err))
+    } finally { setBusy(false) }
+  }
+  return <SettingsSection icon={<FileText size={14} />} title="诊断报告">
+    <div className="flex items-start justify-between gap-4">
+      <span className="min-w-0"><span className="block text-sm font-semibold">收不到信、发不出去时用</span><span className="mt-1 block text-xs leading-5 text-black/40">一个文本文件，写着版本、每个账户的状态和最近的错误。里面没有邮件、邮箱地址和密码，发给别人之前可以先打开看。</span></span>
+      <button type="button" onClick={() => void download()} disabled={busy} className="button-secondary shrink-0">{busy ? '生成中…' : '下载'}</button>
+    </div>
+    {error && <p className="break-words text-[11px] leading-4 text-red-700" role="alert">{error}</p>}
+  </SettingsSection>
 }
 
 function SettingsSection({ icon, title, children }: { icon: React.ReactNode; title: string; children: React.ReactNode }) {
@@ -174,10 +283,10 @@ function OAuthClientSection() {
   </SettingsSection>
 }
 
-function SettingsToggle({ label, hint, checked, onChange }: { label: string; hint: string; checked: boolean; onChange: (value: boolean) => void }) {
+function SettingsToggle({ label, hint, checked, disabled, onChange }: { label: string; hint: string; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void }) {
   return <div className="flex items-start justify-between gap-4">
     <span className="min-w-0"><span className="block text-sm font-semibold">{label}</span><span className="mt-1 block text-xs leading-5 text-black/40">{hint}</span></span>
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} className={`relative mt-0.5 h-6 w-11 shrink-0 rounded-full transition ${checked ? 'bg-pine' : 'bg-black/15'}`}><span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-lift-2 transition-all ${checked ? 'left-[1.375rem]' : 'left-0.5'}`} /></button>
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} disabled={disabled} onClick={() => onChange(!checked)} className={`relative mt-0.5 h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${checked ? 'bg-pine' : 'bg-black/15'}`}><span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-lift-2 transition-all ${checked ? 'left-[1.375rem]' : 'left-0.5'}`} /></button>
   </div>
 }
 

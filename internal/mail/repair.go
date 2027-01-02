@@ -33,13 +33,14 @@ func repairHTML(input string) string {
 	budget := maxVariableUses
 	pass := repairPass{sheet: newStyleSheet(), variableBudget: &budget, formLinkBudget: maxFormLinkBytes}
 	pass.survey(input)
+	pass.quotes = surveyQuotes(input)
 	pass.output.Grow(len(input) + len(input)/8)
 	tokenizer := html.NewTokenizer(strings.NewReader(input))
 	for {
 		switch kind := tokenizer.Next(); kind {
 		case html.ErrorToken:
 			pass.closeAbove(0)
-			return pass.output.String()
+			return pass.marked()
 		case html.StartTagToken, html.SelfClosingTagToken:
 			// Token may change the bytes Raw returns, so they are copied before it reads them.
 			raw := string(tokenizer.Raw())
@@ -65,6 +66,11 @@ type repairPass struct {
 	buttonLinks []bool
 	buttonsSeen int
 
+	// quotes says of each element quoteKind knows whether it holds quoted history (surveyQuotes).
+	quotes     []bool
+	quotesSeen int
+	blocks     []*quoteBlock
+
 	variableBudget *int
 	formLinkBudget int
 }
@@ -80,6 +86,11 @@ type openElement struct {
 	plain bool
 	// painted is set where it has a colour or a frame of its own, or is a cell on its table's.
 	painted bool
+	// quoted is set in the history a reply quotes.
+	quoted bool
+	// block is the quoteBlock it stands in or, with opensBlock, is.
+	block      *quoteBlock
+	opensBlock bool
 	// marks are its classes and id, while there are rules to hold against them.
 	marks []string
 }
@@ -109,7 +120,14 @@ func (p *repairPass) startTag(token html.Token, raw string) {
 	}
 	if len(p.open) > 0 {
 		parent := p.open[len(p.open)-1]
-		element.inLink, element.plain = parent.inLink, parent.plain
+		element.inLink, element.plain, element.quoted, element.block = parent.inLink, parent.plain, parent.quoted, parent.block
+	}
+	quote := ""
+	if len(p.quotes) > 0 {
+		if kind := quoteKind(token); kind != "" {
+			quote = p.quoteMark(&element, token, kind, p.quotesSeen < len(p.quotes) && p.quotes[p.quotesSeen])
+			p.quotesSeen++
+		}
 	}
 
 	style, picture, address, changed := "", "", "", false
@@ -122,6 +140,10 @@ func (p *repairPass) startTag(token html.Token, raw string) {
 		case attribute.Key == "style":
 			style, changed = attribute.Val, true
 			continue
+		case attribute.Key == quoteAttribute:
+			// Ours alone to write.
+			changed = true
+			continue
 		case attribute.Key == "href":
 			address = repairAddress(attribute.Val)
 			changed = changed || address != attribute.Val
@@ -130,11 +152,19 @@ func (p *repairPass) startTag(token html.Token, raw string) {
 			repaired := repairAddress(attribute.Val)
 			changed = changed || repaired != attribute.Val
 			attribute.Val = repaired
+		case (attribute.Key == "width" || attribute.Key == "height") && token.Data == "img":
+			plain := plainLength(attribute.Val)
+			changed = changed || plain != attribute.Val
+			attribute.Val = plain
 		case attribute.Key == "background" && takesPicture[token.Data]:
 			picture, changed = repairAddress(attribute.Val), true
 			continue
 		}
 		attributes = append(attributes, attribute)
+	}
+	if quote != "" {
+		attributes = append(attributes, html.Attribute{Key: quoteAttribute, Val: quote})
+		changed = true
 	}
 	token.Attr = attributes
 	var declared, ruled []declaration
@@ -158,6 +188,10 @@ func (p *repairPass) startTag(token html.Token, raw string) {
 		declared, changed = append(declared, p.sheet.fitToElement(token, ruled, own, element.painted)...), true
 	}
 	declared = append(declared, own...)
+	if token.Data == "img" && isInvisible(own) {
+		// The cleaner keeps no visibility, and shows what the sender has hidden: a counting picture for one.
+		declared = append(declared, declaration{property: "display", value: "none", important: true})
+	}
 
 	switch token.Data {
 	case "a":
@@ -212,6 +246,10 @@ func (p *repairPass) startTag(token html.Token, raw string) {
 		p.output.WriteString(token.String())
 	default:
 		p.output.WriteString(raw)
+	}
+	if element.opensBlock {
+		element.block.start = p.output.Len()
+		element.block.tagEnd = element.block.start - len(">")
 	}
 	if !voidElements[token.Data] && !(token.Type == html.SelfClosingTagToken && strings.Contains(token.Data, ":")) {
 		p.push(element)
@@ -557,6 +595,28 @@ func attributeValue(token html.Token, key string) string {
 		}
 	}
 	return ""
+}
+
+var lengthNumber = regexp.MustCompile(`^\s*\+?([0-9]+)(?:\.[0-9]*)?\s*(%?)`)
+
+// plainLength writes the width or height of a picture as the cleaner knows it: a browser reads the number and passes over what stands
+// behind it ("1px"), and the cleaner refused both.
+func plainLength(value string) string {
+	if number := lengthNumber.FindStringSubmatch(value); number != nil {
+		return number[1] + number[2]
+	}
+	return value
+}
+
+// isInvisible reports the style of an element that says so by its visibility. A style sheet's is not read.
+func isInvisible(declared []declaration) bool {
+	value, important := "", false
+	for _, one := range declared {
+		if one.property == "visibility" && (one.important || !important) {
+			value, important = one.value, one.important
+		}
+	}
+	return strings.EqualFold(value, "hidden") || strings.EqualFold(value, "collapse")
 }
 
 var lineBreaks = strings.NewReplacer("\t", "", "\n", "", "\r", "")

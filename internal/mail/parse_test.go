@@ -81,15 +81,68 @@ func TestParseSurvivesATruncatedMultipart(t *testing.T) {
 		"",
 		"second part, no closing boundary",
 	)
-	parsed, _ := Parse(strings.NewReader(message))
-	// Parse may or may not report an error here depending on how the underlying
-	// reader treats the missing terminator; what must hold either way is that the
-	// headers and the first part survived.
+	parsed, err := Parse(strings.NewReader(message))
+	// An error made the reader and the self-hosted server throw the rest away.
+	if err != nil {
+		t.Errorf("a missing closing boundary failed the parse: %v", err)
+	}
 	if parsed.Subject != "truncated" {
 		t.Errorf("subject = %q, want it preserved through the truncation", parsed.Subject)
 	}
-	if !strings.Contains(parsed.Text, "first part text") {
-		t.Errorf("text = %q, want the part that did arrive", parsed.Text)
+	if parsed.Text != "first part text\n\nsecond part, no closing boundary" || parsed.Snippet == "" {
+		t.Errorf("text = %q, snippet = %q, want both parts", parsed.Text, parsed.Snippet)
+	}
+}
+
+// Mail whose last boundary is missing, or that is cut short in its last part, opens as far as it goes, and what is
+// listed can be saved.
+func TestAMessageThatDoesNotEndIsReadAsFarAsItGoes(t *testing.T) {
+	head := []string{"From: a@example.cn", "Subject: s", "MIME-Version: 1.0"}
+	page := "PHA+5bey57uP5YWo6YOo5a6M5oiQ5LqG77yM6K+35p+l5pS244CCPC9wPg==" // <p>已经全部完成了，请查收。</p>
+	alternative := func(end string) []string {
+		return []string{"Content-Type: multipart/alternative; boundary=YY", "", "--YY", "Content-Type: text/plain; charset=utf-8", "", "plain",
+			"--YY", "Content-Type: text/html; charset=utf-8", "Content-Transfer-Encoding: base64", "", page + end}
+	}
+	file := []string{"--XX", "Content-Type: application/pdf", `Content-Disposition: attachment; filename="a.pdf"`, "Content-Transfer-Encoding: base64", "", "JVBERi0xLjQ="}
+	mixed := append(append([]string{}, head...), "Content-Type: multipart/mixed; boundary=XX", "", "--XX")
+	join := func(blocks ...[]string) string {
+		var lines []string
+		for _, block := range blocks {
+			lines = append(lines, block...)
+		}
+		return raw(lines...)
+	}
+	for _, tc := range []struct {
+		name, message string
+		attachments   int
+	}{
+		{"no closing boundary", join(head, alternative("")), 0},
+		{"no closing boundary, line end", join(head, alternative("\r\n")), 0},
+		{"cut within a group of base64", strings.TrimSuffix(join(head, alternative("")), "g=="), 0},
+		{"attachment last", join(mixed, alternative("\r\n--YY--"), file), 1},
+		{"inner multipart not closed", join(mixed, alternative(""), file, []string{"--XX--", ""}), 1},
+		{"neither closed", join(mixed, alternative(""), file), 1},
+	} {
+		parsed, err := Parse(strings.NewReader(tc.message))
+		if err != nil || !strings.Contains(parsed.HTML, "已经全部完成了") || parsed.Text != "plain" {
+			t.Errorf("%s: html %q text %q %v", tc.name, parsed.HTML, parsed.Text, err)
+		}
+		listed, _ := ListAttachments(strings.NewReader(tc.message))
+		bodies, _ := AttachmentBodies(strings.NewReader(tc.message))
+		if len(listed) != tc.attachments || len(bodies) != tc.attachments {
+			t.Errorf("%s: listed %+v and %d bodies, want %d", tc.name, listed, len(bodies), tc.attachments)
+			continue
+		}
+		for _, one := range listed {
+			if _, data, err := OpenAttachment(strings.NewReader(tc.message), one.Index); err != nil || string(data) != "%PDF-1.4" {
+				t.Errorf("%s: attachment %q %v", tc.name, data, err)
+			}
+		}
+	}
+	// Not one part: still an error, so nobody stores an empty message over it.
+	_, err := Parse(strings.NewReader(join(head, []string{"Content-Type: multipart/mixed; boundary=XX", "", "no boundary at all"})))
+	if err == nil || ParseStage(err) != "part" {
+		t.Errorf("a multipart without a single part: %v", err)
 	}
 }
 

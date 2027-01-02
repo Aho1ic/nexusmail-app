@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { BellRing, Check, Copy, KeyRound, LoaderCircle, Plus, Send, Trash2 } from 'lucide-react'
 import { APIError, api } from '../lib/api'
 import { formatFullDate, messageOf } from '../lib/format'
-import type { Account, APIToken, APITokenScope, PushFormat, PushTarget, PushTargetInput, PushTargetList } from '../types'
+import type { Account, APIToken, APITokenScope, NewAPIToken, PushFormat, PushTarget, PushTargetInput, PushTargetList } from '../types'
 
 // The self-hosted server's push to the owner's phone and its personal API tokens.
 // Both sections read their own data and fall back to one quiet line when the server has no such route,
@@ -89,7 +89,7 @@ export function PushTargetsSection({ accounts }: { accounts: Account[] }) {
   </section>
 }
 
-function Chip({ label, pressed, onClick, disabled }: { label: string; pressed: boolean; onClick: () => void; disabled?: boolean }) {
+export function Chip({ label, pressed, onClick, disabled }: { label: string; pressed: boolean; onClick: () => void; disabled?: boolean }) {
   return <button type="button" aria-pressed={pressed} disabled={disabled} onClick={onClick}
     className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition disabled:opacity-50 ${pressed ? 'bg-pine text-white' : 'border border-dashed border-black/15 text-black/45 hover:text-black/70'}`}>
     {pressed && <Check size={11} />}{label}
@@ -230,12 +230,17 @@ const scopeHints: Record<APITokenScope, string> = {
 }
 function expiryLabel(days: number) { return days === 365 ? '1 年' : `${days} 天` }
 
-export function APITokensSection() {
+// A mailbox a token can be for, by the id the server knows it by.
+type TokenMailbox = { id: number; name: string }
+
+export function APITokensSection({ accounts }: { accounts: Account[] }) {
   const [tokens, setTokens] = useState<APIToken[] | null>(null)
   const [scopes, setScopes] = useState<APITokenScope[]>([])
   const [expiryDays, setExpiryDays] = useState<number[]>([])
   const [unavailable, setUnavailable] = useState(false)
   const [revealed, setRevealed] = useState<{ name: string; token: string } | null>(null)
+  const [tempMailboxes, setTempMailboxes] = useState<TokenMailbox[]>([])
+  const mailboxes = accounts.map(account => ({ id: account.id, name: account.display_name || account.email }))
   const [copied, setCopied] = useState(false)
 
   useEffect(() => {
@@ -246,6 +251,9 @@ export function APITokensSection() {
         if (!live) return
         if (!Array.isArray(result?.items)) { setUnavailable(true); return }
         setTokens(result.items); setScopes(result.scopes ?? []); setExpiryDays(result.expiry_days ?? [])
+        // Only to choose from: without them a token is for all, as before.
+        const temp = await api.gatewayMailboxes().catch(() => null)
+        if (live && Array.isArray(temp?.items)) setTempMailboxes(temp.items.map(({ mailbox }) => ({ id: mailbox.id, name: mailbox.address })))
       } catch { if (live) setUnavailable(true) }
     })()
     return () => { live = false }
@@ -269,16 +277,25 @@ export function APITokensSection() {
         <button type="button" onClick={() => { setRevealed(null); setCopied(false) }} className="mt-2 text-[11px] font-semibold text-emerald-900">我已保存</button>
       </div>}
       {tokens && tokens.length > 0 && <ul className="grid gap-1.5">
-        {tokens.map(token => <APITokenRow key={token.id} token={token} onDeleted={id => setTokens(current => current?.filter(entry => entry.id !== id) ?? null)} />)}
+        {tokens.map(token => <APITokenRow key={token.id} token={token} mailboxes={mailboxes} tempMailboxes={tempMailboxes} onDeleted={id => setTokens(current => current?.filter(entry => entry.id !== id) ?? null)} />)}
       </ul>}
-      {tokens && <APITokenForm scopes={scopes} expiryDays={expiryDays} onCreated={(token, item) => {
+      {tokens && <APITokenForm scopes={scopes} expiryDays={expiryDays} mailboxes={mailboxes} tempMailboxes={tempMailboxes} onCreated={(token, item) => {
         setTokens(current => [item, ...(current ?? [])]); setRevealed({ name: item.name, token }); setCopied(false)
       }} />}
     </div>
   </section>
 }
 
-function APITokenRow({ token, onDeleted }: { token: APIToken; onDeleted: (id: string) => void }) {
+// Which mailboxes a token is for, in words; '' for all of them. One that is gone has no name any more, and its number is nobody's.
+function tokenMailboxNames(token: APIToken, mailboxes: TokenMailbox[], tempMailboxes: TokenMailbox[]) {
+  const named = (ids: number[] | undefined, known: TokenMailbox[], gone: string) => (ids ?? []).map(id => known.find(item => item.id === id)?.name ?? gone)
+  const names = [...named(token.account_ids, mailboxes, '已移除的邮箱'), ...named(token.temp_mailbox_ids, tempMailboxes, '已过期的临时邮箱')]
+  return names.length > 0 ? `只限 ${[...new Set(names)].join('、')}` : ''
+}
+
+function APITokenRow({ token, mailboxes, tempMailboxes, onDeleted }: {
+  token: APIToken; mailboxes: TokenMailbox[]; tempMailboxes: TokenMailbox[]; onDeleted: (id: string) => void
+}) {
   const [confirming, setConfirming] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -286,12 +303,14 @@ function APITokenRow({ token, onDeleted }: { token: APIToken; onDeleted: (id: st
     setBusy(true); setError('')
     try { await api.deleteAPIToken(token.id); onDeleted(token.id) } catch (err) { setError(messageOf(err)); setBusy(false) }
   }
+  const only = tokenMailboxNames(token, mailboxes, tempMailboxes)
   const used = token.last_used_at ? `最近使用 ${formatFullDate(token.last_used_at)}` : '从未使用'
   return <li className="rounded-card border border-black/5 bg-paper/60 px-3.5 py-2.5" data-testid={`api-token-${token.id}`}>
     <div className="flex items-center gap-2.5">
       <span className="min-w-0 flex-1">
         <span className={`block truncate text-sm font-semibold ${token.expired ? 'text-black/40' : ''}`}>{token.name}</span>
         <span className="block truncate text-[11px] text-black/40">{token.scopes.map(scope => scopeLabels[scope] ?? scope).join(' · ')}</span>
+        {only && <span className="block truncate text-[11px] text-black/40" title={only}>{only}</span>}
       </span>
       {!confirming && <button type="button" onClick={() => setConfirming(true)} aria-label={`${token.expired ? '删除' : '吊销'}令牌 ${token.name}`} className="shrink-0 text-[11px] font-semibold text-red-600 hover:text-red-700">{token.expired ? '删除' : '吊销'}</button>}
     </div>
@@ -305,13 +324,33 @@ function APITokenRow({ token, onDeleted }: { token: APIToken; onDeleted: (id: st
   </li>
 }
 
-function APITokenForm({ scopes, expiryDays, onCreated }: { scopes: APITokenScope[]; expiryDays: number[]; onCreated: (token: string, item: APIToken) => void }) {
+// The mailboxes a token is for, all of them until one is chosen.
+function TokenMailboxes({ title, all, items, chosen, onChange }: {
+  title: string; all: string; items: TokenMailbox[]; chosen: number[]; onChange: (ids: number[]) => void
+}) {
+  return <>
+    <p className="field-label">{title}</p>
+    <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto" role="group" aria-label={title}>
+      <Chip label={all} pressed={chosen.length === 0} onClick={() => onChange([])} />
+      {items.map(item => <Chip key={item.id} label={item.name} pressed={chosen.includes(item.id)}
+        onClick={() => onChange(chosen.includes(item.id) ? chosen.filter(id => id !== item.id) : [...chosen, item.id])} />)}
+    </div>
+  </>
+}
+
+function APITokenForm({ scopes, expiryDays, mailboxes, tempMailboxes, onCreated }: {
+  scopes: APITokenScope[]; expiryDays: number[]; mailboxes: TokenMailbox[]; tempMailboxes: TokenMailbox[]; onCreated: (token: string, item: APIToken) => void
+}) {
   const [name, setName] = useState('')
   const [chosen, setChosen] = useState<APITokenScope[]>(['mail.read'])
+  const [accountIDs, setAccountIDs] = useState<number[]>([])
+  const [tempIDs, setTempIDs] = useState<number[]>([])
   const [days, setDays] = useState(expiryDays.includes(90) ? 90 : expiryDays[0] ?? 90)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   useEffect(() => { if (!expiryDays.includes(days) && expiryDays.length > 0) setDays(expiryDays.includes(90) ? 90 : expiryDays[0]) }, [expiryDays, days])
+
+  const readsMail = chosen.some(scope => scope.startsWith('mail.')), readsTemp = chosen.includes('temp.read')
 
   function toggle(scope: APITokenScope) {
     setChosen(current => current.includes(scope) ? current.filter(entry => entry !== scope) : [...current, scope])
@@ -319,9 +358,13 @@ function APITokenForm({ scopes, expiryDays, onCreated }: { scopes: APITokenScope
   async function create() {
     setBusy(true); setError('')
     try {
-      const result = await api.createAPIToken(name.trim(), chosen, days)
+      const input: NewAPIToken = { name: name.trim(), scopes: chosen, expires_in_days: days }
+      // Left out when it is for all: a gateway of before knows no such fields, and refuses what it does not know.
+      if (readsMail && accountIDs.length > 0) input.account_ids = accountIDs
+      if (readsTemp && tempIDs.length > 0) input.temp_mailbox_ids = tempIDs
+      const result = await api.createAPIToken(input)
       onCreated(result.token, result.item)
-      setName('')
+      setName(''); setAccountIDs([]); setTempIDs([])
     } catch (err) {
       setError(err instanceof APIError && err.code === 'api_token_limit' ? '最多 20 个令牌，先吊销一个不用的。' : messageOf(err))
     } finally { setBusy(false) }
@@ -338,6 +381,8 @@ function APITokenForm({ scopes, expiryDays, onCreated }: { scopes: APITokenScope
         <span><span className="font-semibold">{scopeLabels[scope] ?? scope}</span><span className="ml-1.5 text-black/40">{scopeHints[scope]}</span></span>
       </label>)}
     </div>
+    {readsMail && mailboxes.length > 1 && <TokenMailboxes title="哪些邮箱" all="所有邮箱" items={mailboxes} chosen={accountIDs} onChange={setAccountIDs} />}
+    {readsTemp && tempMailboxes.length > 0 && <TokenMailboxes title="哪些临时邮箱" all="所有临时邮箱" items={tempMailboxes} chosen={tempIDs} onChange={setTempIDs} />}
     <p className="field-label">有效期</p>
     <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="有效期">
       {expiryDays.map(value => <button key={value} type="button" role="radio" aria-checked={days === value} onClick={() => setDays(value)}

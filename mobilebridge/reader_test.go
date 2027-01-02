@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -40,6 +41,48 @@ func TestParsedReaderPresentationCarriesSanitizedVariantsAndSafeInlineImages(t *
 	}
 	if len(images) != 1 || images[0].ContentID != "local" || images[0].MIMEType != "image/png" || len(images[0].Data) == 0 {
 		t.Fatal("safe CID presentation was not returned")
+	}
+}
+
+// The page the app shows has no address of a tracker and one fold round the history. Codes, links and warnings are what they are in
+// the page the cleaner made.
+func TestTheReadersPageHasNoTrackersAndOneFold(t *testing.T) {
+	read := func(history string) ParsedMessage {
+		t.Helper()
+		raw := "From: A <a@example.test>\r\nSubject: Re: Sign in\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+			`<p>Your verification code is 246801</p><p><a href="https://example.test/magic?token=abcdefabcdef1234567890">Sign in</a></p>` +
+			`<img src="https://a.example/open.gif" width="1" height="1"><img src="https://a.example/banner.png" width="600" height="200">` +
+			history + "\r\n"
+		encoded, err := ParseMIMEJSON([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed ParsedMessage
+		if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed
+	}
+	parsed := read(`<blockquote type="cite"><div>On Dec 1, 2026, at 10:00, B &lt;b@example.test&gt; wrote:</div><p>Your verification code is 135790</p>` +
+		`<img src="https://b.example/open.gif" width="1" height="1"></blockquote>`)
+	for name, page := range map[string]string{"without pictures": parsed.HTML, "with them": parsed.RemoteImagesHTML} {
+		if strings.Contains(page, "open.gif") || strings.Count(page, `<img data-nexusmail-tracker=""`) != 2 {
+			t.Errorf("%s: %s", name, page)
+		}
+	}
+	if !strings.Contains(parsed.HTML, `data-nexusmail-remote-src="https://a.example/banner.png"`) || !strings.Contains(parsed.RemoteImagesHTML, ` src="https://a.example/banner.png"`) {
+		t.Errorf("the banner was lost: %s", parsed.HTML)
+	}
+	plain := read("")
+	if parsed.OTPCode != "246801" || parsed.OTPCode != plain.OTPCode || parsed.SignInLink != plain.SignInLink || parsed.PhishingJSON != plain.PhishingJSON ||
+		!strings.Contains(parsed.MaskCodesJSON, "135790") {
+		t.Errorf("code %q, link %q, codes to hide %s", parsed.OTPCode, parsed.SignInLink, parsed.MaskCodesJSON)
+	}
+	folded := read(`<blockquote type="cite"><div>On Dec 1, 2026, at 10:00, B &lt;b@example.test&gt; wrote:</div><p>One</p><p>Two</p></blockquote>`)
+	for name, page := range map[string]string{"without pictures": folded.HTML, "with them": folded.RemoteImagesHTML} {
+		if strings.Count(page, `<details data-nexusmail-earlier="1"><summary></summary>`) != 1 || strings.Count(page, "</details>") != 1 {
+			t.Errorf("%s: %s", name, page)
+		}
 	}
 }
 
@@ -333,6 +376,42 @@ func TestParsedMessageCarriesTheSignInLink(t *testing.T) {
 	// The Swift side decodes this key (BridgeParsed.CodingKeys).
 	if !strings.Contains(encoded, `"SignInLink"`) {
 		t.Fatal("encoded message lacks SignInLink")
+	}
+}
+
+// What is not offered to the person but may not leave the device either comes in fields of its own.
+func TestParsedMessageCarriesWhatIsOnlyToBeHidden(t *testing.T) {
+	parse := func(subject, contentType, body string) (ParsedMessage, string) {
+		t.Helper()
+		encoded, err := ParseMIMEJSON([]byte("From: A <a@example.com>\r\nSubject: " + subject + "\r\nMIME-Version: 1.0\r\nContent-Type: " +
+			contentType + "; charset=utf-8\r\n\r\n" + body + "\r\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed ParsedMessage
+		if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+			t.Fatal(err)
+		}
+		return parsed, encoded
+	}
+	reply, encoded := parse("Re: Fwd: login", "text/html", `<div>Thanks, signing in now.</div><div class="gmail_quote"><div>On Tue, Dec 1, 2026, B wrote:</div>`+
+		`<blockquote class="gmail_quote"><p>Your verification code is</p><p>482913</p></blockquote></div>`)
+	if reply.OTPCode != "" || reply.HasOTP || reply.MaskCodesJSON != `["482913"]` {
+		t.Errorf("offered %q, to be hidden %q", reply.OTPCode, reply.MaskCodesJSON)
+	}
+	deletion, _ := parse("Confirm your account deletion", "text/plain", "Confirm deletion: https://example.com/account/confirm-deletion/8f3kQ2Lm9x\r\n\r\n"+
+		"Cancel this request: https://example.com/r?id=7Hq2&b=1")
+	var links []string
+	if err := json.Unmarshal([]byte(deletion.MaskLinksJSON), &links); err != nil || deletion.SignInLink != "" ||
+		!slices.Equal(links, []string{"https://example.com/account/confirm-deletion/8f3kQ2Lm9x", "https://example.com/r?id=7Hq2&b=1"}) {
+		t.Errorf("offered %q, to be hidden %q", deletion.SignInLink, deletion.MaskLinksJSON)
+	}
+	if code, _ := parse("login", "text/plain", "Your verification code is 482913"); code.OTPCode != "482913" || code.MaskCodesJSON != "" || code.MaskLinksJSON != "" {
+		t.Errorf("a code of its own: %+v", code)
+	}
+	// The Swift side decodes these keys (BridgeParsed.CodingKeys).
+	if !strings.Contains(encoded, `"MaskCodesJSON"`) || !strings.Contains(encoded, `"MaskLinksJSON"`) {
+		t.Fatal("encoded message lacks MaskCodesJSON or MaskLinksJSON")
 	}
 }
 

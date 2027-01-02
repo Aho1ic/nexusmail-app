@@ -288,3 +288,53 @@ describe('public share management', () => {
     expect(calls.some(call => call.method === 'POST' && call.url === '/api/v1/gateway/shares/5/rotate')).toBe(true)
   })
 })
+
+// Mail that was not forwarded left the question whether the policy matched it at all, and the log could be filtered by
+// module only and did not say which message an entry was about.
+describe('what a policy did', () => {
+  const policy = {
+    id: 3, name: '转发账单', enabled: true, position: 1, condition_mode: 'all', conditions_json: [], actions_json: [],
+    stop_on_match: false, revision: 1, secret_configured: false, created_at: 0, updated_at: 0,
+  }
+  const entry = { id: 9, module: 'policy', level: 'warn', action: 'webhook', status: 'failed', target: '转发账单', message: 'HTTP 500', ref_type: 'message', ref_id: 21, created_at: 0 }
+
+  async function openPolicyLog() {
+    render(<GatewayWorkspace />)
+    await screen.findByText('Initial')
+    fireEvent.click(screen.getByRole('button', { name: '自动化策略' }))
+    fireEvent.click(await screen.findByRole('button', { name: '查看策略 转发账单 的命中记录' }))
+    return await screen.findByRole('button', { name: '查看邮件' })
+  }
+
+  it('opens the log on the policy and the mail an entry is about', async () => {
+    mailboxes = [mailbox(1, 'box@t.example'), mailbox(2, 'bills@t.example')]
+    handler = url => {
+      if (url === '/api/v1/gateway/policies') return json([policy])
+      if (url.startsWith('/api/v1/gateway/logs?')) return json({ items: [entry] })
+      if (url === '/api/v1/gateway/messages/21') return json({ ...temp(21, 'Your bill', 2), body_text: 'due soon' })
+      return undefined
+    }
+    const open = await openPolicyLog()
+    const asked = calls.filter(call => call.url.startsWith('/api/v1/gateway/logs?')).map(call => new URLSearchParams(call.url.split('?')[1]))
+    expect(asked.map(params => [params.get('module'), params.get('query')])).toEqual([['policy', '转发账单']])
+
+    fireEvent.click(open)
+    const reader = await screen.findByRole('main', { name: '临时邮件详情' })
+    // In the mailbox it arrived in, which is not the one that was on screen.
+    await waitFor(() => expect(within(reader).getByText('Your bill')).toBeInTheDocument())
+    await waitFor(() => expect(calls.some(call => call.url.startsWith('/api/v1/gateway/messages?') && call.url.includes('mailbox_id=2'))).toBe(true))
+    expect(within(reader).getByText('Your bill')).toBeInTheDocument()
+  })
+
+  it('says when the mail is gone and stays on the log', async () => {
+    handler = url => {
+      if (url === '/api/v1/gateway/policies') return json([policy])
+      if (url.startsWith('/api/v1/gateway/logs?')) return json({ items: [entry] })
+      if (url === '/api/v1/gateway/messages/21') return json({ error: { code: 'not_found', message: 'message_not_found' } }, 404)
+      return undefined
+    }
+    fireEvent.click(await openPolicyLog())
+    expect(await screen.findByRole('status')).toHaveTextContent('这封邮件已经不在了')
+    expect(screen.getByRole('button', { name: '查看邮件' })).toBeInTheDocument()
+  })
+})

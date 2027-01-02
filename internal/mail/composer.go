@@ -62,10 +62,23 @@ type Outgoing struct {
 	WriteBCC bool
 	// DraftRich, for a draft only, is the app's formatting record, written base64-encoded into X-NexusMail-Rich.
 	DraftRich string
+	// DraftQuote, for a draft only, says where the original under an answer begins, in X-NexusMail-Quote: digits and spaces.
+	DraftQuote string
+	// ReplyTo is where answers go when that is not From; nil for the usual case.
+	ReplyTo *mail.Address
+	// Important marks the message as one that should not wait: Importance (RFC 2156) and the older X-Priority, which each half of
+	// the mail programs reads.
+	Important bool
 	// CalendarReply is an iCalendar REPLY to a meeting invitation (iMIP, RFC 6047): it travels as the
 	// "text/calendar; method=REPLY" alternative after the text, where Outlook, Google and Apple calendars look for
 	// it. The caller has checked it; a draft never carries one.
 	CalendarReply string
+	// Receipt makes the message a read receipt (receiptEntity): BodyText is its words, and of the rest only the addresses,
+	// the subject and the ids are used. Its References names the message that was read. No In-Reply-To: with one it would
+	// count as an answer. A draft never is one.
+	Receipt *OutgoingReceipt
+	// Date is when the message was sent, for a copy composed later; zero is now.
+	Date time.Time
 }
 
 func Compose(input Outgoing) ([]byte, error) {
@@ -73,9 +86,16 @@ func Compose(input Outgoing) ([]byte, error) {
 		return nil, errors.New("sender and at least one recipient are required")
 	}
 	var output bytes.Buffer
-	writeHeader(&output, "Date", time.Now().Format(time.RFC1123Z))
+	date := input.Date
+	if date.IsZero() {
+		date = time.Now()
+	}
+	writeHeader(&output, "Date", date.Format(time.RFC1123Z))
 	writeHeader(&output, "Message-ID", BracketID(input.MessageID))
 	writeHeader(&output, "From", input.From.String())
+	if input.ReplyTo != nil {
+		writeHeader(&output, "Reply-To", input.ReplyTo.String())
+	}
 	writeHeader(&output, "To", joinAddresses(input.To))
 	if len(input.CC) > 0 {
 		writeHeader(&output, "Cc", joinAddresses(input.CC))
@@ -88,7 +108,11 @@ func Compose(input Outgoing) ([]byte, error) {
 	if input.InReplyTo != "" {
 		writeHeader(&output, "In-Reply-To", BracketID(input.InReplyTo))
 	}
-	if len(input.References) > 0 {
+	if input.Receipt != nil && !input.Draft {
+		writeHeader(&output, "References", BracketID(input.Receipt.OriginalMessageID))
+		// So that nothing answers it, and other programs know it for a machine's (RFC 3834).
+		writeHeader(&output, "Auto-Submitted", "auto-replied")
+	} else if len(input.References) > 0 {
 		references := make([]string, len(input.References))
 		for i, id := range input.References {
 			references[i] = BracketID(id)
@@ -103,6 +127,13 @@ func Compose(input Outgoing) ([]byte, error) {
 			words, encoded = append(words, encoded[:64]), encoded[64:]
 		}
 		writeHeader(&output, "X-NexusMail-Rich", strings.Join(append(words, encoded), " "))
+	}
+	if input.Draft {
+		writeHeader(&output, "X-NexusMail-Quote", input.DraftQuote)
+	}
+	if input.Important && input.Receipt == nil {
+		writeHeader(&output, "Importance", "high")
+		writeHeader(&output, "X-Priority", "1 (Highest)")
 	}
 	for key, val := range input.ExtraHeaders {
 		if strings.EqualFold(key, "X-NexusMail-Loop") || strings.EqualFold(key, "Auto-Submitted") {
@@ -137,6 +168,9 @@ func Compose(input Outgoing) ([]byte, error) {
 	}
 	if len(files) > 0 {
 		body = multipartEntity("mixed", nil, append([]entity{body}, files...))
+	}
+	if input.Receipt != nil && !input.Draft {
+		body = receiptEntity(input.BodyText, *input.Receipt)
 	}
 	writeHeader(&output, "Content-Type", body.header.Get("Content-Type"))
 	writeHeader(&output, "Content-Transfer-Encoding", body.header.Get("Content-Transfer-Encoding"))

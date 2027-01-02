@@ -3,7 +3,9 @@ package mobilebridge
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -16,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/net/proxy"
+
+	gosmtp "github.com/emersion/go-smtp"
 )
 
 // startGreetingServer is a stand-in mail server: it greets, then echoes lines.
@@ -354,6 +358,39 @@ func TestMailDialFallsBackToTheRelayAndRemembersTheServer(t *testing.T) {
 	}
 	if relay.dialled.Load() != before {
 		t.Fatalf("a private target went to the relay")
+	}
+}
+
+// A phone that reaches its mail only through the Mac sends through it too. It received Gmail that way and could not send.
+func TestSubmitGoesThroughTheRelayWhereTheOwnPathFails(t *testing.T) {
+	cert := namedCertificate(t, "smtp.gmail.com")
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &submissionSMTPBackend{}
+	server := gosmtp.NewServer(backend)
+	server.Domain = "smtp.gmail.com"
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	relay := startTestRelay(t, map[string][]string{"smtp.gmail.com": {"142.250.0.109"}}, listener.Addr().String())
+	attempts := withFailingDirectPath(t)
+	if err := SetMailRelayRoute(relay.address, base64.StdEncoding.EncodeToString(relay.key), "iPhone"); err != nil {
+		t.Fatal(err)
+	}
+	smtp := &ConnectConfig{Host: "smtp.gmail.com", Port: 465, Username: "sender@example.test", TLSMode: "implicit",
+		RootCAPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}))}
+	result, _ := submitFixture(t, smtp, nil, true, outgoingFixture(), nil)
+	if result.Outcome != "sent" {
+		t.Fatalf("unexpected result %#v", result)
+	}
+	if attempts.Load() != 1 || relay.dialled.Load() != 1 {
+		t.Fatalf("direct attempts %d, through the Mac %d", attempts.Load(), relay.dialled.Load())
+	}
+	relay.mu.Lock()
+	defer relay.mu.Unlock()
+	if relay.targets[0] != "142.250.0.109:465" {
+		t.Fatalf("the Mac was asked for %v", relay.targets)
 	}
 }
 

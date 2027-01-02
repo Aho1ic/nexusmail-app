@@ -129,6 +129,12 @@ func (s *Store) ListTempMessages(ctx context.Context, filter ports.TempMessageFi
 		whereClauses = append(whereClauses, "temp_messages.mailbox_id = ?")
 		args = append(args, *filter.MailboxID)
 	}
+	if filter.MailboxIDs != nil {
+		whereClauses = append(whereClauses, "temp_messages.mailbox_id IN ("+strings.TrimSuffix(strings.Repeat("?,", len(filter.MailboxIDs)), ",")+")")
+		for _, id := range filter.MailboxIDs {
+			args = append(args, id)
+		}
+	}
 
 	if filter.Query != "" {
 		if ftsSearchable(filter.Query) {

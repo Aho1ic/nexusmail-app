@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"syscall"
+	"time"
 )
 
 var (
@@ -126,3 +128,15 @@ func ValidateTargetHost(ctx context.Context, host string, allowPrivate bool) err
 // IsLocalIP reports an address SafeDialer refuses without allowPrivate: loopback, private, link-local, ULA and the
 // reserved ranges. New-mail notifications use it to send plain HTTP only to such an address.
 func IsLocalIP(ip net.IP) bool { return isBlockedIP(ip) }
+
+// PublicHost reports whether a host is, or resolves to, an address outside the local network. A name that does not
+// resolve is not called public: nothing can be sent to it either.
+func PublicHost(ctx context.Context, host string) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(ips, func(ip net.IP) bool { return !isBlockedIP(ip) })
+}

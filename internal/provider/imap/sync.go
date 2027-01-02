@@ -112,6 +112,7 @@ func (s *Supervisor) dropMissingMailboxes(ctx context.Context, rt *runtime, clie
 			continue
 		}
 		s.lastReconcile.Delete(mailbox.ID)
+		s.counts.Delete(mailbox.ID)
 		s.forgetFetchTrouble(mailbox.ID, math.MaxUint32)
 		slog.Info("removed a mailbox the provider no longer has", "account_id", rt.account.ID, "mailbox_id", mailbox.ID)
 		s.events.Publish(ports.Event{Type: "MESSAGE_UPDATED", Data: map[string]any{
@@ -138,7 +139,7 @@ func (s *Supervisor) syncAllMailboxes(ctx context.Context, rt *runtime, client *
 		// a UID SEARCH each regardless, on the same connection new mail needs. STATUS
 		// answers "did anything move" in one command, so a quiet mailbox is skipped
 		// unless reconciliation is due — which is the only thing that can change
-		// without UIDNEXT changing.
+		// without UIDNEXT or the number of messages changing.
 		if mailbox.Role != "inbox" && s.mailboxQuiet(client, mailbox) {
 			continue
 		}
@@ -181,12 +182,13 @@ func (s *Supervisor) mailboxQuiet(client *imapclient.Client, mailbox domain.Mail
 	if !ok || !valid || time.Since(last) >= reconcileIntervalFor(mailbox.Role) {
 		return false
 	}
-	status, err := client.Status(mailbox.RemoteName, &goimap.StatusOptions{UIDNext: true, UIDValidity: true}).Wait()
+	status, err := client.Status(mailbox.RemoteName, movementItems).Wait()
 	if err != nil {
 		slog.Debug("mailbox status probe failed", "mailbox_id", mailbox.ID, "error", err)
 		return false
 	}
-	return status.UIDNext != 0 && uint32(status.UIDNext) == *mailbox.UIDNext && status.UIDValidity == mailbox.UIDValidity
+	return status.UIDNext != 0 && uint32(status.UIDNext) == *mailbox.UIDNext && status.UIDValidity == mailbox.UIDValidity &&
+		!s.countMoved(mailbox.ID, status.NumMessages)
 }
 
 // drainPending services queued sync requests. The caller must hold the command
@@ -364,6 +366,11 @@ func (s *Supervisor) syncMailbox(ctx context.Context, client *imapclient.Client,
 	if err != nil {
 		return err
 	}
+	if !rebuilt && (byUID || mailbox.LastUID > 0) {
+		if uids, err = s.searchPastUIDNext(client, mailbox.ID, mailbox.LastUID, selected.NumMessages, uids); err != nil {
+			return err
+		}
+	}
 	lastUID := mailbox.LastUID
 	if len(uids) == 0 && lastUID == 0 && selected.UIDNext > 0 {
 		// Nothing to import: what arrives from here on has a UID of UIDNEXT or
@@ -439,6 +446,7 @@ func (s *Supervisor) syncMailbox(ctx context.Context, client *imapclient.Client,
 		return err
 	}
 	s.forgetFetchTrouble(mailbox.ID, lastUID)
+	s.noteSelected(mailbox.ID, selected.NumMessages)
 	return nil
 }
 

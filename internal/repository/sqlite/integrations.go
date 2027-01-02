@@ -146,19 +146,19 @@ func (s *Store) RecordPushDelivery(ctx context.Context, id string, revision int6
 	return !enabled, nil
 }
 
-const apiTokenColumns = `id, name, token_hash, scopes, created_at, expires_at, last_used_at`
+const apiTokenColumns = `id, name, token_hash, scopes, account_ids, temp_mailbox_ids, created_at, expires_at, last_used_at`
 
 func scanAPIToken(row rowScanner) (domain.APIToken, error) {
 	var t domain.APIToken
-	err := row.Scan(&t.ID, &t.Name, &t.TokenHash, &t.Scopes, &t.CreatedAt, &t.ExpiresAt, &t.LastUsedAt)
+	err := row.Scan(&t.ID, &t.Name, &t.TokenHash, &t.Scopes, &t.AccountIDs, &t.TempMailboxIDs, &t.CreatedAt, &t.ExpiresAt, &t.LastUsedAt)
 	return t, err
 }
 
 func (s *Store) CreateAPIToken(ctx context.Context, t domain.APIToken) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	_, err := s.sqlDB.ExecContext(ctx, `INSERT INTO api_tokens (`+apiTokenColumns+`) VALUES (?, ?, ?, ?, ?, ?, 0)`,
-		t.ID, t.Name, t.TokenHash, t.Scopes, t.CreatedAt, t.ExpiresAt)
+	_, err := s.sqlDB.ExecContext(ctx, `INSERT INTO api_tokens (`+apiTokenColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		t.ID, t.Name, t.TokenHash, t.Scopes, t.AccountIDs, t.TempMailboxIDs, t.CreatedAt, t.ExpiresAt)
 	return err
 }
 

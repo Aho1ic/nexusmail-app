@@ -51,6 +51,22 @@ func (s *Server) createDeviceInvite(c *gin.Context) {
 	})
 }
 
+func (s *Server) revokeDeviceInvite(c *gin.Context) {
+	if !s.devicePairEnabled(c) {
+		return
+	}
+	id := c.Param("id")
+	if id == "" || len(id) > 128 {
+		fail(c, http.StatusBadRequest, "invalid_id", "invite id is required", nil)
+		return
+	}
+	if err := s.gateway.DevicePair.RevokeInvite(c.Request.Context(), id); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
 type redeemPairingJSON struct {
 	PairingCode     string `json:"pairing_code"`
 	DeviceName      string `json:"device_name"`

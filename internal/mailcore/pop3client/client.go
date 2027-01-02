@@ -24,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"nexusmail/internal/mailcore/mailtls"
 )
 
 // Config is where the mailbox is and who logs in. TLSMode is "implicit" or "starttls".
@@ -177,7 +179,7 @@ func Dial(ctx context.Context, config Config, password string, options Options) 
 	s := &Session{conn: raw, timeout: timeout, ctx: ctx}
 	// Closing the socket, rather than a deadline a later command resets, reaches every phase alike.
 	s.stop = context.AfterFunc(ctx, func() { _ = raw.Close() })
-	tlsConfig := &tls.Config{ServerName: config.Host, MinVersion: tls.VersionTLS12, RootCAs: options.Roots}
+	tlsConfig := mailtls.ClientConfig(config.Host, options.Roots)
 	if config.TLSMode == "implicit" {
 		if err := s.startTLS(tlsConfig); err != nil {
 			s.abort()

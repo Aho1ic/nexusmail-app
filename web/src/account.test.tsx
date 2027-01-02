@@ -321,6 +321,25 @@ describe('account dialog', () => {
     ])
   })
 
+  // "授权未完成：exchange_failed" left an owner with their own Azure application guessing what it lacked.
+  it.each([
+    { label: 'Outlook', reason: 'scope_missing', text: 'IMAP.AccessAsUser.All、SMTP.Send、offline_access' },
+    { label: 'Hotmail', reason: 'no_refresh_token', text: '加上委托权限 offline_access' },
+    { label: 'Gmail', reason: 'scope_missing', text: 'https://mail.google.com/' },
+    { label: 'Outlook', reason: 'client_rejected', text: 'Microsoft 不接受这个 OAuth Client' },
+    { label: 'Gmail', reason: 'exchange_failed', text: '授权链接只能用一次' },
+  ])('says what to check when $label answers $reason', async ({ label, reason, text }) => {
+    stubAddAccount(() => json({ authorization_url: 'https://consent.example.test/authorize' }, 202))
+    stubPopup()
+    render(<AccountDialog onClose={() => undefined} onCreated={() => undefined} />)
+
+    pick(label)
+    submit()
+    await awaitConsent()
+    window.dispatchEvent(new MessageEvent('message', { data: { source: 'nexusmail-oauth', status: 'error', reason }, origin: location.origin }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(text)
+  })
+
   it.each(oauthProviders)('keeps $label on OAuth when the consent window is closed', async ({ label }) => {
     stubAddAccount(() => json({ authorization_url: 'https://consent.example.test/authorize' }, 202))
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -462,6 +481,93 @@ describe('account dialog', () => {
     expect(screen.getByText('选择邮箱服务商')).toBeInTheDocument()
   })
 
+})
+
+// Signing in again to an account that is already connected. The point is what does not happen: no second account, and
+// no deleting the first, which would take its drafts with it.
+describe('signing in to an account again', () => {
+  afterEach(cleanup)
+
+  beforeEach(() => {
+    sessionStorage.clear()
+    sessionStorage.setItem('nexusmail.csrf', 'csrf-value')
+    vi.unstubAllGlobals()
+  })
+
+  const qq = { id: 7, email: 'me@qq.com', display_name: '工作', provider: 'qq', status: 'auth_error' }
+  const gmail = { id: 8, email: 'me@gmail.com', display_name: '', provider: 'gmail', status: 'auth_error' }
+
+  it('asks only for the new authorization code and sends it to the account', async () => {
+    const posts = stubAddAccount(() => json({ ...qq, status: 'connecting' }))
+    const onCreated = vi.fn()
+    render(<AccountDialog account={qq} onClose={() => undefined} onCreated={onCreated} />)
+
+    // The address and the provider are settled, so there is nothing to pick and nothing to retype.
+    expect(screen.getByText('me@qq.com')).toBeInTheDocument()
+    expect(screen.queryByLabelText('邮箱地址')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('显示名称')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '163' })).not.toBeInTheDocument()
+
+    fill({ password: 'new-code' })
+    submit()
+    await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1))
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toMatchObject({ url: '/api/v1/accounts/7/credential', method: 'POST', body: { password: 'new-code' } })
+  })
+
+  it('says a refused code changed nothing and lets another be tried', async () => {
+    stubAddAccount(() => json({ error: { code: 'credential_rejected', message: 'the mail provider refused this credential' } }, 400))
+    const onCreated = vi.fn()
+    render(<AccountDialog account={qq} onClose={() => undefined} onCreated={onCreated} />)
+
+    fill({ password: 'mistyped' })
+    submit()
+    expect(await screen.findByRole('alert')).toHaveTextContent('邮箱服务商拒绝了这次登录，原来的设置没有改动。请确认填的是新生成的 授权码')
+    expect(onCreated).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '重新登录' })).toBeEnabled()
+  })
+
+  it('names the address that signed in when it was the wrong one', async () => {
+    const posts = stubAddAccount(() => json({ authorization_url: 'https://accounts.google.com/x' }, 202))
+    const onCreated = vi.fn()
+    const { handle } = stubPopup()
+    render(<AccountDialog account={gmail} onClose={() => undefined} onCreated={onCreated} />)
+
+    submit()
+    await waitFor(() => expect(handle.location.href).toBe('https://accounts.google.com/x'))
+    expect(posts.map(post => post.url)).toEqual(['/api/v1/accounts/8/credential'])
+    await awaitConsent()
+    window.dispatchEvent(new MessageEvent('message', { data: { source: 'nexusmail-oauth', status: 'error', reason: 'wrong_account', signedInAs: 'other@example.com' }, origin: location.origin }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('刚才登录的是 other@example.com，不是 me@gmail.com。原来的账户没有改动')
+    expect(onCreated).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '使用网页授权' })).toBeEnabled()
+  })
+
+  it('finishes from a pasted code for the same account', async () => {
+    const posts = stubAddAccount(posted => posted.url.endsWith('/authorize')
+      ? json({ authorization_url: 'https://accounts.google.com/x', state: 'state-1', redirect_uri: 'http://localhost/cb' })
+      : json({ error: { code: 'wrong_account', message: 'signed in to another address', details: { signed_in_as: 'other@example.com' } } }, 409))
+    render(<AccountDialog account={gmail} onClose={() => undefined} onCreated={() => undefined} />)
+
+    fireEvent.click(screen.getByRole('button', { name: '手动输入 OAuth 授权码' }))
+    fireEvent.click(screen.getByRole('button', { name: '获取授权链接' }))
+    fireEvent.change(await screen.findByLabelText('OAuth 授权码或回跳地址'), { target: { value: 'the-code' } })
+    fireEvent.click(screen.getByRole('button', { name: '完成连接' }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('刚才登录的是 other@example.com，不是 me@gmail.com。')
+    expect(posts[0].body).toEqual({ display_name: '', account_id: 8 })
+  })
+
+  it('points a connected address at its own sign-in instead of an internal error', async () => {
+    stubAddAccount(() => json({ error: { code: 'account_exists', message: 'this mailbox is already connected' } }, 409))
+    render(<AccountDialog onClose={() => undefined} onCreated={() => undefined} />)
+
+    pick('QQ')
+    fill({ email: 'me@qq.com', password: 'new-code' })
+    submit()
+    expect(await screen.findByRole('alert')).toHaveTextContent('这个邮箱已经连接过了。换了授权码或密码的话，请到「设置 → 账户」里点它的「重新登录」。')
+  })
 })
 
 // Provider capability and this deployment's readiness are independent.

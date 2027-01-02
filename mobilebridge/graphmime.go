@@ -121,7 +121,7 @@ func ComposeGraphDraft(sender string, messageJSON string) (string, error) {
 	if message.FromAddress != "" {
 		sender = message.FromAddress
 	}
-	opened, closeAttachments, err := openSubmissionAttachments(message.Attachments)
+	opened, closeAttachments, err := openSubmissionAttachments(message.Attachments, maxSubmissionAttachments, maxSubmissionAttachmentBytes)
 	if err != nil {
 		return "", err
 	}

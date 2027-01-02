@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
@@ -120,6 +121,56 @@ func TestPublicMailboxShareShowsOnlyWhatTheVisitorNeeds(t *testing.T) {
 	}
 }
 
+// The link that finishes signing up is named when the owner reads the message, and to nobody who was given a share.
+func TestTemporaryMailNamesItsConfirmationLink(t *testing.T) {
+	f := setupGateway(t)
+	raw := "From: hello@example.com\r\nTo: " + f.mailbox.Address + "\r\nSubject: Confirm your email\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<p>Thanks for signing up.</p><p><a href="https://example.com/confirm?token=8f21c9d0aa17">Confirm email</a></p>`
+	results, err := f.server.gateway.InboundPipe.Accept(context.Background(), tempmail.InboundEnvelope{From: "hello@example.com", To: []string{f.mailbox.Address}, Ingress: "webhook"}, strings.NewReader(raw))
+	if err != nil || len(results) != 1 {
+		t.Fatalf("deliver: %v %+v", err, results)
+	}
+	id := results[0].MessageID
+	got := decodeBody[domain.TempMessage](t, f.do(http.MethodGet, fmt.Sprintf("/api/v1/gateway/messages/%d", id), nil))
+	if got.SignInLink != "https://example.com/confirm?token=8f21c9d0aa17" {
+		t.Fatalf("sign_in_link = %q", got.SignInLink)
+	}
+	token := f.share(t, "temp_message", id)
+	for _, path := range []string{"", fmt.Sprintf("/messages/%d", id)} {
+		if body := f.plain(http.MethodGet, "/api/v1/public/shares/"+token+path).Body.String(); strings.Contains(body, "sign_in_link") {
+			t.Errorf("the share names it: %s", body)
+		}
+	}
+}
+
+// Every way to a temporary message leaves out what is only there to be fetched, as the mailbox does. The stored row keeps it.
+func TestTemporaryMailLeavesTrackersOut(t *testing.T) {
+	f := setupGateway(t)
+	raw := "From: shop@example.com\r\nTo: " + f.mailbox.Address + "\r\nSubject: Order\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<p>Thanks</p><img src="https://cdn.example.com/box.png" width="600" height="400"><img src="https://count.example.com/open.gif" width="1" height="1">`
+	results, err := f.server.gateway.InboundPipe.Accept(context.Background(), tempmail.InboundEnvelope{From: "shop@example.com", To: []string{f.mailbox.Address}, Ingress: "webhook"}, strings.NewReader(raw))
+	if err != nil || len(results) != 1 {
+		t.Fatalf("deliver: %v %+v", err, results)
+	}
+	id := results[0].MessageID
+	message, mailbox := f.share(t, "temp_message", id), f.share(t, "temp_mailbox", f.mailbox.ID)
+	for name, response := range map[string]*httptest.ResponseRecorder{
+		"the message":              f.do(http.MethodGet, fmt.Sprintf("/api/v1/gateway/messages/%d", id), nil),
+		"the list":                 f.do(http.MethodGet, "/api/v1/gateway/messages", nil),
+		"a shared message":         f.plain(http.MethodGet, "/api/v1/public/shares/"+message),
+		"a shared message's page":  f.plain(http.MethodGet, fmt.Sprintf("/api/v1/public/shares/%s/messages/%d", message, id)),
+		"the list of a shared box": f.plain(http.MethodGet, "/api/v1/public/shares/"+mailbox+"/messages"),
+	} {
+		if body := response.Body.String(); response.Code != http.StatusOK || strings.Contains(body, "count.example.com") || !strings.Contains(body, "cdn.example.com/box.png") {
+			t.Errorf("%s = %d: %s", name, response.Code, body)
+		}
+	}
+	stored, err := f.repo.GetTempMessage(context.Background(), id)
+	if err != nil || !strings.Contains(stored.BodyHTML, "count.example.com") {
+		t.Errorf("stored = %q (%v)", stored.BodyHTML, err)
+	}
+}
+
 // TestPublicAttachmentDownloadWritesNothing pins spec G6.3: a public endpoint does not
 // write rows. The download looked the raw blob up through GetBlob, which touches
 // last_accessed_at under writeMu — so every anonymous request took the write lock
@@ -193,6 +244,70 @@ func TestPolicyCreateDefaultsConditionMode(t *testing.T) {
 		t.Fatalf("condition_mode = %q, want all", policy.ConditionMode)
 	}
 	f.expectError(f.do(http.MethodPost, "/api/v1/gateway/policies", map[string]any{"name": "bad mode", "condition_mode": "most"}), http.StatusBadRequest, "policy_invalid")
+}
+
+// A condition without a value matched all mail, so neither writing path may store one.
+func TestPolicyRefusesABlankCondition(t *testing.T) {
+	f := setupGateway(t)
+	blank := []map[string]any{{"field": "subject", "operator": "contains", "value": " "}}
+	f.expectError(f.do(http.MethodPost, "/api/v1/gateway/policies", map[string]any{"name": "blank", "conditions_json": blank}), http.StatusBadRequest, "policy_invalid")
+	f.expectError(f.do(http.MethodPost, "/api/v1/gateway/policies", map[string]any{"name": "not a list", "conditions_json": "subject"}), http.StatusBadRequest, "policy_invalid")
+
+	filled := []map[string]any{{"field": "subject", "operator": "contains", "value": "code"}, {"field": "has_attachments", "operator": "equals", "value": ""}}
+	created := f.do(http.MethodPost, "/api/v1/gateway/policies", map[string]any{"name": "filled", "conditions_json": filled})
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", created.Code, created.Body.String())
+	}
+	policy := decodeBody[policyResponseJSON](t, created)
+	request := jsonRequest(t, http.MethodPatch, fmt.Sprintf("/api/v1/gateway/policies/%d", policy.ID), map[string]any{"conditions_json": blank})
+	request.Header.Set("If-Match", strconv.Itoa(policy.Revision))
+	f.expectError(f.doRaw(request), http.StatusBadRequest, "policy_invalid")
+	stored, err := f.repo.GetMailPolicy(context.Background(), policy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stored.ConditionsJSON, "code") {
+		t.Fatalf("stored conditions = %s, want them unchanged", stored.ConditionsJSON)
+	}
+}
+
+// The body and the verification code went over the network in the clear with nobody told. What is stored already goes
+// on working, and can still be renamed.
+func TestPolicyRefusesAPlainHTTPWebhook(t *testing.T) {
+	f := setupGateway(t)
+	hook := func(address string) []map[string]any {
+		return []map[string]any{{"id": "a1", "type": "webhook", "config": map[string]any{"url": address, "body": "{{otp}}"}}}
+	}
+	create := func(address string) *httptest.ResponseRecorder {
+		return f.do(http.MethodPost, "/api/v1/gateway/policies", map[string]any{"name": "hook", "actions_json": hook(address)})
+	}
+	f.expectError(create("http://203.0.113.9/hook"), http.StatusBadRequest, "webhook_url_insecure")
+	f.expectError(create("HTTP://192.168.1.20/hook"), http.StatusBadRequest, "webhook_url_insecure")
+	if response := create("https://203.0.113.9/hook"); response.Code != http.StatusCreated {
+		t.Fatalf("https = %d: %s", response.Code, response.Body.String())
+	}
+
+	old := domain.MailPolicy{Name: "old", Enabled: true, ConditionMode: "all", ConditionsJSON: "[]", ActionsJSON: `[{"id":"a1","type":"webhook","config":{"url":"http://8.8.8.8/old"}}]`}
+	if err := f.repo.CreateMailPolicy(context.Background(), &old); err != nil {
+		t.Fatal(err)
+	}
+	patch := func(address string, revision int) *httptest.ResponseRecorder {
+		request := jsonRequest(t, http.MethodPatch, fmt.Sprintf("/api/v1/gateway/policies/%d", old.ID), map[string]any{"name": "renamed", "actions_json": hook(address)})
+		request.Header.Set("If-Match", strconv.Itoa(revision))
+		return f.doRaw(request)
+	}
+	kept := patch("http://8.8.8.8/old", old.Revision)
+	if kept.Code != http.StatusOK {
+		t.Fatalf("renaming a stored http policy = %d: %s", kept.Code, kept.Body.String())
+	}
+	f.expectError(patch("http://8.8.8.8/other", decodeBody[policyResponseJSON](t, kept).Revision), http.StatusBadRequest, "webhook_url_insecure")
+
+	// A deployment that allows local addresses may use http for them, and only for them.
+	f.server.cfg.PolicyAllowPrivateTargets = true
+	if response := create("http://192.168.1.20/hook"); response.Code != http.StatusCreated {
+		t.Fatalf("http to a local address = %d: %s", response.Code, response.Body.String())
+	}
+	f.expectError(create("http://8.8.8.8/hook"), http.StatusBadRequest, "webhook_url_insecure")
 }
 
 // TestPolicyPatchKeepsStopOnMatch covers a PATCH that does not mention
@@ -288,4 +403,43 @@ func TestInboundRateLimitIsTooManyRequests(t *testing.T) {
 		}
 	}
 	f.expectError(last, http.StatusTooManyRequests, "rate_limited")
+}
+
+// TestAttachmentDownloadsKeepAForeignName: the name went into the header as it stood, between quotes. Browsers read the
+// bytes of a Chinese name as Latin letters, and a quote in it ended the name there.
+func TestAttachmentDownloadsKeepAForeignName(t *testing.T) {
+	f := setupGateway(t)
+	const name = `年度 "报表".pdf`
+	raw, err := nexusmail.Compose(nexusmail.Outgoing{
+		From: mail.Address{Address: "sender@example.com"}, To: []mail.Address{{Address: f.mailbox.Address}},
+		Subject: "with attachment", BodyText: "see attached",
+		Attachments: []nexusmail.OutgoingAttachment{{Filename: name, ContentType: "application/pdf", Data: strings.NewReader("attachment bytes")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := f.server.gateway.InboundPipe.Accept(context.Background(), tempmail.InboundEnvelope{From: "sender@example.com", To: []string{f.mailbox.Address}, Ingress: "webhook"}, bytes.NewReader(raw))
+	if err != nil || len(results) != 1 {
+		t.Fatalf("deliver: %v %+v", err, results)
+	}
+	id := results[0].MessageID
+	token := f.share(t, "temp_message", id)
+	for place, response := range map[string]*httptest.ResponseRecorder{
+		"gateway":      f.do(http.MethodGet, fmt.Sprintf("/api/v1/gateway/messages/%d/attachments/0", id), nil),
+		"public share": f.plain(http.MethodGet, fmt.Sprintf("/api/v1/public/shares/%s/messages/%d/attachments/0", token, id)),
+	} {
+		if response.Code != http.StatusOK || response.Body.String() != "attachment bytes" {
+			t.Errorf("%s = %d %q", place, response.Code, response.Body.String())
+		}
+		header := response.Header().Get("Content-Disposition")
+		if kind, params, err := mime.ParseMediaType(header); err != nil || kind != "attachment" || params["filename"] != name {
+			t.Errorf("%s: Content-Disposition %q reads as %q (%v)", place, header, params["filename"], err)
+		}
+		for _, r := range header {
+			if r > '~' {
+				t.Errorf("%s: Content-Disposition carries raw bytes: %q", place, header)
+				break
+			}
+		}
+	}
 }

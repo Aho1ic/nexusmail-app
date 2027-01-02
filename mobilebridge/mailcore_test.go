@@ -26,6 +26,8 @@ import (
 	goimap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
+
+	"nexusmail/internal/mail"
 )
 
 // TestBridgeStaysFreeOfServerDependencies enforces the ADR-002 constraint that
@@ -255,6 +257,44 @@ func TestParseMIMEAndOTPParity(t *testing.T) {
 	}
 	if got := DetectOTPIn(parsed.Subject, parsed.Text, parsed.HTML); got != "482913" {
 		t.Fatalf("DetectOTPIn = %q, want 482913", got)
+	}
+}
+
+// TestTomorrowIsTheReadersTomorrow covers a Date header in UTC, as most machines write it: the day is the reader's.
+func TestTomorrowIsTheReadersTomorrow(t *testing.T) {
+	defer SetDeviceOffset(0)
+	const mail = "From: a@sf-express.com\r\nSubject: 已发货\r\nDate: Sun, 20 Dec 2026 18:30:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n运单号 SF1234567890123 预计明天送达"
+	for _, test := range []struct {
+		offset int
+		want   string
+	}{{0, "2026-12-21"}, {8 * 3600, "2026-12-22"}, {-8 * 3600, "2026-12-21"}} {
+		SetDeviceOffset(test.offset)
+		encoded, err := ParseMIMEJSON([]byte(mail))
+		if err != nil || !strings.Contains(encoded, test.want) {
+			t.Errorf("%d: %v, %s", test.offset, err, encoded)
+		}
+		if ways := DetectWaysIn("已发货", "a@sf-express.com", "运单号 SF1234567890123 预计明天送达", "", 1797791400000); !strings.Contains(ways, test.want) {
+			t.Errorf("%d: %s", test.offset, ways)
+		}
+	}
+}
+
+// TestSignInLinkIn covers the temporary mailboxes, whose mail comes in pieces: the button's link is found, and none is offered where there
+// are two, where it ends something, or where the sender pretends to be somebody else.
+func TestSignInLinkIn(t *testing.T) {
+	const button = `<p>Hi</p><a href="https://id.example.com/verify?t=1">Confirm email</a>`
+	cases := []struct{ name, from, subject, html, want string }{
+		{"a button", "Example <no-reply@example.com>", "Confirm your email", button, "https://id.example.com/verify?t=1"},
+		{"an address alone", "no-reply@example.com", "Confirm your email", button, "https://id.example.com/verify?t=1"},
+		{"a sender that is no address", "Example", "Confirm your email", button, "https://id.example.com/verify?t=1"},
+		{"two links", "no-reply@example.com", "Confirm your email", button + `<a href="https://id.example.com/other">Log in</a>`, ""},
+		{"deleting", "no-reply@example.com", "Confirm account deletion", `<a href="https://id.example.com/delete?t=1">Delete my account</a>`, ""},
+		{"pretending", "service@paypal.com <service@mail.example.net>", "Confirm your email", button, ""},
+	}
+	for _, c := range cases {
+		if got := SignInLinkIn(c.from, c.subject, "", c.html); got != c.want {
+			t.Errorf("%s: SignInLinkIn = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
@@ -1091,5 +1131,87 @@ func TestAnOversizedMessageIsRefusedBeforeItIsRead(t *testing.T) {
 	}
 	if _, err := session.FetchParseJSON("INBOX", uid); err != nil {
 		t.Fatalf("the session did not survive the refusal: %v", err)
+	}
+}
+
+// Mail without its closing boundary used to be refused whole, and the app blamed the connection for it.
+func TestAMessageWithoutItsClosingBoundaryOpens(t *testing.T) {
+	raw := []byte("From: a@example.invalid\r\nSubject: s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: text/html\r\n\r\n<p>the letter</p>\r\n" +
+		"--b\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=")
+	encoded, err := ParseMIMEJSON(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed ParsedMessage
+	if err := json.Unmarshal([]byte(encoded), &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(parsed.HTML, "the letter") || parsed.AttachmentNo != 1 || !strings.Contains(parsed.AttachmentsJSON, "a.pdf") {
+		t.Errorf("html %q, attachments %s", parsed.HTML, parsed.AttachmentsJSON)
+	}
+	_, err = ParseMIMEJSON([]byte("Content-Type: multipart/mixed; boundary=b\r\n\r\nnothing"))
+	var bridgeErr *BridgeError
+	if !errors.As(err, &bridgeErr) || bridgeErr.Code != CodeMalformed {
+		t.Errorf("a message with no part at all: %v", err)
+	}
+}
+
+func TestPasswordLinkIn(t *testing.T) {
+	const button = `<p>Hi</p><a href="https://id.example.com/reset?t=1">Reset password</a>`
+	if got := PasswordLinkIn("Example <no-reply@example.com>", "Reset your password", "", button); got != "https://id.example.com/reset?t=1" {
+		t.Errorf("%q", got)
+	}
+	if got := PasswordLinkIn("service@paypal.com <service@mail.example.net>", "Reset your password", "", button); got != "" {
+		t.Errorf("from somebody who pretends: %q", got)
+	}
+	encoded, err := ParseMIMEJSON([]byte("From: a@example.com\r\nSubject: Reset your password\r\nContent-Type: text/html\r\n\r\n" + button))
+	if err != nil || !strings.Contains(encoded, `"PasswordLink":"https://id.example.com/reset?t=1"`) || !strings.Contains(encoded, `"SignInLink":""`) {
+		t.Errorf("%v %s", err, encoded)
+	}
+}
+
+// What the sender alone gives away is known from the list, before the message is there.
+func TestSenderPhishingJSON(t *testing.T) {
+	for from, want := range map[string]string{
+		"PayPal <service@paypa1.com>":                       mail.PhishingNearBrandDomain,
+		"service@paypal.com <service@mail.example.net>":     mail.PhishingDisplayNameAddr,
+		"\"service@paypal.com\" <service@mail.example.net>": mail.PhishingDisplayNameAddr,
+	} {
+		if got := SenderPhishingJSON(from); !strings.Contains(got, want) || !strings.Contains(got, mail.PhishingLevelDanger) {
+			t.Errorf("%s: %q", from, got)
+		}
+	}
+	for _, from := range []string{"Ann <ann@example.com>", "ann@example.com", "", "PayPal <service@paypal.com>"} {
+		if got := SenderPhishingJSON(from); got != "" {
+			t.Errorf("%s: %q", from, got)
+		}
+	}
+}
+
+func TestTheListKnowsWhereAnAnswerGoes(t *testing.T) {
+	for header, want := range map[string]string{
+		"From: News <news@example.com>\r\nReply-To: Editors <Editors@Press.example>\r\n": "editors@press.example",
+		"From: News <news@example.com>\r\nReply-To: a@x.example, b@y.example\r\n":        "a@x.example,b@y.example",
+		"From: News <news@example.com>\r\nReply-To: News@Example.com\r\n":                "",
+		"From: News <news@example.com>\r\n":                                              "",
+	} {
+		var info MessageInfo
+		fillFromHeader(&info, []byte(header+"Subject: x\r\n\r\n"))
+		if got := strings.Join(info.ReplyTo, ","); got != want {
+			t.Errorf("%q: %q, want %q", header, got, want)
+		}
+	}
+}
+
+// A sender written against the rules is read as the list reads it, and is warned of: pretending is mostly written that way.
+func TestASenderAgainstTheRulesIsWarnedOf(t *testing.T) {
+	encoded, err := ParseMIMEJSON([]byte("From: service@paypal.com <service@mail.example.net>\r\nSubject: x\r\nContent-Type: text/plain\r\n\r\nx\r\n"))
+	var parsed ParsedMessage
+	if err == nil {
+		err = json.Unmarshal([]byte(encoded), &parsed)
+	}
+	if err != nil || !strings.Contains(parsed.From, "service@mail.example.net") || !strings.Contains(parsed.PhishingJSON, mail.PhishingDisplayNameAddr) {
+		t.Errorf("%v: from %q, warnings %q", err, parsed.From, parsed.PhishingJSON)
 	}
 }

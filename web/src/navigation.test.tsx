@@ -51,11 +51,13 @@ type Options = {
   accountsReply?: () => Response
   detail?: (id: number) => Response
   patch?: (id: number, body: unknown) => Response
+  batch?: (ids: number[], body: unknown) => Response
 }
 
 function stubAPI(options: Options = {}) {
   const recorder: Recorder = { feeds: [], writes: [], all: [] }
   let feedIndex = 0
+  const gone = new Set<number>()
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     const method = (init?.method ?? 'GET').toUpperCase()
@@ -67,7 +69,7 @@ function stubAPI(options: Options = {}) {
     // Folders are per account, so account 2 has none here: a stub that answered the
     // same list for every account could not tell a scoped view from an unscoped one.
     if (folders) return json({ items: mailboxes.filter(box => box.account_id === Number(folders[1])) })
-    const detail = url.match(/^\/api\/v1\/messages\/(\d+)$/)
+    const detail = url.match(/^\/api\/v1\/messages\/(\d+)(?:\?earlier=fold)?$/)
     if (detail && method === 'GET') {
       return options.detail?.(Number(detail[1])) ?? json({ message: message(Number(detail[1]), `主题 ${detail[1]}`), attachments: [] })
     }
@@ -75,12 +77,18 @@ function stubAPI(options: Options = {}) {
       const body = init?.body ? JSON.parse(String(init.body)) : {}
       return options.patch?.(Number(detail[1]), body) ?? json(message(Number(detail[1]), `主题 ${detail[1]}`, body))
     }
+    if (url === '/api/v1/messages/batch') {
+      const { ids, ...body } = JSON.parse(String(init!.body)) as { ids: number[] }
+      const reply = options.batch?.(ids, body)
+      if (reply) return reply
+      if (!('is_read' in body)) ids.forEach(id => gone.add(id))
+      return json({ done: ids, failed: [] })
+    }
     if (url.startsWith('/api/v1/messages?')) {
       const params = new URLSearchParams(url.slice(url.indexOf('?') + 1))
       recorder.feeds.push(params)
-      const reply = options.page?.(params, feedIndex)
-      feedIndex += 1
-      return json(reply ?? { items: [message(1, '第一封'), message(2, '第二封')], unread_total: 0 })
+      const reply = await options.page?.(params, feedIndex++)
+      return json(reply ?? { items: [message(1, '第一封'), message(2, '第二封')].filter(item => !gone.has(item.id)), unread_total: 0 })
     }
     const saved = { id: 9, account_id: 1, revision: 1, to: '[]', cc: '[]', bcc: '[]', subject: '', body_text: '', status: 'draft', remote_sync_state: 'dirty', updated_at: 0 }
     if (url === '/api/v1/drafts' && method === 'POST') return json(saved, 201)
@@ -90,6 +98,9 @@ function stubAPI(options: Options = {}) {
   }))
   return recorder
 }
+
+// Mail leaves the list at once and the server hears of it when the time to take it back is over, or when the page goes.
+async function endTheWait() { await act(async () => { window.dispatchEvent(new Event('pagehide')); await Promise.resolve() }) }
 
 const lastFeed = (recorder: Recorder) => recorder.feeds[recorder.feeds.length - 1]
 
@@ -424,7 +435,7 @@ describe('search', () => {
     await waitFor(() => expect(lastFeed(recorder).get('query')).toBe('发票'))
 
     // The clear button only exists while a term is present.
-    const clear = within(searchBox().parentElement as HTMLElement).getByRole('button')
+    const clear = screen.getByRole('button', { name: '清空搜索' })
     fireEvent.click(clear)
     await vi.advanceTimersByTimeAsync(300)
     await waitFor(() => expect(lastFeed(recorder).get('query')).toBeNull())
@@ -445,6 +456,8 @@ describe('search', () => {
     await vi.advanceTimersByTimeAsync(300)
     expect(await screen.findByText('这里空空如也')).toBeInTheDocument()
     expect(lastFeed(recorder).get('query')).toBe('没有这封')
+    // Not that the mail does not exist: older mail than was imported is not here to be found.
+    expect(screen.getByText(/不含连接邮箱时已超过 30 天的旧邮件/)).toBeInTheDocument()
   })
 })
 
@@ -530,6 +543,24 @@ describe('pagination', () => {
       expect(rows()).toEqual([21, 20, 18, 17, 16, 15, 14, 13])
     })
 
+    // The history of an account that is being fetched comes in between: neither on the first page nor below the last row.
+    it('reads the rows below the first page again once the refreshes pause', async () => {
+      const mail = { all: range(20, 1).filter(item => item.id !== 15) }
+      await paged(mail)
+      expect(rows()).toEqual([20, 19, 18, 17, 16, 14, 13, 12])
+      vi.useFakeTimers({ shouldAdvanceTime: true })
+      try {
+        mail.all = range(20, 1)
+        await refresh()
+        expect(rows()).not.toContain(15)
+        await act(async () => { await vi.advanceTimersByTimeAsync(5100) })
+        await waitFor(() => expect(rows()).toEqual([20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9]))
+        // It goes on where the last page that was read ends.
+        fireEvent.click(screen.getByRole('button', { name: '加载更多' }))
+        await waitFor(() => expect(rows()).toEqual([20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5]))
+      } finally { vi.useRealTimers() }
+    })
+
     it('starts over when they do not meet, and load more goes on from there', async () => {
       const mail = { all: range(20, 1) }
       const recorder = await paged(mail)
@@ -540,6 +571,96 @@ describe('pagination', () => {
       fireEvent.click(screen.getByRole('button', { name: '加载更多' }))
       await waitFor(() => expect(rows()).toEqual([26, 25, 24, 23, 22, 21, 20, 19]))
       expect(lastFeed(recorder).get('cursor')).toBe('23')
+    })
+  })
+
+  // Mail that arrived while the next page was on its way made that page void: the spinner stopped, the list was no
+  // longer than before, and on a busy mailbox it happened again on the next press.
+  describe('new mail while the next page is on its way', () => {
+    const range = (from: number, to: number) => Array.from({ length: from - to + 1 }, (_, index) => message(from - index, `第 ${from - index} 号`))
+    const rows = () => screen.getAllByRole('button', { name: /第 \d+ 号/ }).map(row => Number(/第 (\d+) 号/.exec(row.textContent ?? '')?.[1]))
+    // Four to a page; the page behind a cursor waits until it is released, and a refresh for what it is given.
+    async function held(mail: { all: ReturnType<typeof message>[]; refresh?: Promise<void> }) {
+      let release = () => {}
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const recorder = stubAPI({
+        page: async (params, index) => {
+          const before = Number(params.get('cursor') ?? Infinity)
+          const rest = mail.all.filter(item => item.id < before)
+          if (params.get('cursor')) await gate
+          else if (index > 0) await mail.refresh
+          const items = rest.slice(0, 4)
+          return { items, next_cursor: rest.length > 4 ? String(items.at(-1)!.id) : undefined, unread_total: 0 }
+        },
+      })
+      render(<App />)
+      fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+      await waitFor(() => expect(lastFeed(recorder).get('cursor')).toBe('17'))
+      return { recorder, release: async () => { await act(async () => { release(); await gate }) } }
+    }
+    async function arrive() {
+      await act(async () => { FakeSocket.instances[0].onmessage?.({ data: JSON.stringify({ type: 'NEW_EMAIL', sequence: 1, occurred_at: 0, data: {} }) }) })
+    }
+
+    it('adds the page below the refreshed list', async () => {
+      const mail = { all: range(20, 1) }
+      const { release, recorder } = await held(mail)
+      mail.all = range(21, 1)
+      await arrive()
+      await waitFor(() => expect(rows()[0]).toBe(21))
+      // Still on its way, and says so.
+      expect(screen.getByRole('button', { name: '加载中…' })).toBeDisabled()
+      await release()
+      await waitFor(() => expect(rows()).toEqual([21, 20, 19, 18, 17, 16, 15, 14, 13]))
+      fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+      await waitFor(() => expect(rows()).toHaveLength(13))
+      expect(lastFeed(recorder).get('cursor')).toBe('13')
+    })
+
+    // On a busy page both answers are there before React draws again. The refresh put its rows on the list last drawn,
+    // without the page, while the cursor had moved past it: a page of mail was missing until the view was opened again.
+    it('keeps the page when the refresh is answered before it was drawn', async () => {
+      let answerRefresh = () => {}
+      const mail = { all: range(20, 1), refresh: new Promise<void>(resolve => { answerRefresh = resolve }) }
+      const { release, recorder } = await held(mail)
+      mail.all = range(21, 1)
+      await arrive()
+      await waitFor(() => expect(lastFeed(recorder).get('cursor')).toBeNull())
+      await act(async () => {
+        await release()
+        await new Promise(resolve => setTimeout(resolve))
+        // The outer act draws nothing until it ends.
+        expect(rows()).toEqual([20, 19, 18, 17])
+        answerRefresh()
+        await new Promise(resolve => setTimeout(resolve))
+      })
+      expect(rows()).toEqual([21, 20, 19, 18, 17, 16, 15, 14, 13])
+      fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+      await waitFor(() => expect(rows()).toHaveLength(13))
+      expect(rows()).toEqual([21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9])
+      expect(lastFeed(recorder).get('cursor')).toBe('13')
+    })
+
+    it('drops the page when the refreshed list no longer meets it', async () => {
+      const mail = { all: range(20, 1) }
+      const { release, recorder } = await held(mail)
+      mail.all = range(30, 1)
+      await arrive()
+      await waitFor(() => expect(rows()).toEqual([30, 29, 28, 27]))
+      await release()
+      expect(rows()).toEqual([30, 29, 28, 27])
+      fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+      await waitFor(() => expect(rows()).toEqual([30, 29, 28, 27, 26, 25, 24, 23]))
+      expect(lastFeed(recorder).get('cursor')).toBe('27')
+    })
+
+    it('drops the page when another view was opened meanwhile', async () => {
+      const { release } = await held({ all: range(20, 1) })
+      fireEvent.click(screen.getByRole('button', { name: '收藏夹' }))
+      await waitFor(() => expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('收藏夹'))
+      await screen.findByRole('button', { name: '加载更多' })
+      await release()
+      expect(rows()).toEqual([20, 19, 18, 17])
     })
   })
 
@@ -599,18 +720,22 @@ describe('message actions', () => {
     const recorder = await openFirst()
     fireEvent.click(screen.getByRole('button', { name: '归档 (e)' }))
 
-    await waitFor(() => expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument())
-    expect(recorder.writes.at(-1)).toMatchObject({ method: 'PATCH', url: '/api/v1/messages/1', body: { archive: true } })
+    expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument()
+    expect(recorder.writes.some(write => write.url === '/api/v1/messages/batch')).toBe(false)
+    await endTheWait()
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ method: 'POST', url: '/api/v1/messages/batch', body: { ids: [1], archive: true } }))
     // The pane cannot keep showing mail that is no longer in the view.
     expect(screen.getByText('收件箱已就绪')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /第二封/ })).toBeInTheDocument()
   })
 
-  it('surfaces a rejected action and keeps the message on screen', async () => {
-    await openFirst({ patch: () => json({ error: { code: 'internal', message: '归档失败' } }, 500) })
+  it('says that an action was rejected and puts the message back', async () => {
+    await openFirst({ batch: () => json({ done: [], failed: [{ id: 1, code: 'provider_unavailable' }] }) })
     fireEvent.click(screen.getByRole('button', { name: '归档 (e)' }))
+    expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument()
+    await endTheWait()
 
-    expect(await screen.findByText('归档失败')).toBeInTheDocument()
+    expect(await screen.findByText('1 封没能归档，已放回列表：邮箱暂时连不上')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /第一封/ })).toBeInTheDocument()
   })
 
@@ -881,9 +1006,10 @@ describe('mail actions brought over from the Mac app', () => {
   it('moves the open message to the trash and takes it off the list', async () => {
     const recorder = await openFirst()
     fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: '移到废纸篓' }))
-    await waitFor(() => expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument())
-    expect(recorder.writes.at(-1)).toMatchObject({ method: 'PATCH', url: '/api/v1/messages/1', body: { trash: true } })
-    expect(await screen.findByRole('status')).toHaveTextContent('已移到废纸篓')
+    expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent('已移到废纸篓')
+    await endTheWait()
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ url: '/api/v1/messages/batch', body: { ids: [1], trash: true } }))
   })
 
   it('marks a read message unread from the reading pane', async () => {
@@ -897,9 +1023,10 @@ describe('mail actions brought over from the Mac app', () => {
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
     fireEvent.click(screen.getByRole('menuitem', { name: '移动到…' }))
     fireEvent.click(await screen.findByRole('menuitem', { name: '已发送' }))
-    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ url: '/api/v1/messages/1', body: { mailbox_id: 12 } }))
     expect(await screen.findByRole('status')).toHaveTextContent('已移到「已发送」')
     expect(screen.queryByRole('button', { name: /第一封/ })).not.toBeInTheDocument()
+    await endTheWait()
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ url: '/api/v1/messages/batch', body: { ids: [1], mailbox_id: 12 } }))
   })
 
   it('acts on a row from its hover actions without opening it', async () => {
@@ -990,7 +1117,9 @@ describe('mail actions brought over from the Mac app', () => {
     fireEvent.keyDown(window, { key: 'u' })
     await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ body: { is_read: false } }))
     fireEvent.keyDown(window, { key: '#' })
-    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ body: { trash: true } }))
+    expect(screen.getByRole('status')).toHaveTextContent('已移到废纸篓')
+    await endTheWait()
+    await waitFor(() => expect(recorder.writes.at(-1)).toMatchObject({ body: { ids: [1], trash: true } }))
   })
 
   it('shows a mailbox tag on rows of the tagged account', async () => {

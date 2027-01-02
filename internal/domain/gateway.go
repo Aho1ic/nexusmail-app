@@ -64,6 +64,9 @@ type TempMessage struct {
 	LoopDetected    bool    `json:"loop_detected"`
 	ReceivedAt      int64   `json:"received_at"`
 	CreatedAt       int64   `json:"created_at"`
+	// SignInLink and PasswordLink are found when one message is read, and never stored.
+	SignInLink   string `json:"sign_in_link,omitempty" gorm:"-"`
+	PasswordLink string `json:"password_link,omitempty" gorm:"-"`
 }
 
 func (TempMessage) TableName() string { return "temp_messages" }
@@ -118,6 +121,21 @@ type GatewayLog struct {
 }
 
 func (GatewayLog) TableName() string { return "temp_system_logs" }
+
+// PolicyRetry is one action of a policy that is to be tried again for one message.
+type PolicyRetry struct {
+	ID        int64
+	MessageID int64
+	PolicyID  int64
+	ActionID  string
+	// Target is the chat of a Telegram action, "" for the others.
+	Target string
+	// Attempts is how many tries were made.
+	Attempts  int
+	NextAt    int64
+	StartedAt int64
+	CreatedAt int64
+}
 
 // GatewayDeployment distinguishes the official multi-tenant gateway, a self-hosted
 // node and the current embedded single-user instance. The deployment decides which

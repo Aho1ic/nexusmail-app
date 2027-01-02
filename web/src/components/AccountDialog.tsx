@@ -4,9 +4,10 @@ import { APIError, api } from '../lib/api'
 import { onOAuthResult } from '../lib/oauthbridge'
 import { Dialog } from './shared'
 import { messageOf } from '../lib/format'
+import { connectErrorText, oauthFailureText, wrongAccountText } from '../lib/accountErrors'
 import { OAuthClientForm } from './OAuthClientForm'
 import { ProviderIcon, providerOptions, type ProviderOption } from './providers'
-import type { OAuthClientStatus } from '../types'
+import type { Account, OAuthClientStatus } from '../types'
 
 // Connecting a mailbox is two decisions, and they used to share one screen: a row
 // of four chips over a form whose fields changed under the user depending on which
@@ -28,10 +29,14 @@ import type { OAuthClientStatus } from '../types'
 // working OAuth action. Only an explicit `configured: false` swaps in the form;
 // a present configuration does not establish provider approval or a live login.
 
+//
+// Given an account, the dialog signs in to it again instead of adding one: the provider and the address are settled,
+// so it opens on step two with only what that takes, and the account keeps its mail and drafts.
+
 type Phase = 'idle' | 'waiting'
 
-export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
-  const [selected, setSelected] = useState<ProviderOption | null>(null)
+export function AccountDialog({ account, onClose, onCreated }: { account?: Account; onClose: () => void; onCreated: () => void }) {
+  const [selected, setSelected] = useState<ProviderOption | null>(() => providerOptions.find(option => option.backend === account?.provider) ?? null)
   const [email, setEmail] = useState('')
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
@@ -60,7 +65,9 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
       popup.current?.close()
       if (result.status === 'success') { settle(); onCreated(); return }
       settle()
-      setError(result.reason ? `授权未完成：${result.reason}` : '授权未完成，请重试。')
+      setError(result.reason === 'wrong_account'
+        ? wrongAccountText(result.signedInAs ?? '', account?.email)
+        : result.reason ? oauthFailureText(result.reason, selected?.backend) ?? `授权未完成：${result.reason}` : '授权未完成，请重试。')
     })
     const poll = window.setInterval(() => {
       if (!popup.current || !popup.current.closed) return
@@ -68,7 +75,7 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
       setError('授权窗口已关闭，请重试。')
     }, 500)
     return () => { stop(); window.clearInterval(poll) }
-  }, [phase, onCreated, settle])
+  }, [phase, onCreated, settle, account?.email, selected?.backend])
 
   useEffect(() => () => popup.current?.close(), [])
 
@@ -91,10 +98,11 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
   // mount — so the answer to the request itself is what re-reads the status and
   // swaps the form in, rather than leaving the user reading the English message the
   // original report was made of.
+  const credential = selected?.auth === 'password' ? selected.credential : undefined
   const reportError = useCallback((err: unknown) => {
-    setError(messageOf(err))
+    setError(connectErrorText(err, { credential, email: account?.email }))
     if (err instanceof APIError && err.code === 'oauth_not_configured') void readClients()
-  }, [readClients])
+  }, [readClients, credential, account?.email])
 
   function choose(option: ProviderOption) {
     setSelected(option)
@@ -124,9 +132,11 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
     // navigated once the authorization URL arrives.
     if (selected.auth === 'oauth2') popup.current = window.open('', 'nexusmail-oauth', 'width=520,height=680')
     try {
-      const result = await api.addAccount(selected.auth === 'oauth2'
-        ? { provider: selected.backend, display_name: name, auth: { type: 'oauth2' } }
-        : { provider: selected.backend, email, display_name: name, username: email, auth: { type: 'password', password } })
+      const result = account
+        ? await api.renewAccount(account.id, selected.auth === 'oauth2' ? undefined : password)
+        : await api.addAccount(selected.auth === 'oauth2'
+          ? { provider: selected.backend, display_name: name, auth: { type: 'oauth2' } }
+          : { provider: selected.backend, email, display_name: name, username: email, auth: { type: 'password', password } })
       if ('authorization_url' in result) {
         // A blocked popup falls back to the full-page navigation this flow used to
         // do unconditionally: the handshake still completes, it just costs the
@@ -175,32 +185,37 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
   const client = oauth ? clients[selected.backend] : undefined
   // Explicitly unconfigured. Unknown is not this.
   const unconfigured = client?.configured === false
-  return <Dialog label="连接邮箱" onClose={onClose} className={panel}>
+  return <Dialog label={account ? '重新登录' : '连接邮箱'} onClose={onClose} className={panel}>
     <form onSubmit={submit} className="p-7">
       <div className="flex items-center gap-2">
-        <button type="button" aria-label="返回" onClick={back} className="icon-button shrink-0"><ChevronLeft size={19} /></button>
-        <Header onClose={onClose} title={`连接 ${selected.label}`} />
+        {!account && <button type="button" aria-label="返回" onClick={back} className="icon-button shrink-0"><ChevronLeft size={19} /></button>}
+        <Header onClose={onClose} title={account ? '重新登录' : `连接 ${selected.label}`} />
       </div>
-      {/* Equal columns while they fit, a horizontal scroller once they do not: the
-          full row at a legible size does not survive a 320px viewport, and wrapping
-          to a second row costs the vertical space this row exists to save. */}
-      <div className="no-scrollbar mt-6 flex gap-2 overflow-x-auto pb-1">
-        {providerOptions.map(option => <button
-          type="button"
-          key={option.id}
-          onClick={() => choose(option)}
-          aria-pressed={option.id === selected.id}
-          className={`flex min-w-[76px] flex-1 shrink-0 flex-col items-center gap-1.5 rounded-2xl border px-2 py-2.5 text-[11px] font-semibold transition ${option.id === selected.id ? 'border-pine bg-sage text-pine shadow-lift-2' : 'border-black/5 text-black/45 hover:border-black/10 hover:text-black/65'}`}
-        >
-          <ProviderIcon id={option.id} />
-          {option.label}
-        </button>)}
-      </div>
-      <label htmlFor="account-name" className="field-label">显示名称</label>
-      <input id="account-name" className="input" value={name} onChange={e => setName(e.target.value)} placeholder="工作邮箱" />
+      {account && <p className="mt-5 flex items-center gap-2.5 text-sm text-black/55"><ProviderIcon id={selected.id} /><span className="min-w-0 break-words"><span className="font-semibold text-ink">{account.email}</span> 的邮件、文件夹和草稿都会保留。</span></p>}
+      {!account && <>
+        {/* Equal columns while they fit, a horizontal scroller once they do not: the
+            full row at a legible size does not survive a 320px viewport, and wrapping
+            to a second row costs the vertical space this row exists to save. */}
+        <div className="no-scrollbar mt-6 flex gap-2 overflow-x-auto pb-1">
+          {providerOptions.map(option => <button
+            type="button"
+            key={option.id}
+            onClick={() => choose(option)}
+            aria-pressed={option.id === selected.id}
+            className={`flex min-w-[76px] flex-1 shrink-0 flex-col items-center gap-1.5 rounded-2xl border px-2 py-2.5 text-[11px] font-semibold transition ${option.id === selected.id ? 'border-pine bg-sage text-pine shadow-lift-2' : 'border-black/5 text-black/45 hover:border-black/10 hover:text-black/65'}`}
+          >
+            <ProviderIcon id={option.id} />
+            {option.label}
+          </button>)}
+        </div>
+        <label htmlFor="account-name" className="field-label">显示名称</label>
+        <input id="account-name" className="input" value={name} onChange={e => setName(e.target.value)} placeholder="工作邮箱" />
+      </>}
       {!oauth && <>
-        <label htmlFor="account-email" className="field-label">邮箱地址</label>
-        <input id="account-email" className="input" type="email" required value={email} onChange={e => setEmail(e.target.value)} />
+        {!account && <>
+          <label htmlFor="account-email" className="field-label">邮箱地址</label>
+          <input id="account-email" className="input" type="email" required value={email} onChange={e => setEmail(e.target.value)} />
+        </>}
         <label htmlFor="account-password" className="field-label">{selected.credential}</label>
         <input id="account-password" className="input" type="password" required value={password} onChange={e => setPassword(e.target.value)} />
         {/* The space before the interpolation is deliberate: the credential name can
@@ -220,7 +235,7 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
           </>}
         </div>
       </>}
-      {oauth && !unconfigured && <div className="mt-6 rounded-card bg-sage/50 p-4 text-sm leading-6 text-pine">将打开 {selected.label} 的授权窗口，登录后自动完成连接，无需邮箱授权码。若浏览器打不开授权窗口，可用下方的「手动输入 OAuth 授权码」。</div>}
+      {oauth && !unconfigured && <div className="mt-6 rounded-card bg-sage/50 p-4 text-sm leading-6 text-pine">将打开 {selected.label} 的授权窗口，{account ? `请用 ${account.email} 登录，完成后自动恢复收信。` : '登录后自动完成连接，无需邮箱授权码。'}若浏览器打不开授权窗口，可用下方的「手动输入 OAuth 授权码」。</div>}
       {oauth && unconfigured && client && <div className="mt-6 rounded-card bg-amber-50 p-4 text-amber-900">
         <p className="text-sm font-semibold">还不能授权：缺少 {selected.label} 的 OAuth Client</p>
         <p className="mt-1.5 text-xs leading-5">先在 {selected.label} 服务商后台创建 OAuth 客户端，把 Client ID 与 Client Secret 填在下面保存；也可以写入 docker 部署目录 .env 的对应变量后重启网关。保存后即可开始授权。</p>
@@ -229,7 +244,7 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
       {error && <p className="mt-3 text-sm text-red-600" role="alert">{error}</p>}
       {(!oauth || !unconfigured) && <button disabled={busy} className="button-primary mt-7 w-full">
         {busy && <LoaderCircle className="animate-spin" size={17} />}
-        {phase === 'waiting' ? '等待授权完成…' : oauth ? '使用网页授权' : '继续'}
+        {phase === 'waiting' ? '等待授权完成…' : oauth ? '使用网页授权' : account ? '重新登录' : '继续'}
       </button>}
       {/* Manual handoff preserves remote/blocked-popup compatibility, but cannot
           bypass a provider-rejected redirect. Key by chip so a provider switch
@@ -239,7 +254,7 @@ export function AccountDialog({ onClose, onCreated }: { onClose: () => void; onC
           className="flex w-full items-center gap-1.5 text-xs font-semibold text-pine">
           <ChevronDown size={14} className={`transition ${manual ? '' : '-rotate-90'}`} />手动输入 OAuth 授权码
         </button>
-        {manual && <ManualCode key={selected.id} provider={selected.backend} label={selected.label} displayName={name} onCreated={onCreated} onNotConfigured={readClients} />}
+        {manual && <ManualCode key={selected.id} provider={selected.backend} label={selected.label} displayName={name} account={account} onCreated={onCreated} onNotConfigured={readClients} />}
       </div>}
     </form>
   </Dialog>
@@ -268,7 +283,7 @@ function Header({ title, onClose }: { title: string; onClose: () => void }) {
 // The whole callback URL is accepted, not just the code: the value the user can
 // actually reach is the address bar of the tab the provider landed on, and picking
 // `code=` out of it by hand is where this goes wrong. The server parses it.
-function ManualCode({ provider, label, displayName, onCreated, onNotConfigured }: { provider: string; label: string; displayName: string; onCreated: () => void; onNotConfigured: () => void }) {
+function ManualCode({ provider, label, displayName, account, onCreated, onNotConfigured }: { provider: string; label: string; displayName: string; account?: Account; onCreated: () => void; onNotConfigured: () => void }) {
   const [link, setLink] = useState<{ url: string; state: string } | null>(null)
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState<'link' | 'submit' | null>(null)
@@ -278,7 +293,7 @@ function ManualCode({ provider, label, displayName, onCreated, onNotConfigured }
     setBusy('link')
     setError('')
     try {
-      const result = await api.startOAuth(provider, displayName)
+      const result = await api.startOAuth(provider, displayName, account?.id)
       setLink({ url: result.authorization_url, state: result.state })
       setCode('')
     } catch (err) {
@@ -304,7 +319,7 @@ function ManualCode({ provider, label, displayName, onCreated, onNotConfigured }
         return
       }
       setLink(null)
-      setError(`${messageOf(err)}（授权链接已失效，请重新获取链接后再试）`)
+      setError(`${connectErrorText(err, { email: account?.email, provider })}（授权链接已失效，请重新获取链接后再试）`)
     } finally { setBusy(null) }
   }
 

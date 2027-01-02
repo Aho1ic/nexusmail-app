@@ -1,14 +1,12 @@
 package mobilebridge
 
 import (
-	"context"
 	"math"
 	"strings"
 
 	"nexusmail/internal/provider"
 
 	goimap "github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 )
 
 // SetFlagged sets or clears \Flagged (the star) on the given UIDs after checking the mailbox incarnation. As with
@@ -87,10 +85,6 @@ func (s *Session) MoveMessages(mailbox string, uidValidity int64, uidsJSON strin
 	if err := s.selectActionMailbox(ctx, mailbox, uidValidity); err != nil {
 		return err
 	}
-	canMove := s.client.Caps().Has(goimap.CapMove)
-	if !canMove && !s.client.Caps().Has(goimap.CapUIDPlus) {
-		return newError(CodeProtocol, "server does not support safe UID MOVE")
-	}
 	listed, err := s.client.List("", "*", listAllOptions(s.client)).Collect()
 	if err != nil {
 		return classify(err, ctx)
@@ -102,7 +96,7 @@ func (s *Session) MoveMessages(mailbox string, uidValidity int64, uidsJSON strin
 	if err := s.requireActionUIDs(ctx, set, len(uids)); err != nil {
 		return err
 	}
-	return s.moveActionUID(ctx, set, destination, canMove)
+	return s.moveActionUID(ctx, set, destination, listed)
 }
 
 func listsSelectable(listed []*goimap.ListData, name string) bool {
@@ -138,10 +132,6 @@ func (s *Session) moveToRoleMailbox(mailbox string, uidValidity int64, uids []go
 	if err := s.selectActionMailbox(ctx, mailbox, uidValidity); err != nil {
 		return err
 	}
-	canMove := s.client.Caps().Has(goimap.CapMove)
-	if !canMove && !s.client.Caps().Has(goimap.CapUIDPlus) {
-		return newError(CodeProtocol, "server does not support safe UID MOVE")
-	}
 	listed, err := s.client.List("", "*", listAllOptions(s.client)).Collect()
 	if err != nil {
 		return classify(err, ctx)
@@ -157,43 +147,7 @@ func (s *Session) moveToRoleMailbox(mailbox string, uidValidity int64, uids []go
 	if err := s.requireActionUIDs(ctx, set, len(uids)); err != nil {
 		return err
 	}
-	return s.moveActionUID(ctx, set, destination, canMove)
-}
-
-// moveActionUID moves the UIDs with MOVE, or with COPY then STORE \Deleted then UID EXPUNGE when the server has UIDPLUS
-// but no MOVE. Each step is awaited before the next: the library's own fallback pipelines them, so a failed COPY could
-// still delete the source.
-func (s *Session) moveActionUID(ctx context.Context, set goimap.UIDSet, destination string, canMove bool) error {
-	return moveUIDs(ctx, s.client, set, destination, canMove)
-}
-
-// moveUIDs is moveActionUID on any client with the source mailbox selected.
-func moveUIDs(ctx context.Context, client *imapclient.Client, set goimap.UIDSet, destination string, canMove bool) error {
-	if canMove {
-		if _, err := client.Move(set, destination).Wait(); err != nil {
-			return classify(err, ctx)
-		}
-	} else {
-		if _, err := client.Copy(set, destination).Wait(); err != nil {
-			return classify(err, ctx)
-		}
-		if ctx.Err() != nil {
-			return classify(ctx.Err(), ctx)
-		}
-		if err := client.Store(set, &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Close(); err != nil {
-			return classify(err, ctx)
-		}
-		if ctx.Err() != nil {
-			return classify(ctx.Err(), ctx)
-		}
-		if err := client.UIDExpunge(set).Close(); err != nil {
-			return classify(err, ctx)
-		}
-	}
-	if ctx.Err() != nil {
-		return classify(ctx.Err(), ctx)
-	}
-	return nil
+	return s.moveActionUID(ctx, set, destination, listed)
 }
 
 // roleMailbox finds the selectable mailbox the server marks with the special-use attribute, else one the provider

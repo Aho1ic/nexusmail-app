@@ -143,9 +143,12 @@ public final class PersonalPushAnnouncements: Sendable {
     public static let passedLimit = 500
 
     private let service: String
+    /// Tests count the readings: each keeps the main thread for about a millisecond.
+    private let onRead: (@Sendable () -> Void)?
 
-    public init(service: String = "com.nexusmail.personal-mail.push-announced.v1") {
+    public init(service: String = "com.nexusmail.personal-mail.push-announced.v1", onRead: (@Sendable () -> Void)? = nil) {
         self.service = service
+        self.onRead = onRead
     }
 
     private var query: [String: Any] {
@@ -159,6 +162,7 @@ public final class PersonalPushAnnouncements: Sendable {
     }
 
     public func marks() -> [String: Mark] {
+        onRead?()
         var lookup = query
         lookup[kSecReturnData as String] = true
         lookup[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -173,10 +177,13 @@ public final class PersonalPushAnnouncements: Sendable {
     }
 
     /// Notes that the app has dealt with the account's inbox up to the newest of `headers`. Not for a POP3 mailbox: the
-    /// extension does not know its messages by the app's UIDs.
-    public func recordHandled(accountID: String, uidValidity: UInt32, headers: [MessageHeaderDTO]) {
-        let headers = headers.sorted { $0.uid < $1.uid }
-        guard let newest = headers.last?.uid else { return }
+    /// extension does not know its messages by the app's UIDs. Mail in `open` it has not dealt with, and a push may still ring for it:
+    /// the position stays below that mail, and what stands above is known by its digest.
+    public func recordHandled(accountID: String, uidValidity: UInt32, headers: [MessageHeaderDTO], open: Set<UInt32> = []) {
+        let headers = headers.filter { !open.contains($0.uid) }.sorted { $0.uid < $1.uid }
+        guard !headers.isEmpty else { return }
+        let end = open.min() ?? .max
+        let newest = headers.last { $0.uid < end }?.uid ?? 0
         let passed = headers.compactMap(Self.idDigest(of:))
         change(accountID) { Self.handling(newest, uidValidity: uidValidity, passed: passed, by: $0) }
     }

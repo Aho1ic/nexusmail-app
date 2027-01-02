@@ -203,6 +203,21 @@ const setupStallWindow = 30 * time.Second
 // reconnecting is always better than waiting.
 const commandStallWindow = 90 * time.Second
 
+// sentLookWindow bounds the look for a copy the provider filed itself, before ours goes to Sent. The send worker allows
+// thirty seconds for all it does after a delivery, and a new connection and the copy have to fit in what the look leaves.
+const sentLookWindow = 10 * time.Second
+
+// sentLookHits is how many of the messages a search for one Message-ID names are read, the newest first. There is one
+// where the search works, and all of Sent where the server passes over what it does not know.
+const sentLookHits = 10
+
+func (s *Supervisor) sentLookOrDefault() time.Duration {
+	if s.sentLook > 0 {
+		return s.sentLook
+	}
+	return sentLookWindow
+}
+
 // idleStallWindow bounds silence on the IDLE connection, which is legitimately
 // quiet between arrivals. It only has to outlast the refresh cycle; a dead IDLE
 // connection costs nothing beyond falling back to the 5s probe.

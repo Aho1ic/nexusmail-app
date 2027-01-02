@@ -3,6 +3,7 @@ package imap
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"log/slog"
 	"mime"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"time"
 
 	"nexusmail/internal/domain"
+	"nexusmail/internal/mailcore/mailtls"
+	"nexusmail/internal/ports"
 	providerauth "nexusmail/internal/provider/auth"
 	"nexusmail/internal/version"
 
@@ -62,13 +65,30 @@ func (c *stallGuard) Write(payload []byte) (int, error) {
 	return c.Conn.Write(payload)
 }
 
+// CheckLogin signs in once with the credential the account carries and hangs up, so a new authorization code can be
+// refused before it replaces the stored one. ErrCredentialRejected means the provider answered and said no; anything
+// else says nothing about the credential.
+func (s *Supervisor) CheckLogin(ctx context.Context, account domain.Account) error {
+	client, err := s.connect(ctx, account, nil, setupStallWindow)
+	if err == nil {
+		_ = client.Close()
+		return nil
+	}
+	// QQ's one message for every refusal counts as a refusal here, and so does a plain NO: the person is at the form,
+	// and is told both what to check and that trying again at once does not help.
+	if isAuthFailure(err) || isAmbiguousLoginRejection(err) || isCommandRefused(err) {
+		return fmt.Errorf("%w: %w", providerauth.ErrCredentialRejected, err)
+	}
+	return ports.Unavailablef("could not sign in to the mail server: %w", err)
+}
+
 func (s *Supervisor) connect(ctx context.Context, account domain.Account, handler *imapclient.UnilateralDataHandler, stall time.Duration) (*imapclient.Client, error) {
 	credential, err := s.accounts.Credential(account)
 	if err != nil {
 		return nil, err
 	}
 	options := &imapclient.Options{
-		TLSConfig: &tls.Config{ServerName: account.IMAPHost, MinVersion: tls.VersionTLS12},
+		TLSConfig: mailtls.ClientConfig(account.IMAPHost, nil),
 		Dialer:    &net.Dialer{Timeout: 20 * time.Second}, UnilateralDataHandler: handler,
 		WordDecoder: &mime.WordDecoder{CharsetReader: messagecharset.Reader},
 	}

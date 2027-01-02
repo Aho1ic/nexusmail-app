@@ -128,6 +128,11 @@ paths:
   /auth/refresh:
     post:
       summary: Rotate refresh token to obtain a new token pair
+      description: >-
+        Each refresh token is used once. One that comes back within 24 hours, while no token issued from it has been
+        used, is taken for a client that never received the answer and is given another token pair. Of the tokens issued
+        from it only the first one used stays valid. Any other token of the session that comes back is a replay: the
+        session is revoked, 401 token_reuse_detected.
       security: []
       requestBody:
         required: true

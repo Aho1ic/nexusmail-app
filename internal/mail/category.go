@@ -46,7 +46,8 @@ var shippingDomains = []string{
 
 // headerCategory decides a message's category from its header fields and sender address, in this order:
 //
-//  1. notification: a developer platform's or tracker's headers, a notifier sender, or a carrier's domain;
+//  1. notification: a read receipt or a bounce (headerReport), which Google sends as bulk mail; a developer platform's or
+//     tracker's headers, a notifier sender, or a carrier's domain;
 //  2. subscription: a mailing list (List-Id, List-Unsubscribe, List-Post, Precedence bulk/list/junk), a marketing
 //     platform's campaign header, or a "newsletter" sender;
 //  3. notification: a noreply sender, or Auto-Submitted other than "no" (RFC 3834);
@@ -55,7 +56,7 @@ var shippingDomains = []string{
 // The display name is never looked at: anyone can write anything there.
 func headerCategory(fields textproto.Header, from string) string {
 	local, domain := splitAddress(from)
-	if hasHeaderPrefix(fields, notifierHeaderPrefixes) || containsAny(local, notifierWords) ||
+	if headerReport(fields) != "" || hasHeaderPrefix(fields, notifierHeaderPrefixes) || containsAny(local, notifierWords) ||
 		domainHasLabel(domain, notifierWords) || underAny(domain, shippingDomains) {
 		return CategoryNotification
 	}
@@ -109,11 +110,18 @@ func containsAny(value string, words []string) bool {
 // ("notifications.example.com", "alerts.bank.example"). The registrable part itself is the sender's name, which
 // may contain any word.
 func domainHasLabel(domain string, words []string) bool {
+	// The name is the last label but one, or with a public suffix of two (com.cn) the one before that.
+	own := 2
+	if ascii, _ := domainForms(domain); ascii != "" {
+		if registrable := registrableDomain(ascii); registrable != "" {
+			own = strings.Count(registrable, ".") + 1
+		}
+	}
 	labels := strings.Split(domain, ".")
-	if len(labels) < 3 {
+	if len(labels) <= own {
 		return false
 	}
-	for _, label := range labels[:len(labels)-2] {
+	for _, label := range labels[:len(labels)-own] {
 		for _, word := range words {
 			if strings.HasPrefix(label, word) {
 				return true

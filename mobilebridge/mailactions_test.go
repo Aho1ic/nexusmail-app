@@ -184,10 +184,14 @@ func TestArchiveUsesSpecialUseAndMovesOnlyRequestedUID(t *testing.T) {
 	}
 }
 
-func TestArchiveWithoutMoveNeverFallsBackToWholeMailboxExpunge(t *testing.T) {
+func TestArchiveWithoutMoveNeverErasesMailMarkedByAnotherClient(t *testing.T) {
 	session := actionSession(t, false)
-	if err := session.ArchiveMessage("INBOX", actionValidity(t, session), 1, nil); err == nil {
-		t.Fatal("unsupported safe MOVE succeeded")
+	validity := actionValidity(t, session)
+	if err := session.client.Store(goimap.UIDSetNum(2), &goimap.StoreFlags{Op: goimap.StoreFlagsAdd, Silent: true, Flags: []goimap.Flag{goimap.FlagDeleted}}, nil).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.ArchiveMessage("INBOX", validity, 1, nil); err == nil {
+		t.Fatal("an archive that would erase another client's mail succeeded")
 	}
 	data, err := session.FetchHeadersJSON("INBOX", "[1,2]")
 	if err != nil {

@@ -69,7 +69,7 @@ describe('verification code notifications', () => {
       const url = String(input)
       if (url === '/api/v1/accounts') return json({ items: [account] })
       if (url.includes('/mailboxes')) return json({ items: [] })
-      if (/^\/api\/v1\/messages\/\d+$/.test(url)) return json({ message: mail, attachments: [], otp_code: '482913' })
+      if (/^\/api\/v1\/messages\/\d+(?:\?earlier=fold)?$/.test(url)) return json({ message: mail, attachments: [], otp_code: '482913' })
       if (url.startsWith('/api/v1/messages')) return json({ items: [mail] })
       return json({})
     }))

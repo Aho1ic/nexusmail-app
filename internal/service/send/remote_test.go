@@ -97,6 +97,40 @@ func TestCompleteRemovesTheRemoteDraftAndFilesSent(t *testing.T) {
 	}
 }
 
+// Whom a message went to blindly stands in the user's own copy and nowhere else.
+func TestTheOwnCopyAloneNamesTheBcc(t *testing.T) {
+	h := newHarness(t, &backend{})
+	spy := h.withRemote(t, &remoteSpy{})
+	now := time.Now().UnixMilli()
+	draft := domain.Draft{
+		AccountID: h.account.ID, Revision: 1, RFCMessageID: "<blind@example.com>",
+		ToJSON: `["recipient@example.com"]`, CCJSON: "[]", BCCJSON: `["Hidden <hidden@example.com>"]`,
+		Subject: "blind", BodyText: "body", Status: "draft", RemoteSyncState: "dirty", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := h.repo.CreateDraft(context.Background(), &draft); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.repo.SetDraftDelivery(context.Background(), draft.ID, "queued", 0, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.worker.deliver(context.Background(), draft.ID)
+
+	transmitted := h.backend.messages()
+	if len(transmitted) != 1 || strings.Contains(strings.ToLower(transmitted[0]), "bcc") || strings.Contains(transmitted[0], "hidden@example.com") {
+		t.Fatalf("the transmitted message names its Bcc:\n%v", transmitted)
+	}
+	if _, appended := spy.counts(); appended != 1 {
+		t.Fatalf("AppendSent calls = %d, want 1", appended)
+	}
+	head, rest, _ := strings.Cut(string(spy.appended[0]), "\r\n")
+	if head != `Bcc: "Hidden" <hidden@example.com>` {
+		t.Fatalf("the own copy begins with %q", head)
+	}
+	if strings.TrimRight(rest, "\r\n") != strings.TrimRight(transmitted[0], "\r\n") {
+		t.Fatalf("the own copy differs in more than its Bcc:\n%s", rest)
+	}
+}
+
 // A provider that files sent mail itself must not be appended to, or the user sees
 // the message twice in Sent.
 func TestCompleteSkipsAppendWhenTheServerSavesSent(t *testing.T) {

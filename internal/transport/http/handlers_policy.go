@@ -2,6 +2,7 @@ package http
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -92,6 +93,33 @@ func validConditionMode(c *gin.Context, mode string) bool {
 	return false
 }
 
+// validConditions refuses conditions the engine could not evaluate and ones left without a value.
+func validConditions(c *gin.Context, raw json.RawMessage) bool {
+	var conditions []tempmail.PolicyCondition
+	if err := json.Unmarshal(raw, &conditions); err != nil {
+		fail(c, http.StatusBadRequest, "policy_invalid", "conditions_json must be a list of conditions", nil)
+		return false
+	}
+	for index, condition := range conditions {
+		if condition.Blank() {
+			fail(c, http.StatusBadRequest, "policy_invalid", fmt.Sprintf("condition %d has no value to match", index+1), nil)
+			return false
+		}
+	}
+	return true
+}
+
+// secureWebhooks refuses a webhook that would send mail in the clear to a public address; see PlainHTTPWebhook.
+func (s *Server) secureWebhooks(c *gin.Context, actions json.RawMessage, stored string) bool {
+	host := tempmail.PlainHTTPWebhook(c.Request.Context(), string(actions), stored, s.cfg.PolicyAllowPrivateTargets)
+	if host == "" {
+		return true
+	}
+	fail(c, http.StatusBadRequest, "webhook_url_insecure",
+		"a webhook to a public address must use https; plain http to a local address needs NEXUSMAIL_POLICY_ALLOW_PRIVATE_TARGETS", gin.H{"host": host})
+	return false
+}
+
 func (s *Server) createGatewayPolicy(c *gin.Context) {
 	if s.gateway.PolicyRepo == nil {
 		writeError(c, ports.Unavailablef("policy repo unavailable"))
@@ -118,10 +146,16 @@ func (s *Server) createGatewayPolicy(c *gin.Context) {
 
 	conds := "[]"
 	if len(req.ConditionsJSON) > 0 {
+		if !validConditions(c, req.ConditionsJSON) {
+			return
+		}
 		conds = string(req.ConditionsJSON)
 	}
 	acts := "[]"
 	if len(req.ActionsJSON) > 0 {
+		if !s.secureWebhooks(c, req.ActionsJSON, "") {
+			return
+		}
 		acts = string(req.ActionsJSON)
 	}
 	acts, sealedSecrets, ok := s.sealPolicySecrets(c, nil, acts, req.Secrets)
@@ -217,9 +251,15 @@ func (s *Server) patchGatewayPolicy(c *gin.Context) {
 		existing.ConditionMode = req.ConditionMode
 	}
 	if len(req.ConditionsJSON) > 0 {
+		if !validConditions(c, req.ConditionsJSON) {
+			return
+		}
 		existing.ConditionsJSON = string(req.ConditionsJSON)
 	}
 	if len(req.ActionsJSON) > 0 {
+		if !s.secureWebhooks(c, req.ActionsJSON, existing.ActionsJSON) {
+			return
+		}
 		existing.ActionsJSON = string(req.ActionsJSON)
 	}
 	if req.StopOnMatch != nil {

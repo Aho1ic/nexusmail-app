@@ -30,7 +30,7 @@ import (
 type Header struct {
 	Date time.Time
 	// Received is when the server the message was read from took it in: the date of the topmost Received line, zero
-	// when there is none. It stands in for a Date that is missing or does not parse.
+	// when there is none.
 	Received  time.Time
 	Subject   string
 	From      []*mail.Address
@@ -50,7 +50,18 @@ type Header struct {
 	// Category is the inbox category the header puts the message in: CategoryPrimary (""), CategorySubscription or
 	// CategoryNotification (headerCategory).
 	Category string
+	// AsksReceipt is whom the message asks to tell once it was read (receiptRequest); never nil.
+	AsksReceipt []string
+	// Report is ReportReceipt or ReportDelivery when the header says that the message is one, empty for a letter. A receipt
+	// can also show only in the body (ReportFromMessage).
+	Report string
+	// Copied says that NexusMail put the mail into this mailbox from another one of the person's (CopyHeader).
+	Copied bool
 }
+
+// CopyHeader is the field a mail has that NexusMail copied from one mailbox of the person's into another. The copy has the original's
+// Message-ID, sender, subject and date, so nothing else tells the two apart.
+const CopyHeader = "X-NexusMail-Copy"
 
 // ParseHeader reads a raw header block. It never fails: a field that does not
 // parse is left empty or recovered as far as it can be, because one malformed
@@ -74,6 +85,10 @@ func ParseHeader(raw []byte) Header {
 		InReplyTo: msgIDList(fields.Get("In-Reply-To")),
 		Bulk:      isBulk(fields),
 		AutoReply: isAutoReply(fields),
+
+		AsksReceipt: receiptRequest(fields),
+		Report:      headerReport(fields),
+		Copied:      fields.Has(CopyHeader),
 	}
 	from := ""
 	if len(result.From) > 0 {
@@ -90,12 +105,20 @@ func ParseHeader(raw []byte) Header {
 	return result
 }
 
-func isBulk(fields textproto.Header) bool {
+// isFromList reports the headers of a mailing list or of a bulk sender. A machine that writes to one person has none.
+func isFromList(fields textproto.Header) bool {
 	if fields.Has("List-Id") || fields.Has("List-Unsubscribe") {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(fields.Get("Precedence"))) {
 	case "bulk", "list", "junk":
+		return true
+	}
+	return false
+}
+
+func isBulk(fields textproto.Header) bool {
+	if isFromList(fields) {
 		return true
 	}
 	submitted := strings.ToLower(strings.TrimSpace(fields.Get("Auto-Submitted")))
@@ -128,6 +151,8 @@ func lenientAddressList(value string) []*mail.Address {
 	if strings.TrimSpace(value) == "" {
 		return nil
 	}
+	// Made readable as a whole: one name of a few raw bytes says less about its charset than the list does.
+	value = readableText(value)
 	if list, err := parseAddressList(value); err == nil {
 		return list
 	}

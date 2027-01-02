@@ -98,10 +98,11 @@ public struct GoPOP3Connector: POP3Connector {
 
     public func connect() async throws -> any POP3Connection {
         let bridgeConfig = Self.bridgeConfig(config)
-        let password = config.secret
+        let password = config.secret, trace = MailConnectionTrace.current
         let session: MobilebridgePOP3Session = try await GoPOP3Call.run { handle in
             var error: NSError?
             let session = MobilebridgeDialPOP3(bridgeConfig.config, password, handle, &error)
+            trace?.note(json: handle.stepsJSON())
             if let error { throw GoMailEngine.map(error) }
             guard let session else { throw PlatformError(code: .unknown, message: "pop3: the bridge returned no session") }
             return POP3SessionBox(session: session)
@@ -114,10 +115,11 @@ public struct GoPOP3Connector: POP3Connector {
     /// Logs in, reads CAPA and STAT, and logs out: adding an account checks a POP3 server with it.
     public static func probe(config: MailAccountConfig) async throws -> POP3Capabilities {
         let bridgeConfig = bridgeConfig(config)
-        let password = config.secret
+        let password = config.secret, trace = MailConnectionTrace.current
         let json: String = try await GoPOP3Call.run { handle in
             var error: NSError?
             let value = MobilebridgeProbePOP3(bridgeConfig.config, password, handle, &error)
+            trace?.note(json: handle.stepsJSON())
             if let error { throw GoMailEngine.map(error) }
             return value
         }

@@ -157,6 +157,35 @@ func (s *Service) List(ctx context.Context) ([]View, error) {
 	return views, nil
 }
 
+// Export lists every target whole, its address and token in the clear, for a backup that is sealed at once. Create takes
+// each back.
+func (s *Service) Export(ctx context.Context) ([]Input, error) {
+	targets, err := s.repo.ListPushTargets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	inputs := make([]Input, 0, len(targets))
+	for _, t := range targets {
+		address, err := s.box.Open(t.URLCiphertext)
+		if err != nil {
+			return nil, err
+		}
+		text, ids := string(address), slices.Clone(t.AccountIDs)
+		in := Input{Name: &t.Name, Format: &t.Format, URL: &text, AccountIDs: &ids, IncludeSender: &t.IncludeSender, IncludeSubject: &t.IncludeSubject,
+			IncludeCode: &t.IncludeCode, IncludeLink: &t.IncludeLink, Enabled: &t.Enabled}
+		if len(t.TokenCiphertext) > 0 {
+			token, err := s.box.Open(t.TokenCiphertext)
+			if err != nil {
+				return nil, err
+			}
+			plain := string(token)
+			in.Token = &plain
+		}
+		inputs = append(inputs, in)
+	}
+	return inputs, nil
+}
+
 // Create adds a target, on unless the input says otherwise.
 func (s *Service) Create(ctx context.Context, in Input) (View, error) {
 	existing, err := s.repo.ListPushTargets(ctx)

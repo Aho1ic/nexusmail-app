@@ -195,6 +195,9 @@ func TestSignedByIsEmptyWithoutACheck(t *testing.T) {
 
 	raw := signedFixture(t, "noreply@example.com", "example.com", nil)
 	first := beginSignatureCheck(raw)
+	signatureChecks.Lock()
+	pushedOut := signatureChecks.known[first]
+	signatureChecks.Unlock()
 	var last int64
 	for range maxSignatureChecks {
 		last = beginSignatureCheck(raw)
@@ -203,6 +206,7 @@ func TestSignedByIsEmptyWithoutACheck(t *testing.T) {
 		t.Fatalf("SignedBy = %q for a check pushed out by newer ones", got)
 	}
 	// All of them end before the lookup table goes.
+	<-pushedOut.done
 	for id := first + 1; id <= last; id++ {
 		if got := SignedBy(id); got != "example.com" {
 			t.Fatalf("SignedBy = %q, want example.com", got)

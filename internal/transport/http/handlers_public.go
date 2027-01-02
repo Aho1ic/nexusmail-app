@@ -2,8 +2,8 @@ package http
 
 import (
 	"context"
-	"fmt"
 	"io/fs"
+	"mime"
 	"net/http"
 	"strconv"
 
@@ -56,6 +56,7 @@ func (s *Server) getPublicShare(c *gin.Context) {
 			fail(c, http.StatusNotFound, "not_found", "share not found", nil)
 			return
 		}
+		msg.BodyHTML = nexusmail.DropTrackers(msg.BodyHTML)
 		c.JSON(http.StatusOK, gin.H{
 			"kind":    "temp_message",
 			"message": msg,
@@ -127,11 +128,7 @@ func (s *Server) listPublicShareMessages(c *gin.Context) {
 		return
 	}
 	for i := range page.Items {
-		if page.Items[i].OTPCode == nil || *page.Items[i].OTPCode == "" {
-			if code, ok := nexusmail.DetectOTP(page.Items[i].Subject, page.Items[i].BodyText, page.Items[i].BodyHTML); ok {
-				page.Items[i].OTPCode = &code
-			}
-		}
+		prepareTempMessage(&page.Items[i])
 	}
 
 	c.JSON(http.StatusOK, page)
@@ -171,12 +168,7 @@ func (s *Server) getPublicShareMessage(c *gin.Context) {
 		fail(c, http.StatusNotFound, "not_found", "share not found", nil)
 		return
 	}
-	if msg.OTPCode == nil || *msg.OTPCode == "" {
-		if code, ok := nexusmail.DetectOTP(msg.Subject, msg.BodyText, msg.BodyHTML); ok {
-			msg.OTPCode = &code
-		}
-	}
-
+	prepareTempMessage(&msg)
 	c.JSON(http.StatusOK, msg)
 }
 
@@ -241,7 +233,7 @@ func (s *Server) downloadPublicShareAttachment(c *gin.Context) {
 	}
 
 	c.Header("Content-Type", hdr.ContentType)
-	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, hdr.Filename))
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": hdr.Filename}))
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Cache-Control", "no-store")
 

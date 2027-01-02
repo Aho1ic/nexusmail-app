@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Plus, Trash2, Play, Shield, X, Pencil } from 'lucide-react'
+import { Plus, Trash2, Play, ScrollText, Shield, X, Pencil } from 'lucide-react'
+import { APIError } from '../../lib/api'
 import { LoadError } from './LoadError'
 import type { Account, MailPolicy, MailPolicyInput, PolicyAction, PolicyActionSecrets, PolicyCondition, TempMessage } from '../../types'
 
@@ -13,6 +14,8 @@ interface PolicyEditorProps {
   onSavePolicy: (input: MailPolicyInput, existing?: MailPolicy) => Promise<void>
   onDeletePolicy: (id: number) => Promise<void>
   onTestPolicy: (policyID: number, messageID: number) => Promise<{ matched: boolean; results: unknown[] }>
+  // Shows what the policy did with the mail that matched it.
+  onShowLog?: (policy: MailPolicy) => void
   onNotice: (text: string) => void
 }
 
@@ -120,6 +123,43 @@ function invalidChatID(value: string): string | undefined {
   return splitList(value).find(entry => !/^-?\d+$/.test(entry) || !Number.isSafeInteger(Number(entry)))
 }
 
+// A yes or no field takes true or false; every other one needs something to compare with. Left blank, "contains"
+// matched every message there is.
+const yesNoFields = ['has_attachments', 'has_otp']
+
+function conditionProblem(condition: PolicyCondition, index: number): string {
+  if (condition.value.trim()) return ''
+  if (yesNoFields.includes(condition.field)) return `条件 ${index + 1}「${FIELD_OPTIONS.find(f => f.id === condition.field)?.label}」要填 true 或 false`
+  return `条件 ${index + 1} 还没有填匹配值。填上要匹配的内容，或者删掉这个条件。`
+}
+
+// A policy stored before blank conditions were refused. The server no longer lets such a condition match by itself, so a
+// policy with nothing else has stopped doing anything; the others go on by their filled conditions.
+function blankConditionNote(policy: MailPolicy): string | null {
+  if (!Array.isArray(policy.conditions_json)) return null
+  const blank = policy.conditions_json.filter(c => !yesNoFields.includes(c.field) && !(c.value ?? '').trim()).length
+  if (!blank) return null
+  return blank === policy.conditions_json.length ? '条件没有填匹配值，这条策略不会命中任何来信。' : '有条件没有填匹配值。填上要匹配的内容，或者删掉这个条件。'
+}
+
+// The server refuses a new plain-http address on the internet; what was saved before keeps working and is pointed out.
+// A name without a dot, .local or .lan and the private ranges stay on the owner's own network.
+function hasPlainHTTPWebhook(policy: MailPolicy): boolean {
+  if (!Array.isArray(policy.actions_json)) return false
+  return policy.actions_json.some(action => {
+    if (action.type !== 'webhook') return false
+    try {
+      const url = new URL(String(action.config?.url ?? ''))
+      return url.protocol === 'http:' && !isLocalHost(url.hostname)
+    } catch { return false }
+  })
+}
+
+function isLocalHost(host: string): boolean {
+  if (host.startsWith('[')) return /^\[(::1|f[cde])/i.test(host)
+  return !host.includes('.') || /\.(local|lan|internal|home\.arpa)$/i.test(host) || /^(127|10|192\.168|169\.254|172\.(1[6-9]|2\d|3[01]))\./.test(host)
+}
+
 export function PolicyEditor({
   policies,
   messages,
@@ -130,6 +170,7 @@ export function PolicyEditor({
   onSavePolicy,
   onDeletePolicy,
   onTestPolicy,
+  onShowLog,
   onNotice,
 }: PolicyEditorProps) {
   const [editor, setEditor] = useState<EditorState | null>(null)
@@ -151,6 +192,10 @@ export function PolicyEditor({
 
   function validate(state: EditorState): string {
     if (!state.name.trim()) return '策略名称不能为空'
+    for (const [index, condition] of state.conditions.entries()) {
+      const problem = conditionProblem(condition, index)
+      if (problem) return problem
+    }
     for (const action of state.actions) {
       if (action.type === 'webhook') {
         if (!action.url.trim()) return 'Webhook 动作必须填写 URL'
@@ -228,7 +273,9 @@ export function PolicyEditor({
       setEditor(null)
       setFormError('')
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : '保存策略失败')
+      setFormError(err instanceof APIError && err.code === 'webhook_url_insecure'
+        ? 'Webhook 发往公网地址必须用 https，否则验证码和正文会明文传出。局域网里的服务要用 http 时，需在 .env 打开 NEXUSMAIL_POLICY_ALLOW_PRIVATE_TARGETS 并重启。'
+        : err instanceof Error ? err.message : '保存策略失败')
     } finally {
       setSaving(false)
     }
@@ -363,8 +410,9 @@ export function PolicyEditor({
                       patch({ conditions: editor.conditions.map((x, j) => (j === i ? { ...x, value: e.target.value } : x)) })
                     }
                     placeholder="匹配值 (布尔字段填 true/false)"
-                    className="input flex-1 py-1.5 text-xs"
+                    className="input flex-1 py-1.5 text-xs aria-[invalid=true]:border-coral/60"
                     aria-label={`条件 ${i + 1} 匹配值`}
+                    aria-invalid={formError && !c.value.trim() ? true : undefined}
                   />
                   <button
                     type="button"
@@ -614,6 +662,8 @@ export function PolicyEditor({
                   {Array.isArray(p.actions_json) ? p.actions_json.length : 0} 个动作
                   {p.secret_configured ? ' · 已配置密钥' : ''}
                 </p>
+                {blankConditionNote(p) && <p className="mt-1 text-[11px] text-amber-700">{blankConditionNote(p)}</p>}
+                {hasPlainHTTPWebhook(p) && <p className="mt-1 text-[11px] text-amber-700">Webhook 用的是明文 http，验证码和正文会不加密地传出，请改成 https。</p>}
               </div>
               <div className="flex flex-none items-center gap-2">
                 {messages.length > 0 && (
@@ -633,6 +683,18 @@ export function PolicyEditor({
                   >
                     <Play size={12} className="inline mr-1" />
                     测试
+                  </button>
+                )}
+                {onShowLog && (
+                  <button
+                    type="button"
+                    onClick={() => onShowLog(p)}
+                    className="rounded-xl border border-black/10 bg-white px-3 py-1.5 text-xs font-semibold text-pine shadow-sm hover:bg-paper"
+                    title="查看命中的邮件和每个动作的结果"
+                    aria-label={`查看策略 ${p.name} 的命中记录`}
+                  >
+                    <ScrollText size={12} className="inline mr-1" />
+                    命中记录
                   </button>
                 )}
                 <button

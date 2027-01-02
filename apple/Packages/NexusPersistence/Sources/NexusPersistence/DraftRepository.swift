@@ -24,6 +24,11 @@ public struct DraftEntity: Sendable, Hashable, Identifiable {
     public var fromAddress: String
     /// A reply to a meeting invitation: the iCalendar REPLY sent beside the text; empty for any other mail.
     public var calendarReply: String
+    /// The original under an answer or in a forward, apart from the person's own words (the app's `DraftQuote`); empty for none, and
+    /// for a draft that has it in `bodyText`.
+    public var quote: String
+    /// Marked as one that should not wait.
+    public var isImportant: Bool
 
     public init(
         id: DraftID = DraftID(),
@@ -44,7 +49,9 @@ public struct DraftEntity: Sendable, Hashable, Identifiable {
         sentArchiveFailed: Bool = false,
         bodyRich: String = "",
         fromAddress: String = "",
-        calendarReply: String = ""
+        calendarReply: String = "",
+        quote: String = "",
+        isImportant: Bool = false
     ) {
         self.id = id
         self.profileId = profileId
@@ -65,6 +72,8 @@ public struct DraftEntity: Sendable, Hashable, Identifiable {
         self.bodyRich = bodyRich
         self.fromAddress = fromAddress
         self.calendarReply = calendarReply
+        self.quote = quote
+        self.isImportant = isImportant
     }
 }
 
@@ -88,9 +97,9 @@ public final class DraftRepository: Sendable {
             INSERT INTO drafts (
                 id, profile_id, account_id, revision, base_revision, state, to_recipients, subject, body_text, updated_at_ms,
                 cc_recipients, bcc_recipients, in_reply_to, references_json, outgoing_message_id, sent_archive_failed, body_rich,
-                from_address, calendar_reply
+                from_address, calendar_reply, quote, is_important
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 account_id = excluded.account_id,
                 revision = drafts.revision + 1,
@@ -108,7 +117,9 @@ public final class DraftRepository: Sendable {
                 sent_archive_failed = excluded.sent_archive_failed,
                 body_rich = excluded.body_rich,
                 from_address = excluded.from_address,
-                calendar_reply = excluded.calendar_reply
+                calendar_reply = excluded.calendar_reply,
+                quote = excluded.quote,
+                is_important = excluded.is_important
             WHERE drafts.profile_id = excluded.profile_id AND drafts.revision = excluded.revision
             RETURNING id;
         """
@@ -133,7 +144,9 @@ public final class DraftRepository: Sendable {
                 Int64(draft.sentArchiveFailed ? 1 : 0),
                 draft.bodyRich,
                 draft.fromAddress,
-                draft.calendarReply
+                draft.calendarReply,
+                draft.quote,
+                Int64(draft.isImportant ? 1 : 0)
             ]
         )
         guard !rows.isEmpty else { throw revisionConflict() }
@@ -205,6 +218,25 @@ public final class DraftRepository: Sendable {
             UPDATE drafts SET state = ?, revision = revision + 1, updated_at_ms = ?
             WHERE profile_id = ? AND state = 'sending';
         """, bindings: [unknownState, nowMs, profileId.rawValue])
+    }
+
+    /// Takes mail out of the sender's hands: what `reason` gives one for, by the state it is in, waits as `failed` for the person.
+    /// Returns which it was.
+    public func holdOutbox(accountId: AccountID, nowMs: Int64, reason: (OutboxState) -> String?) throws -> [DraftID] {
+        try db.transaction {
+            try db.query(
+                sql: "SELECT id, state FROM drafts WHERE profile_id = ? AND account_id = ? ORDER BY updated_at_ms, id;",
+                bindings: [profileId.rawValue, accountId.rawValue]
+            ).compactMap { row in
+                guard let id = row["id"] as? String, let stored = row["state"] as? String,
+                      let state = try? stringToState(stored), let why = reason(state) else { return nil }
+                try db.executeStatement(
+                    sql: "UPDATE drafts SET state = ?, revision = revision + 1, updated_at_ms = ? WHERE id = ? AND profile_id = ? AND state = ?;",
+                    bindings: [stateToString(.failed(reason: why)), nowMs, id, profileId.rawValue, stored]
+                )
+                return DraftID(rawValue: id)
+            }
+        }
     }
 
     private func stateToString(_ state: OutboxState) -> String {
@@ -303,7 +335,9 @@ public final class DraftRepository: Sendable {
             sentArchiveFailed: sentArchiveFailed == 1,
             bodyRich: row["body_rich"] as? String ?? "",
             fromAddress: row["from_address"] as? String ?? "",
-            calendarReply: row["calendar_reply"] as? String ?? ""
+            calendarReply: row["calendar_reply"] as? String ?? "",
+            quote: row["quote"] as? String ?? "",
+            isImportant: (row["is_important"] as? Int64 ?? 0) == 1
         )
     }
 

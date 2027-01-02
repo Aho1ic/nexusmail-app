@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"net/mail"
 	"strings"
 	"testing"
@@ -531,6 +532,36 @@ func TestCommandLoopMarksAuthError(t *testing.T) {
 	// The healthy account must still be syncing: one bad account cannot stall the rest.
 	h.deliver(t, "healthy-account-still-syncs")
 	h.events.await(t, "NEW_EMAIL", 60*time.Second)
+}
+
+// CheckLogin decides whether a new authorization code may replace the stored one, so a code the provider refused and a
+// server that could not be asked have to be told apart.
+func TestCheckLogin(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	mistyped, err := h.accounts.WithPassword(ctx, h.account.ID, "not-the-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.supervisor.CheckLogin(ctx, mistyped); !errors.Is(err, providerauth.ErrCredentialRejected) {
+		t.Errorf("a wrong code: err = %v, want ErrCredentialRejected", err)
+	}
+	right, err := h.accounts.WithPassword(ctx, h.account.ID, "test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.supervisor.CheckLogin(ctx, right); err != nil {
+		t.Errorf("the right code: err = %v", err)
+	}
+
+	h.supervisor.dial = func(context.Context, domain.Account) (net.Conn, error) {
+		return nil, errors.New("network is unreachable")
+	}
+	if err := h.supervisor.CheckLogin(ctx, right); !errors.Is(err, ports.ErrUnavailable) || errors.Is(err, providerauth.ErrCredentialRejected) {
+		t.Errorf("an unreachable server: err = %v, want ErrUnavailable", err)
+	}
 }
 
 // TestReconcileAppliesRemoteFlagsAndExpunges is the end-to-end version of the

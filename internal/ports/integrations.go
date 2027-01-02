@@ -6,6 +6,21 @@ import (
 	"nexusmail/internal/domain"
 )
 
+// SignInCodeRepo keeps the second step of signing in to the web page.
+type SignInCodeRepo interface {
+	// SignInCode answers ErrNotFound while it is off.
+	SignInCode(context.Context) (domain.SignInCode, error)
+	// SetSignInCode turns it on with these recovery codes, and ends every web session but keepSession: they were opened
+	// without a code.
+	SetSignInCode(ctx context.Context, code domain.SignInCode, recovery [][]byte, keepSession []byte) error
+	// SpendSignInCounter takes a code's step, and reports false when it or a later one was taken before.
+	SpendSignInCounter(ctx context.Context, counter int64) (bool, error)
+	// SpendRecoveryCode takes a recovery code, and reports false when there is none such.
+	SpendRecoveryCode(ctx context.Context, hash []byte) (bool, error)
+	// DeleteSignInCode turns it off, and reports whether it was on.
+	DeleteSignInCode(context.Context) (bool, error)
+}
+
 // PushTargetRepo persists the destinations of new-mail notifications.
 type PushTargetRepo interface {
 	ListPushTargets(context.Context) ([]domain.PushTarget, error)

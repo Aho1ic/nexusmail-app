@@ -101,11 +101,10 @@ describe('outbox dialog', () => {
     await screen.findByText('主题 draft')
 
     // Retry is a deliberate act on a delivery that failed or may have half-happened.
-    for (const status of ['failed', 'unknown']) {
-      expect(row(`主题 ${status}`).getByText('确认重试')).toBeInTheDocument()
-    }
+    expect(row('主题 failed').getByText('确认重试')).toBeInTheDocument()
+    expect(row('主题 unknown').getByText('再次发送…')).toBeInTheDocument()
     for (const status of ['draft', 'queued', 'sending', 'retry_wait', 'sent']) {
-      expect(row(`主题 ${status}`).queryByText('确认重试')).not.toBeInTheDocument()
+      expect(row(`主题 ${status}`).queryByText(/确认重试|再次发送/)).not.toBeInTheDocument()
     }
     // Editing is only meaningful while nothing is in flight.
     for (const status of ['draft', 'failed', 'unknown']) {
@@ -140,6 +139,31 @@ describe('outbox dialog', () => {
     ])
   })
 
+  // One click on a mail that may have arrived sent it a second time, with nothing said about it.
+  it('asks before it sends a mail again that may have arrived', async () => {
+    const { routes } = stubDrafts(
+      [[draft({ id: 7, status: 'unknown', last_error: 'data commit: EOF' })], [draft({ id: 7, status: 'queued' })]],
+      { 'POST /api/v1/drafts/7/retry': () => json({}, 202) },
+    )
+    render(<OutboxDialog onClose={() => undefined} onEdit={() => undefined} />)
+
+    expect(await screen.findByText(/没有等到服务器回答，对方可能已经收到/)).toBeInTheDocument()
+    fireEvent.click(screen.getByText('再次发送…'))
+    const question = screen.getByRole('alertdialog', { name: '确认再次发送？' })
+    expect(question).toHaveTextContent('再次发送可能产生重复邮件')
+    fireEvent.click(within(question).getByText('取消'))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(routes).toHaveLength(1)
+
+    fireEvent.click(screen.getByText('再次发送…'))
+    fireEvent.click(screen.getByText('仍然再次发送'))
+    expect(await screen.findByText('等待发送')).toBeInTheDocument()
+    expect(routes.map(route => `${route.method} ${route.url}`)).toEqual([
+      'GET /api/v1/drafts', 'POST /api/v1/drafts/7/retry', 'GET /api/v1/drafts',
+    ])
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  })
+
   it('deletes and reloads, leaving the empty state', async () => {
     const { routes } = stubDrafts(
       [[draft({ id: 9, status: 'failed' })], []],
@@ -168,7 +192,7 @@ describe('outbox dialog', () => {
 
   it('surfaces a failed retry and keeps the row actionable', async () => {
     stubDrafts(
-      [[draft({ id: 7, status: 'unknown' })]],
+      [[draft({ id: 7, status: 'failed' })]],
       { 'POST /api/v1/drafts/7/retry': () => json({ error: { code: 'conflict', message: '草稿状态已变化' } }, 409) },
     )
     render(<OutboxDialog onClose={() => undefined} onEdit={() => undefined} />)

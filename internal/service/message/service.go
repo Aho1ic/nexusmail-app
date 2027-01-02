@@ -65,21 +65,79 @@ func (s *Service) Get(ctx context.Context, id int64) (domain.Message, []domain.A
 }
 
 func (s *Service) Patch(ctx context.Context, id int64, patch ports.MessagePatch, move Relocation) (domain.Message, error) {
+	if err := validatePatch(patch, move); err != nil {
+		return domain.Message{}, err
+	}
+	message, err := s.apply(ctx, id, patch, move)
+	if err == nil {
+		s.events.Publish(ports.Event{Type: "MESSAGE_UPDATED", Data: map[string]any{"message_id": id}})
+	}
+	return message, err
+}
+
+// BatchLimit bounds the messages one PatchMany takes.
+const BatchLimit = 500
+
+// BatchFailure is a message a batch left as it was, and why.
+type BatchFailure struct {
+	ID  int64
+	Err error
+}
+
+// PatchMany does to each message what Patch does to one, one after the other: they share their account's connection, so
+// side by side they would only wait for each other. A message the provider refuses does not stop the rest. done names
+// those that were changed, in the order they were asked for.
+func (s *Service) PatchMany(ctx context.Context, ids []int64, patch ports.MessagePatch, move Relocation) (done []int64, failed []BatchFailure, err error) {
+	if err := validatePatch(patch, move); err != nil {
+		return nil, nil, err
+	}
+	if len(ids) == 0 || len(ids) > BatchLimit {
+		return nil, nil, ports.Invalidf("ids must name 1 to %d messages", BatchLimit)
+	}
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		err := ctx.Err()
+		if err == nil {
+			_, err = s.apply(ctx, id, patch, move)
+		}
+		if err != nil {
+			failed = append(failed, BatchFailure{ID: id, Err: err})
+			continue
+		}
+		done = append(done, id)
+	}
+	if len(done) > 0 {
+		// One event for all of them, for MarkRead's reason.
+		s.events.Publish(ports.Event{Type: "MESSAGE_UPDATED", Data: map[string]any{"bulk": true, "count": len(done)}})
+	}
+	return done, failed, nil
+}
+
+func validatePatch(patch ports.MessagePatch, move Relocation) error {
 	moves := move.count()
 	if patch.IsRead == nil && patch.IsStarred == nil && moves == 0 {
 		// Classified so the transport answers 400 with this text. An unclassified
 		// error would be reported as a redacted 500, telling a client that sent
 		// {} nothing about what was wrong with the request.
-		return domain.Message{}, ports.Invalidf("empty message patch")
+		return ports.Invalidf("empty message patch")
 	}
 	if moves > 1 {
 		// Each destination is a MOVE on the provider. Running two would file the
 		// message in the first and then fail to find it for the second.
-		return domain.Message{}, ports.Invalidf("archive, junk, trash and mailbox_id are mutually exclusive")
+		return ports.Invalidf("archive, junk, trash and mailbox_id are mutually exclusive")
 	}
 	if move.MailboxID != nil && *move.MailboxID <= 0 {
-		return domain.Message{}, ports.Invalidf("mailbox_id must be positive")
+		return ports.Invalidf("mailbox_id must be positive")
 	}
+	return nil
+}
+
+// apply changes one message, on the provider first. The caller has validated the patch and announces the change.
+func (s *Service) apply(ctx context.Context, id int64, patch ports.MessagePatch, move Relocation) (domain.Message, error) {
 	existing, _, err := s.repo.GetMessage(ctx, id)
 	if err != nil {
 		return domain.Message{}, err
@@ -119,11 +177,7 @@ func (s *Service) Patch(ctx context.Context, id int64, patch ports.MessagePatch,
 			return domain.Message{}, moveErr
 		}
 	}
-	message, err := s.repo.UpdateMessage(ctx, id, patch)
-	if err == nil {
-		s.events.Publish(ports.Event{Type: "MESSAGE_UPDATED", Data: map[string]any{"message_id": id}})
-	}
-	return message, err
+	return s.repo.UpdateMessage(ctx, id, patch)
 }
 
 // MarkReadResult reports how much of the view was marked read. Capped is true

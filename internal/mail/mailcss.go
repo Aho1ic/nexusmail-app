@@ -453,37 +453,8 @@ func isDark(background string) bool {
 	if match[3] != "" {
 		return true
 	}
-	var channels []float64
-	if hex := match[1]; hex != "" {
-		if len(hex) < 6 {
-			doubled := make([]byte, 0, 8)
-			for i := range len(hex) {
-				doubled = append(doubled, hex[i], hex[i])
-			}
-			hex = string(doubled)
-		}
-		for i := 0; i+2 <= len(hex); i += 2 {
-			channel, _ := strconv.ParseUint(hex[i:i+2], 16, 8)
-			channels = append(channels, float64(channel))
-		}
-		if len(channels) == 4 {
-			channels[3] /= 255
-		}
-	} else {
-		for _, part := range strings.FieldsFunc(match[2], func(r rune) bool { return r == ',' || r == ' ' || r == '/' }) {
-			channel, err := strconv.ParseFloat(strings.TrimSuffix(part, "%"), 64)
-			if err != nil {
-				return false
-			}
-			if strings.HasSuffix(part, "%") {
-				if channel /= 100; len(channels) < 3 {
-					channel *= 255
-				}
-			}
-			channels = append(channels, channel)
-		}
-	}
-	if len(channels) < 3 || len(channels) > 3 && channels[3] < 0.5 {
+	channels := channelsOf(match[1], match[2])
+	if channels == nil {
 		return false
 	}
 	light := 0.0
@@ -555,6 +526,70 @@ func usableBackground(value string) string {
 		return ""
 	}
 	return rest
+}
+
+// channelsOf is red, green and blue of a colour that is more than half there, from 0 to 255: the digits of its hex or what stands in its
+// rgb(). Nil when it cannot be read.
+func channelsOf(hex, call string) []float64 {
+	var channels []float64
+	if hex != "" {
+		if len(hex) < 6 {
+			doubled := make([]byte, 0, 8)
+			for i := range len(hex) {
+				doubled = append(doubled, hex[i], hex[i])
+			}
+			hex = string(doubled)
+		}
+		for i := 0; i+2 <= len(hex); i += 2 {
+			channel, _ := strconv.ParseUint(hex[i:i+2], 16, 8)
+			channels = append(channels, float64(channel))
+		}
+		if len(channels) == 4 {
+			channels[3] /= 255
+		}
+	} else {
+		for _, part := range strings.FieldsFunc(call, func(r rune) bool { return r == ',' || r == ' ' || r == '/' }) {
+			channel, err := strconv.ParseFloat(strings.TrimSuffix(part, "%"), 64)
+			if err != nil {
+				return nil
+			}
+			if strings.HasSuffix(part, "%") {
+				if channel /= 100; len(channels) < 3 {
+					channel *= 255
+				}
+			}
+			channels = append(channels, channel)
+		}
+	}
+	if len(channels) < 3 || len(channels) > 3 && channels[3] < 0.5 {
+		return nil
+	}
+	return channels[:3]
+}
+
+var (
+	redNames    = regexp.MustCompile(`(?i)^\s*(?:red|crimson|firebrick|orangered)\b`)
+	markerNames = regexp.MustCompile(`(?i)^\s*(?:yellow|gold|orange|lime|aqua|cyan|fuchsia|magenta|red)\b`)
+)
+
+func plainChannels(colour string) []float64 {
+	match := firstColour.FindStringSubmatch(colour)
+	if match == nil || match[3] != "" {
+		return nil
+	}
+	return channelsOf(match[1], match[2])
+}
+
+// isRed reports the red somebody writes in to be seen, from Outlook's dark red to a bright one.
+func isRed(colour string) bool {
+	channels := plainChannels(colour)
+	return redNames.MatchString(colour) || channels != nil && channels[0] >= 160 && max(channels[1], channels[2]) <= 80
+}
+
+// isColourful reports a colour that is no grey and no white, nor a tint one hardly sees.
+func isColourful(colour string) bool {
+	channels := plainChannels(colour)
+	return markerNames.MatchString(colour) || channels != nil && slices.Max(channels)-slices.Min(channels) >= 60
 }
 
 var backgroundPlacing = regexp.MustCompile(`(?i)^(?:(?:[0-9.+-]+(?:%|[a-z]+)?|repeat(?:-[xy])?|no-repeat|space|round|` +

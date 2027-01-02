@@ -45,6 +45,12 @@ public final class SQLiteDatabase: @unchecked Sendable {
         }
     }
 
+    /// Ends the statement at work here, which then fails or gives what it has. From any thread, and so without the lock that
+    /// statement holds: whoever calls it still uses the connection, which closes with its last user.
+    public func interrupt() {
+        if let handle = db { sqlite3_interrupt(handle) }
+    }
+
     public func execute(sql: String) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -60,10 +66,12 @@ public final class SQLiteDatabase: @unchecked Sendable {
         }
     }
 
-    public func transaction<T>(_ block: () throws -> T) throws -> T {
+    /// `immediate`: takes the right to write at once, in every file this connection has open. Without it only the file that is
+    /// written is taken, with the first write.
+    public func transaction<T>(immediate: Bool = true, _ block: () throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }
-        try execute(sql: "BEGIN IMMEDIATE TRANSACTION;")
+        try execute(sql: immediate ? "BEGIN IMMEDIATE TRANSACTION;" : "BEGIN;")
         do {
             let result = try block()
             try execute(sql: "COMMIT;")

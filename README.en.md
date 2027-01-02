@@ -134,7 +134,8 @@ This repository's [GitHub Actions](.github/workflows/release-image.yml) builds i
 - **OAuth**: Gmail and Outlook need your own OAuth client, registered with the provider and put in `.env` or under Settings → OAuth. QQ, 163, 126 and iCloud use the provider's client authorization code or app-specific password, not the web password. See [provider authorization](docs/provider-authorization.md).
 - **Production**: set `NEXUSMAIL_PUBLIC_URL` to the final HTTPS address. Every secret has a `_FILE` variant (e.g. `NEXUSMAIL_MASTER_KEY_FILE`). Behind a reverse proxy, list it in `NEXUSMAIL_TRUSTED_PROXIES`; leave it empty when the port is exposed directly.
 - **Temporary mail**: receives through a Cloudflare Email Worker ([`deploy/cloudflare/`](deploy/cloudflare/README.md)) or LMTP; see `.env.example`.
-- **Data**: everything lives in the `/data` volume; back it up encrypted.
+- **Data**: everything lives in the `/data` volume; back it up encrypted. To move to another server, Settings → 备份 (Backup) exports the accounts and settings into a file encrypted with a passphrase; mail is not in it.
+- **Sign-in code**: once turned on in Settings → 登录 (Sign-in), signing in also asks for a code of an authenticator app, and scripts need an API token. If the phone and the recovery codes are both gone, run `docker compose exec nexusmail nexusmail login-code off`.
 
 ## What's in this repository
 

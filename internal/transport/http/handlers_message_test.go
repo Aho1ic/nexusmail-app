@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"nexusmail/internal/domain"
+	mailparser "nexusmail/internal/mail"
 	"nexusmail/internal/ports"
 )
 
@@ -354,6 +355,72 @@ func TestGetMessageDerivesTheOTP(t *testing.T) {
 	// over a whole page of bodies.
 	if strings.Contains(h.do(http.MethodGet, "/api/v1/messages", nil).Body.String(), "otp_code") {
 		t.Fatal("the feed carries otp_code")
+	}
+}
+
+// The page warns of what the apps warn of: a link that says one place and goes to another, a sender posing as a brand.
+func TestGetMessageSaysWhatLooksForged(t *testing.T) {
+	h := newHarness(t)
+	account := h.seedAccount()
+	inbox := h.seedMailbox(account.ID, "INBOX", "inbox")
+	const forgedLink = `<p><a href="https://icbc-verify.top/login">https://www.icbc.com.cn/verify</a></p>`
+	uid := uint32(0)
+	read := func(opts seedOptions) []mailparser.PhishingSignal {
+		t.Helper()
+		uid++
+		response := h.do(http.MethodGet, fmt.Sprintf("/api/v1/messages/%d", h.seedMessage(account.ID, inbox.ID, uid, opts)), nil)
+		if response.Code != http.StatusOK {
+			t.Fatalf("status = %d", response.Code)
+		}
+		return decodeBody[struct {
+			Phishing []mailparser.PhishingSignal `json:"phishing"`
+		}](t, response).Phishing
+	}
+
+	signals := read(seedOptions{from: `["工商服务 <notice@service-mail.example>"]`, bodyHTML: forgedLink})
+	if len(signals) != 1 || signals[0].Kind != mailparser.PhishingLinkTextMismatch || signals[0].Level != mailparser.PhishingLevelDanger ||
+		signals[0].Actual != "icbc-verify.top" {
+		t.Fatalf("signals = %+v", signals)
+	}
+	signals = read(seedOptions{from: `["PayPal Support <help@mail.example.com>"]`, bodyHTML: "<p>hello</p>"})
+	if len(signals) != 1 || signals[0].Kind != mailparser.PhishingBrandDisplayName || signals[0].Brand != "PayPal" {
+		t.Fatalf("signals = %+v", signals)
+	}
+	// No address by the rules, and shown to the reader all the same.
+	signals = read(seedOptions{from: `["PayPal Support, <help@mail.example.com>"]`, bodyHTML: "<p>hello</p>"})
+	if len(signals) != 1 || signals[0].Kind != mailparser.PhishingBrandDisplayName {
+		t.Fatalf("signals = %+v", signals)
+	}
+	if signals = read(seedOptions{from: `["Li Lei <li@example.com>"]`, bodyHTML: `<a href="https://example.com/a">https://example.com/a</a>`}); len(signals) != 0 {
+		t.Fatalf("ordinary mail is doubted: %+v", signals)
+	}
+	if signals = read(seedOptions{from: `["Me <me@example.com>"]`, bodyHTML: forgedLink, direction: "outgoing"}); len(signals) != 0 {
+		t.Fatalf("the person's own mail is doubted: %+v", signals)
+	}
+	if strings.Contains(h.do(http.MethodGet, "/api/v1/messages", nil).Body.String(), `"phishing"`) {
+		t.Fatal("the feed carries phishing")
+	}
+}
+
+// A picture that is only there to be fetched is gone from the answer, so that a yes to pictures cannot fetch it. What is
+// stored keeps it: a rule that turns out to be wrong must not have thrown anything away.
+func TestGetMessageLeavesTrackersOut(t *testing.T) {
+	h := newHarness(t)
+	account := h.seedAccount()
+	inbox := h.seedMailbox(account.ID, "INBOX", "inbox")
+	const body = `<p>Hello</p><img data-nexusmail-remote-src="https://cdn.example.com/plan.png" width="600" height="400"/>` +
+		`<img data-nexusmail-remote-src="https://count.example.com/open.gif?who=1" width="1" height="1"/>`
+	id := h.seedMessage(account.ID, inbox.ID, 1, seedOptions{subject: "Plan", bodyHTML: body})
+	response := h.do(http.MethodGet, fmt.Sprintf("/api/v1/messages/%d", id), nil)
+	shown := decodeBody[struct {
+		Message domain.Message `json:"message"`
+	}](t, response).Message.BodyHTML
+	if strings.Contains(shown, "count.example.com") || !strings.Contains(shown, "cdn.example.com/plan.png") || strings.Count(shown, "data-nexusmail-tracker") != 1 {
+		t.Fatalf("body_html = %q", shown)
+	}
+	stored, _, err := h.repo.GetMessage(context.Background(), id)
+	if err != nil || stored.BodyHTML != body {
+		t.Fatalf("stored = %q (%v)", stored.BodyHTML, err)
 	}
 }
 
@@ -851,4 +918,168 @@ func TestListMessagesHasAttachmentsFilter(t *testing.T) {
 		t.Fatalf("unread after scoped mark-read = %d, want 2", got)
 	}
 	h.expectError(h.do(http.MethodGet, "/api/v1/messages?has_attachments=maybe", nil), 400, "invalid_filter")
+}
+
+func TestPatchMessagesAnswersForEachMessage(t *testing.T) {
+	h := newHarness(t)
+	fixture := h.seedFeed(3)
+	h.provider.set(func(f *fakeProvider) {
+		f.archiveErrOf = map[int64]error{fixture.ids[1]: ports.Unavailablef("account is offline")}
+	})
+	response := h.do(http.MethodPost, "/api/v1/messages/batch", map[string]any{"ids": fixture.ids, "archive": true})
+	if response.Code != http.StatusOK {
+		t.Fatalf("batch = %d: %s", response.Code, response.Body.String())
+	}
+	answer := decodeBody[struct {
+		Done   []int64 `json:"done"`
+		Failed []struct {
+			ID   int64  `json:"id"`
+			Code string `json:"code"`
+		} `json:"failed"`
+	}](t, response)
+	if len(answer.Done) != 2 || answer.Done[0] != fixture.ids[0] || answer.Done[1] != fixture.ids[2] {
+		t.Fatalf("done = %v", answer.Done)
+	}
+	if len(answer.Failed) != 1 || answer.Failed[0].ID != fixture.ids[1] || answer.Failed[0].Code != "provider_unavailable" {
+		t.Fatalf("failed = %+v", answer.Failed)
+	}
+	h.expectError(h.do(http.MethodPost, "/api/v1/messages/batch", map[string]any{"ids": fixture.ids}), 400, "invalid_request")
+	h.expectError(h.do(http.MethodPost, "/api/v1/messages/batch", map[string]any{"ids": []int64{}, "trash": true}), 400, "invalid_request")
+}
+
+func TestListMessagesReceivedBetween(t *testing.T) {
+	h := newHarness(t)
+	account := h.seedAccount()
+	inbox := h.seedMailbox(account.ID, "INBOX", "inbox")
+	for day := int64(1); day <= 4; day++ {
+		h.seedMessage(account.ID, inbox.ID, uint32(day), seedOptions{subject: fmt.Sprint("day ", day), received: day * 1000})
+	}
+	for query, want := range map[string]string{
+		"?since=2000&until=3000": "day 3|day 2",
+		"?since=3000":            "day 4|day 3",
+		"?until=1000":            "day 1",
+	} {
+		page := h.listMessagePage(query)
+		var subjects []string
+		for _, item := range page.Items {
+			subjects = append(subjects, item.Subject)
+		}
+		if got := strings.Join(subjects, "|"); got != want || page.UnreadTotal != len(subjects) {
+			t.Errorf("%s = %q with %d unread, want %q", query, got, page.UnreadTotal, want)
+		}
+	}
+	marked := h.do(http.MethodPost, "/api/v1/messages/mark-read?since=2000&until=3000", nil)
+	if marked.Code != http.StatusOK || !strings.Contains(marked.Body.String(), `"updated":2`) {
+		t.Fatalf("mark-read = %d: %s", marked.Code, marked.Body.String())
+	}
+	h.expectError(h.do(http.MethodGet, "/api/v1/messages?since=yesterday", nil), 400, "invalid_filter")
+	h.expectError(h.do(http.MethodPost, "/api/v1/messages/mark-read?until=-1", nil), 400, "invalid_filter")
+}
+
+func TestGetMessageFoldsEarlierMailWhenAsked(t *testing.T) {
+	h := newHarness(t)
+	account := h.seedAccount()
+	inbox := h.seedMailbox(account.ID, "INBOX", "inbox")
+	body, err := mailparser.Parse(strings.NewReader("Subject: Re: Plan\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<div dir="ltr">Fine.</div><div class="gmail_quote"><div class="gmail_attr">On Tue, Dec 1, 2026 at 10:00 AM A &lt;a@example.com&gt; wrote:<br></div>` +
+		`<blockquote class="gmail_quote"><div>one</div><div>two</div><div>three</div></blockquote></div>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := h.seedMessage(account.ID, inbox.ID, 1, seedOptions{subject: "Re: Plan", bodyHTML: body.HTML})
+	path := fmt.Sprintf("/api/v1/messages/%d", id)
+	read := func(path string) string {
+		return decodeBody[struct {
+			Message domain.Message `json:"message"`
+		}](t, h.do(http.MethodGet, path, nil)).Message.BodyHTML
+	}
+	if folded := read(path + "?earlier=fold"); strings.Count(folded, `<details data-nexusmail-earlier="1">`) != 1 || !strings.Contains(folded, "three") {
+		t.Fatalf("folded = %q", folded)
+	}
+	// A script that reads mail gets it as it was.
+	if plain := read(path); strings.Contains(plain, "<details") {
+		t.Fatalf("unasked = %q", plain)
+	}
+}
+
+// The source comes from the copy kept here, and from the provider once that is gone.
+func TestDownloadMessageRaw(t *testing.T) {
+	h := newHarness(t)
+	fixture := h.seedFeed(1)
+	id := fixture.ids[0]
+	path := fmt.Sprintf("/api/v1/messages/%d/raw", id)
+	h.provider.set(func(f *fakeProvider) { f.rawErr = ports.Unavailablef("account is offline") })
+	h.expectError(h.do(http.MethodGet, path, nil), 503, "provider_unavailable")
+
+	const source = "Subject: <script>alert(1)</script>\r\n\r\nbody"
+	blob, err := h.blobs.Put(context.Background(), strings.NewReader(source), "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.provider.set(func(f *fakeProvider) { f.rawErr, f.rawBlob, f.rawCalls = nil, blob, nil })
+	check := func(asked int) {
+		t.Helper()
+		response := h.do(http.MethodGet, path, nil)
+		if response.Code != http.StatusOK || response.Body.String() != source {
+			t.Fatalf("raw = %d %q", response.Code, response.Body.String())
+		}
+		header := response.Header()
+		if header.Get("Content-Type") != "message/rfc822" || !strings.HasPrefix(header.Get("Content-Disposition"), "attachment") || header.Get("X-Content-Type-Options") != "nosniff" {
+			t.Fatalf("a browser could show it as a page: %v", header)
+		}
+		if len(h.provider.rawCalls) != asked {
+			t.Fatalf("the provider was asked %d times, want %d", len(h.provider.rawCalls), asked)
+		}
+	}
+	check(1)
+	if err := h.repo.UpdateMessageBody(context.Background(), id, "body", "", "body", &blob.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+}
+
+// Only what the person's own provider says about the sender counts, and not where mail is that nobody should trust.
+func TestGetMessageSaysWhenTheSenderIsVerified(t *testing.T) {
+	h := newHarness(t)
+	gmail := domain.Account{Email: "me@gmail.com", DisplayName: "Home", Provider: "gmail", AuthType: "password", Username: "me@gmail.com",
+		IMAPHost: "imap.gmail.com", IMAPPort: 993, IMAPTLSMode: "implicit", SMTPHost: "smtp.gmail.com", SMTPPort: 465, SMTPTLSMode: "implicit",
+		SecretCiphertext: []byte("sealed"), Status: "connected", CreatedAt: 1, UpdatedAt: 1}
+	if err := h.repo.CreateAccount(context.Background(), &gmail); err != nil {
+		t.Fatal(err)
+	}
+	qq := h.seedAccount()
+	inbox, junk := h.seedMailbox(gmail.ID, "INBOX", "inbox"), h.seedMailbox(gmail.ID, "Spam", "junk")
+	other := h.seedMailbox(qq.ID, "INBOX", "inbox")
+	const passed = "Authentication-Results: mx.google.com; dkim=pass header.d=shop.example.com; dmarc=pass header.from=shop.example.com\r\n"
+	uid := uint32(0)
+	verified := func(accountID, mailboxID int64, from, result, html string) bool {
+		t.Helper()
+		uid++
+		id := h.seedMessage(accountID, mailboxID, uid, seedOptions{subject: fmt.Sprint("mail ", uid), from: `["` + from + `"]`, bodyHTML: html})
+		blob, err := h.blobs.Put(context.Background(), strings.NewReader(result+"From: "+from+"\r\nSubject: mail\r\n\r\nbody"), "cache")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.repo.UpdateMessageBody(context.Background(), id, "body", html, "body", &blob.ID); err != nil {
+			t.Fatal(err)
+		}
+		return decodeBody[struct {
+			Verified bool `json:"sender_verified"`
+		}](t, h.do(http.MethodGet, fmt.Sprintf("/api/v1/messages/%d", id), nil)).Verified
+	}
+	const from, html = "news@shop.example.com", "<p>hello</p>"
+	if !verified(gmail.ID, inbox.ID, from, passed, html) {
+		t.Fatal("what Gmail verified is not said to be")
+	}
+	for name, got := range map[string]bool{
+		"no result":                    verified(gmail.ID, inbox.ID, from, "", html),
+		"another sender than checked":  verified(gmail.ID, inbox.ID, "news@else.example.com", passed, html),
+		"in the junk folder":           verified(gmail.ID, junk.ID, from, passed, html),
+		"a provider that says nothing": verified(qq.ID, other.ID, from, passed, html),
+		"with a warning":               verified(gmail.ID, inbox.ID, from, passed, `<a href="https://icbc-verify.top/login">https://www.icbc.com.cn/verify</a>`),
+	} {
+		if got {
+			t.Errorf("%s: verified", name)
+		}
+	}
 }

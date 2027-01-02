@@ -196,6 +196,92 @@ struct POP3MailSessionTests {
         #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).map(\.uid) == after.map(\.uid))
     }
 
+    /// Beside the time the sender's clock gave a mail stands the one at which it came, as the Go engine reads it and in what is kept.
+    @Test func theTimeOfArrivalIsKept() async throws {
+        let f = try fixture()
+        f.server.add("a")
+        // Read from the original, since the server does not give the header by itself.
+        f.server.headerless = ["a"]
+        f.server.messages[0].raw = "Received: from mx by pop; Mon, 14 Dec 2026 07:55:00 +0000\r\n" + f.server.messages[0].raw
+        let mail = session(f)
+        _ = try await mail.folderState(name: "INBOX")
+        let header = try #require(try await mail.latestHeaders(folder: "INBOX", limit: 10).first)
+        #expect(header.dateMs == 1_797_235_200_000 && header.arrivedMs == 1_797_234_900_000 && header.arrivalMs == 1_797_234_900_000)
+    }
+
+    /// What a header says of receipts goes with it into what is kept, whether the server gave it or it was read from the original.
+    @Test func whatAHeaderSaysOfReceiptsIsKept() async throws {
+        let f = try fixture()
+        f.server.add("asks")
+        f.server.add("report")
+        f.server.headerless = ["asks", "report"]
+        f.server.messages[0].raw = "Disposition-Notification-To: Ann <Ann@example.test>\r\n" + f.server.messages[0].raw
+        f.server.messages[1].raw = "Content-Type: multipart/report; report-type=disposition-notification; boundary=b\r\n" + f.server.messages[1].raw
+        let mail = session(f)
+        _ = try await mail.folderState(name: "INBOX")
+        let headers = try await mail.latestHeaders(folder: "INBOX", limit: 10).sorted { $0.uid < $1.uid }
+        #expect(headers.map(\.asksReceipt) == [["ann@example.test"], []] && headers.map(\.report) == ["", "receipt"])
+        #expect(headers.map(\.category) == ["", "notification"])
+    }
+
+    /// An earlier version kept a header it could not read. It is read once more, and then not again, whatever it says.
+    @Test func aGarbledHeaderIsReadOnceMore() async throws {
+        let f = try fixture()
+        f.server.add("a", subject: "账单")
+        f.server.add("b", subject: "\u{FFFD}")
+        let mail = session(f)
+        _ = try await mail.folderState(name: "INBOX")
+        try f.db.execute(sql: """
+            UPDATE pop3_messages SET header_json = '{"uid":' || uid || ',"from":"","subject":"' || char(65533) || '","dateMs":1,"flags":[],"sizeBytes":1}';
+            """)
+        #expect(try await mail.latestHeaders(folder: "INBOX", limit: 10).allSatisfy { $0.from.isEmpty })
+        for asked in [2, 0] {
+            f.clock.advance(120)
+            f.server.clearCommands()
+            _ = try await mail.folderState(name: "INBOX")
+            #expect(f.server.commands.filter { $0.hasPrefix("TOP") }.count == asked)
+        }
+        let headers = try await mail.latestHeaders(folder: "INBOX", limit: 10)
+        #expect(Set(headers.map(\.subject)) == ["账单", "\u{FFFD}"] && headers.allSatisfy { $0.from == "Ann <ann@example.test>" })
+    }
+
+    /// The server refuses the second read for a moment: "（读不到这封邮件的标题）" stood in place of what could be read of the header, and
+    /// for good.
+    @Test func aGarbledHeaderStaysUntilThereIsABetterOne() async throws {
+        let f = try fixture()
+        f.server.add("a", subject: "账单 1234")
+        let mail = session(f)
+        _ = try await mail.folderState(name: "INBOX")
+        try f.db.execute(sql: """
+            UPDATE pop3_messages SET header_json = '{"uid":' || uid || ',"messageId":"<a@example.test>","from":"","subject":"' || char(65533, 65533)
+                || ' 1234","dateMs":1,"flags":[],"sizeBytes":1}';
+            """)
+        (f.server.headerless, f.server.unreadable) = (["a"], ["a"])
+        func check() async throws -> MessageHeaderDTO? {
+            f.clock.advance(120)
+            f.server.clearCommands()
+            _ = try await mail.folderState(name: "INBOX")
+            return try await mail.latestHeaders(folder: "INBOX", limit: 10).first
+        }
+        let stored = try f.db.query(sql: "SELECT header_json FROM pop3_messages;").first?["header_json"] as? String ?? ""
+        for time in 1...POP3MailSession.keptTries + 2 {
+            let header = try await check()
+            #expect(header?.subject == "\u{FFFD}\u{FFFD} 1234" && header?.messageId == "<a@example.test>")
+            #expect(f.server.commands.filter { $0.hasPrefix("TOP") }.count == (time <= POP3MailSession.keptTries ? 1 : 0))
+            #expect(!f.server.commands.contains { $0.hasPrefix("RETR") })
+        }
+        #expect(try f.db.query(sql: "SELECT message_id FROM pop3_messages;").first?["message_id"] as? String == "<a@example.test>")
+        try f.db.executeStatement(sql: "UPDATE pop3_messages SET header_json = ?;", bindings: [stored])
+        _ = try await check()
+        (f.server.headerless, f.server.unreadable) = ([], [])
+        #expect(try await check()?.subject == "账单 1234")
+        _ = try await check()
+        #expect(!f.server.commands.contains { $0.hasPrefix("TOP") })
+        // Nor does it take the place of anything in the list, and any title takes its own.
+        #expect(!SyncCoordinator.isBetter(POP3MailSession.unreadTitle, than: "\u{FFFD}") && !SyncCoordinator.isBetter(POP3MailSession.unreadTitle, than: ""))
+        #expect(SyncCoordinator.isBetter("账单", than: POP3MailSession.unreadTitle))
+    }
+
     /// The monitor asks whether anything changed and, when that cannot be told, where the inbox stands. A server that
     /// refused the first login is not sent a second one for that; the next check, or a forced one, logs in again.
     @Test func aRefusedLoginIsNotRepeatedForTheSameCheck() async throws {

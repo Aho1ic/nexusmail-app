@@ -2,7 +2,9 @@ package http
 
 import (
 	"fmt"
+	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -47,6 +49,9 @@ func (s *Server) listGatewayMailboxes(c *gin.Context) {
 	if err != nil {
 		writeError(c, err)
 		return
+	}
+	if only := tokenTempMailboxes(c); only != nil {
+		summaries = slices.DeleteFunc(summaries, func(item ports.TempMailboxSummary) bool { return !slices.Contains(only, item.Mailbox.ID) })
 	}
 	if summaries == nil {
 		summaries = []ports.TempMailboxSummary{}
@@ -217,8 +222,9 @@ func (s *Server) listGatewayMessages(c *gin.Context) {
 	}
 
 	filter := ports.TempMessageFilter{
-		Query:  c.Query("query"),
-		Cursor: c.Query("cursor"),
+		MailboxIDs: tokenTempMailboxes(c),
+		Query:      c.Query("query"),
+		Cursor:     c.Query("cursor"),
 	}
 
 	if mbIDStr := c.Query("mailbox_id"); mbIDStr != "" {
@@ -243,11 +249,7 @@ func (s *Server) listGatewayMessages(c *gin.Context) {
 	}
 
 	for i := range page.Items {
-		if page.Items[i].OTPCode == nil || *page.Items[i].OTPCode == "" {
-			if code, ok := nexusmail.DetectOTP(page.Items[i].Subject, page.Items[i].BodyText, page.Items[i].BodyHTML); ok {
-				page.Items[i].OTPCode = &code
-			}
-		}
+		prepareTempMessage(&page.Items[i])
 	}
 
 	c.JSON(http.StatusOK, page)
@@ -271,13 +273,21 @@ func (s *Server) getGatewayMessage(c *gin.Context) {
 		return
 	}
 
+	msg.SignInLink = nexusmail.DetectSignInLink(msg.Subject, msg.BodyText, msg.BodyHTML)
+	msg.PasswordLink = nexusmail.DetectPasswordLink(msg.Subject, msg.BodyText, msg.BodyHTML)
+	prepareTempMessage(&msg)
+	c.JSON(http.StatusOK, msg)
+}
+
+// prepareTempMessage makes a stored message ready for a page that shows it: with the code found in it, and without the
+// pictures that are only there to be fetched, so that a yes to pictures does not fetch those. Nothing of it is stored.
+func prepareTempMessage(msg *domain.TempMessage) {
 	if msg.OTPCode == nil || *msg.OTPCode == "" {
 		if code, ok := nexusmail.DetectOTP(msg.Subject, msg.BodyText, msg.BodyHTML); ok {
 			msg.OTPCode = &code
 		}
 	}
-
-	c.JSON(http.StatusOK, msg)
+	msg.BodyHTML = nexusmail.DropTrackers(msg.BodyHTML)
 }
 
 type patchMessageJSON struct {
@@ -418,7 +428,7 @@ func (s *Server) downloadGatewayAttachment(c *gin.Context) {
 	}
 
 	c.Header("Content-Type", hdr.ContentType)
-	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, hdr.Filename))
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": hdr.Filename}))
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Header("Cache-Control", "no-store")
 

@@ -16,6 +16,8 @@ import (
 
 	goimap "github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-sasl"
+
+	"nexusmail/internal/mailcore/mailtls"
 )
 
 // tlsConfigFor builds the client TLS configuration for one host. Verification
@@ -27,7 +29,7 @@ import (
 // Trusting a private CA is a product decision the spec defers to an explicit,
 // user-verified flow; the prototype must not expose it as a convenience flag.
 var tlsConfigFor = func(host string) *tls.Config {
-	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	return mailtls.ClientConfig(host, nil)
 }
 
 func tlsClient(conn net.Conn, config *tls.Config) *tls.Conn {
@@ -131,7 +133,12 @@ func (g *stallGuard) Write(payload []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 	_ = g.Conn.SetWriteDeadline(time.Now().Add(time.Duration(g.window.Load())))
-	return g.Conn.Write(payload)
+	n, err := g.Conn.Write(payload)
+	if n > 0 && !g.cancelled.Load() {
+		// A server says nothing while it takes a large mail in, and the read that waits beside it is not a silence of the line.
+		_ = g.Conn.SetReadDeadline(time.Now().Add(time.Duration(g.window.Load())))
+	}
+	return n, err
 }
 
 // loginRefusals are the words, in lower case, that a refused name or password comes in from servers that send no

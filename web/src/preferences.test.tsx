@@ -40,9 +40,20 @@ describe('preferences storage', () => {
       stackBySender: true, stackConsecutive: false,
       accountColors: { '3': '#5E87B0' },
       signatures: { '3': 'Ada\n工程部' }, accountTags: { '3': '工作' },
+      askBeforeLinks: false, textSize: 18, pictureSenders: ['a@example.com'],
+      rowActions: ['star', 'trash'],
     }
     savePreferences(stored)
     expect(loadPreferences()).toEqual({ ...stored, accountColors: { '3': '#5e87b0' } })
+  })
+
+  it('keeps an empty choice of row buttons, and only those there are', () => {
+    localStorage.setItem(storageKey, JSON.stringify({ rowActions: [] }))
+    expect(loadPreferences().rowActions).toEqual([])
+    localStorage.setItem(storageKey, JSON.stringify({ rowActions: ['trash', 'explode', 'read', 4] }))
+    expect(loadPreferences().rowActions).toEqual(['read', 'trash'])
+    localStorage.setItem(storageKey, JSON.stringify({ rowActions: 'all' }))
+    expect(loadPreferences().rowActions).toEqual(defaultPreferences.rowActions)
   })
 
   it('drops non-text signatures and tags and cuts them to their limits', () => {
@@ -154,7 +165,7 @@ describe('settings dialog', () => {
     const onDeleted = vi.fn()
     const onLogout = vi.fn()
     render(<SettingsDialog preferences={{ ...defaultPreferences, ...overrides }} accounts={accounts}
-      onChange={onChange} onClose={onClose} onAddAccount={onAddAccount} onDeleted={onDeleted} onLogout={onLogout} />)
+      onChange={onChange} onClose={onClose} onAddAccount={onAddAccount} onRenewAccount={() => undefined} onRestored={() => undefined} onDeleted={onDeleted} onLogout={onLogout} />)
     return { onChange, onClose, onAddAccount, onDeleted, onLogout }
   }
 
@@ -270,7 +281,7 @@ describe('settings dialog', () => {
   it('stops listening for Escape once unmounted', () => {
     const onClose = vi.fn()
     const view = render(<SettingsDialog preferences={defaultPreferences} accounts={[]}
-      onChange={() => undefined} onClose={onClose} onAddAccount={() => undefined} onDeleted={() => undefined} onLogout={() => undefined} />)
+      onChange={() => undefined} onClose={onClose} onAddAccount={() => undefined} onRenewAccount={() => undefined} onRestored={() => undefined} onDeleted={() => undefined} onLogout={() => undefined} />)
     view.unmount()
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(onClose).not.toHaveBeenCalled()

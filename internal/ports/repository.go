@@ -10,14 +10,21 @@ import (
 
 type MessageFilter struct {
 	AccountID *int64
-	MailboxID *int64
-	Folder    string
-	IsRead    *bool
-	IsStarred *bool
+	// AccountIDs are the accounts the view may have at all, nil for every one: a request made with a token for some of
+	// them. AccountID narrows within it.
+	AccountIDs []int64
+	MailboxID  *int64
+	Folder     string
+	IsRead     *bool
+	IsStarred  *bool
 	// HasAttachments narrows to mail with (or without) attachments. Like
 	// IsStarred it is a scope: the unread count and mark-read honour it.
 	HasAttachments *bool
 	Query          string
+	// Since and Until bound when a message was received, in milliseconds, both
+	// included. A scope like HasAttachments.
+	Since *int64
+	Until *int64
 	// Sender narrows to one mailbox address (case-insensitive). Used by the
 	// sender-stack pane so a stack can list mail past the loaded page.
 	Sender string
@@ -212,6 +219,22 @@ type Repository interface {
 	OAuthClientRepo
 	Ping(context.Context) error
 	Close() error
+}
+
+// StoreStats says how much there is, and nothing of what it is.
+type StoreStats struct {
+	// Schema is the newest migration applied.
+	Schema    int
+	Bytes     int64
+	Blobs     int
+	BlobBytes int64
+	Counts    []StoreCount
+}
+
+// StoreCount is how many of one thing there are.
+type StoreCount struct {
+	Name  string
+	Count int64
 }
 
 type BlobStore interface {

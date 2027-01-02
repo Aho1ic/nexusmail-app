@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net/http"
 
+	"nexusmail/internal/ports"
 	"nexusmail/internal/provider/oauth"
+	accountservice "nexusmail/internal/service/account"
 
 	"github.com/gin-gonic/gin"
 )
@@ -60,6 +62,7 @@ func (s *Server) deleteOAuthClient(c *gin.Context) {
 func (s *Server) startOAuth(c *gin.Context) {
 	var input struct {
 		DisplayName string `json:"display_name"`
+		AccountID   int64  `json:"account_id"`
 	}
 	// An absent body is fine — the display name is optional — so only a malformed
 	// one is refused. ShouldBindJSON reports EOF for an empty body.
@@ -68,7 +71,22 @@ func (s *Server) startOAuth(c *gin.Context) {
 		return
 	}
 	providerName := c.Param("provider")
-	authURL, state, err := s.oauth.Start(providerName, input.DisplayName)
+	var authURL, state string
+	var err error
+	if input.AccountID != 0 {
+		account, readErr := s.repo.GetAccount(c.Request.Context(), input.AccountID)
+		if readErr != nil {
+			writeError(c, readErr)
+			return
+		}
+		if account.Provider != providerName {
+			fail(c, http.StatusBadRequest, "invalid_request", "account_id belongs to another provider", nil)
+			return
+		}
+		authURL, state, err = s.oauth.StartAgain(account)
+	} else {
+		authURL, state, err = s.oauth.Start(providerName, input.DisplayName)
+	}
 	if err != nil {
 		writeOAuthError(c, err)
 		return
@@ -110,22 +128,34 @@ func (s *Server) completeOAuth(c *gin.Context) {
 		return
 	}
 	providerName := c.Param("provider")
-	email, displayName, refreshToken, err := s.oauth.Exchange(c.Request.Context(), providerName, state, code)
+	grant, err := s.oauth.Exchange(c.Request.Context(), providerName, state, code)
 	if err != nil {
 		// The provider and state detail in err does not belong in a response body,
 		// but the cause does belong in the log: an exchange that fails against a
 		// correctly configured client is a deployment problem, not a user one.
 		slog.Warn("manual oauth exchange failed", "request_id", c.GetString("request_id"), "provider", providerName, "error", err)
-		writeOAuthError(c, err)
+		if errors.Is(err, ports.ErrInvalidInput) {
+			writeOAuthError(c, err)
+			return
+		}
+		// The same reasons the callback gives. These used to end in a redacted 500.
+		fail(c, http.StatusBadRequest, oauth.FailureReason(err), "the authorization could not be completed", nil)
 		return
 	}
-	account, err := s.accounts.AddOAuth(c.Request.Context(), providerName, email, displayName, refreshToken)
+	account, created, err := s.connectOAuth(c.Request.Context(), providerName, grant)
+	if errors.Is(err, accountservice.ErrOtherAddress) {
+		fail(c, http.StatusConflict, "wrong_account", err.Error(), gin.H{"signed_in_as": grant.Email})
+		return
+	}
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	s.sync.StartAccount(s.appCtx, account)
-	c.JSON(http.StatusCreated, account)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	c.JSON(status, account)
 }
 
 // writeOAuthError separates "the deployment has no OAuth client" from every other

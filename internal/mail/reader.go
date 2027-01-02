@@ -2,7 +2,6 @@ package mail
 
 import (
 	"bytes"
-	"errors"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -82,7 +81,7 @@ func readerImageURL(value string) string {
 		return ""
 	}
 	parsed, err := url.Parse(value)
-	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil {
+	if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || leadsInside(value) {
 		return ""
 	}
 	return parsed.String()
@@ -150,12 +149,10 @@ func ReaderInlineImages(reader io.Reader) ([]ReaderInlineImage, error) {
 		readers := []message.MultipartReader{multipart}
 		for len(readers) > 0 {
 			part, partErr := readers[len(readers)-1].NextPart()
-			if errors.Is(partErr, io.EOF) {
+			if partErr != nil && !isAdvisory(partErr) {
+				// The end of this multipart, or as far as it can be read, as in parse.
 				readers = readers[:len(readers)-1]
 				continue
-			}
-			if partErr != nil && !isAdvisory(partErr) {
-				return images, partErr
 			}
 			if nested := multipartParts(part); nested != nil {
 				if len(readers) < maxParsedMIMEDepth {

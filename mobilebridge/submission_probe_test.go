@@ -2,6 +2,7 @@ package mobilebridge
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
@@ -10,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -364,5 +367,60 @@ func TestProbeSubmissionNamesAConnectionThatNeverReachedSMTP(t *testing.T) {
 	config.RootCAPEM = ""
 	if err := ProbeSubmission(config, "secret", nil); !errors.As(err, &bridge) || bridge.Message != "submission stage=connect kind=tls" {
 		t.Fatalf("err = %v, want a TLS failure at the connect stage", err)
+	}
+}
+
+// standardPorts sends the dials for "localhost" on a standard submission port to servers of the test's own; a port with
+// none is refused, as a network that blocks it does. It returns the ports dialled so far.
+func standardPorts(t *testing.T, servers map[string]int) func() []string {
+	t.Helper()
+	var mu sync.Mutex
+	var dialled []string
+	previous := directDial
+	directDial = func(ctx context.Context, address string, timeout time.Duration) (net.Conn, error) {
+		_, port, _ := net.SplitHostPort(address)
+		if port != "465" && port != "587" {
+			return previous(ctx, address, timeout)
+		}
+		mu.Lock()
+		dialled = append(dialled, port)
+		mu.Unlock()
+		if servers[port] == 0 {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+		}
+		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", net.JoinHostPort("localhost", strconv.Itoa(servers[port])))
+	}
+	t.Cleanup(func() { directDial = previous })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(dialled)
+	}
+}
+
+func TestProbeSubmissionPassesOverTheOtherPortWhereTheNetworkBlocksTheConfiguredOne(t *testing.T) {
+	config, _ := probeServer(t, "starttls")
+	dialled := standardPorts(t, map[string]int{"587": config.Port})
+	config.Port, config.TLSMode = 465, "implicit"
+	if err := ProbeSubmission(config, "right", nil); err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if got := dialled(); !slices.Equal(got, []string{"465", "587"}) {
+		t.Fatalf("dialled %q", got)
+	}
+	// A wrong password is told as one, whatever port it was tried over.
+	var bridge *BridgeError
+	if err := ProbeSubmission(config, "wrong", nil); !errors.As(err, &bridge) || bridge.Code != CodeAuthFailed {
+		t.Fatalf("err = %v, want auth_failed", err)
+	}
+}
+
+func TestProbeSubmissionNamesTheConfiguredPortWhenBothAreBlocked(t *testing.T) {
+	standardPorts(t, nil)
+	config := &ConnectConfig{Host: "blocked.example.test", Port: 587, Username: "sender@example.test", TLSMode: "starttls"}
+	var bridge *BridgeError
+	if err := ProbeSubmission(config, "secret", nil); !errors.As(err, &bridge) || bridge.Code != CodeNetwork ||
+		!strings.HasPrefix(bridge.Message, "submission stage=connect kind=network; dial tcp") {
+		t.Fatalf("err = %v, want a network failure at the connect stage", err)
 	}
 }

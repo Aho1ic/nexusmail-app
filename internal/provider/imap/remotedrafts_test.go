@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,12 @@ import (
 func draftsHarness(t *testing.T, options ...harnessOption) (*harness, context.CancelFunc) {
 	t.Helper()
 	h := newHarness(t, options...)
+	return h, startWithDrafts(t, h)
+}
+
+// startWithDrafts is draftsHarness for a harness that was changed before anything connects.
+func startWithDrafts(t *testing.T, h *harness) context.CancelFunc {
+	t.Helper()
 	for _, name := range []string{"Drafts", "Sent"} {
 		if err := h.user.Create(name, nil); err != nil {
 			t.Fatalf("create %s: %v", name, err)
@@ -47,7 +54,7 @@ func draftsHarness(t *testing.T, options ...harnessOption) (*harness, context.Ca
 		_, err := h.repo.GetMailboxByRole(context.Background(), h.account.ID, "drafts")
 		return err == nil
 	})
-	return h, cancel
+	return cancel
 }
 
 func addressJSON(values ...string) string {
@@ -567,6 +574,180 @@ func TestAppendSentMarksTheCopySeen(t *testing.T) {
 	// shows the Sent folder with a permanent unread badge.
 	if !hasFlag(remote[0].flags, goimap.FlagSeen) {
 		t.Errorf("flags are %v, want to include \\Seen", remote[0].flags)
+	}
+}
+
+// Some mailboxes file what they send themselves, whatever the preset says.
+func TestAppendSentLeavesTheProvidersOwnCopyAlone(t *testing.T) {
+	h, _ := draftsHarness(t)
+	payload := []byte(rawMessage("outgoing"))
+	for range 2 {
+		if err := h.supervisor.AppendSent(context.Background(), h.account.ID, payload); err != nil {
+			t.Fatalf("append sent: %v", err)
+		}
+	}
+	if err := h.supervisor.AppendSent(context.Background(), h.account.ID, []byte(rawMessage("another"))); err != nil {
+		t.Fatalf("append sent: %v", err)
+	}
+	if remote := remoteMessages(t, h, "Sent"); len(remote) != 2 {
+		t.Fatalf("Sent holds %d messages, want one of each", len(remote))
+	}
+}
+
+// The look into Sent comes before the copy is written, on the connection the copy goes over as well. A server that answers
+// it badly, or not at all, takes that connection with it, and the copy was lost with nothing to try it again.
+func TestAppendSentFilesTheCopyWhateverBecomesOfTheLook(t *testing.T) {
+	isAnswer := func(line string) bool {
+		return strings.HasPrefix(line, "* SEARCH") || strings.HasPrefix(line, "* ESEARCH")
+	}
+	for name, newFilter := range map[string]func() func(string) (string, bool){
+		"an answer that cannot be read": func() func(string) (string, bool) {
+			return func(line string) (string, bool) {
+				if isAnswer(line) {
+					return "* SEARCH one two\r\n", true
+				}
+				return line, true
+			}
+		},
+		"a connection that ends": func() func(string) (string, bool) {
+			return func(line string) (string, bool) { return line, !isAnswer(line) }
+		},
+		"no answer": func() func(string) (string, bool) {
+			silent := false
+			return func(line string) (string, bool) {
+				if silent = silent || isAnswer(line); silent {
+					return "", true
+				}
+				return line, true
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			var bad atomic.Bool
+			filterResponses(h, func() func(string) (string, bool) {
+				filter := newFilter()
+				return func(line string) (string, bool) {
+					if !bad.Load() {
+						return line, true
+					}
+					return filter(line)
+				}
+			})
+			h.supervisor.sentLook = 500 * time.Millisecond
+			startWithDrafts(t, h)
+			bad.Store(true)
+			ctx, cancel := context.WithTimeout(context.Background(), postDeliveryWindow)
+			defer cancel()
+			if err := h.supervisor.AppendSent(ctx, h.account.ID, []byte(rawMessage("outgoing"))); err != nil {
+				t.Fatalf("append sent: %v", err)
+			}
+			if ctx.Err() != nil {
+				t.Error("it took longer than the send worker waits")
+			}
+			bad.Store(false)
+			remote := remoteMessages(t, h, "Sent")
+			if len(remote) != 1 || !hasFlag(remote[0].flags, goimap.FlagSeen) {
+				t.Fatalf("Sent holds %+v, want the copy", remote)
+			}
+		})
+	}
+}
+
+// postDeliveryWindow is what the send worker allows for all it does after a delivery.
+const postDeliveryWindow = 30 * time.Second
+
+// Some servers answer a search for a header they do not index with mail that does not have it.
+func TestAppendSentTakesNoOtherMailForTheCopy(t *testing.T) {
+	h := newHarness(t)
+	var wrong atomic.Bool
+	filterResponses(h, func() func(string) (string, bool) {
+		return func(line string) (string, bool) {
+			switch {
+			case !wrong.Load():
+			case strings.HasPrefix(line, "* SEARCH"):
+				return "* SEARCH 1\r\n", true
+			case strings.HasPrefix(line, "* ESEARCH") && !strings.Contains(line, " ALL "):
+				return strings.TrimRight(line, "\r\n") + " ALL 1\r\n", true
+			}
+			return line, true
+		}
+	})
+	startWithDrafts(t, h)
+	if err := h.supervisor.AppendSent(context.Background(), h.account.ID, []byte(rawMessage("another"))); err != nil {
+		t.Fatalf("append sent: %v", err)
+	}
+	wrong.Store(true)
+	for range 2 {
+		if err := h.supervisor.AppendSent(context.Background(), h.account.ID, []byte(rawMessage("another"))); err != nil {
+			t.Fatalf("append sent: %v", err)
+		}
+	}
+	if remote := remoteMessages(t, h, "Sent"); len(remote) != 1 {
+		t.Fatalf("Sent holds %d messages, want the copy once", len(remote))
+	}
+	if err := h.supervisor.AppendSent(context.Background(), h.account.ID, []byte(rawMessage("outgoing"))); err != nil {
+		t.Fatalf("append sent: %v", err)
+	}
+	if remote := remoteMessages(t, h, "Sent"); len(remote) != 2 {
+		t.Fatalf("Sent holds %d messages, want the copy beside the other mail", len(remote))
+	}
+}
+
+// A refusal is an answer: the connection goes on, and the copy goes over it.
+func TestAppendSentGoesOnWhereTheLookIsRefused(t *testing.T) {
+	refuse := &atomic.Bool{}
+	h, _ := draftsHarness(t, withScript(&script{search: func(*goimap.SearchCriteria) error {
+		if refuse.Load() {
+			return refusal("no such search")
+		}
+		return nil
+	}}))
+	refuse.Store(true)
+	rt, err := h.supervisor.runtime(h.account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := rt.client.Load()
+	if err := h.supervisor.AppendSent(context.Background(), h.account.ID, []byte(rawMessage("outgoing"))); err != nil {
+		t.Fatalf("append sent: %v", err)
+	}
+	if rt.client.Load() != before {
+		t.Error("the connection was given up")
+	}
+	refuse.Store(false)
+	if remote := remoteMessages(t, h, "Sent"); len(remote) != 1 {
+		t.Fatalf("Sent holds %d messages, want the copy", len(remote))
+	}
+}
+
+// The look opens Sent read-only, and a server may then take nothing into it on that connection: the copy goes over another one. A
+// server that never takes it is asked twice, and its refusal is told.
+func TestAppendSentWritesElsewhereWhereTheLookCostsTheWriting(t *testing.T) {
+	var asked atomic.Int32
+	var never atomic.Bool
+	h, _ := draftsHarness(t, withScript(&script{appending: func(mailbox string, readOnly bool) error {
+		if mailbox != "Sent" {
+			return nil
+		}
+		asked.Add(1)
+		if readOnly || never.Load() {
+			return refusal("mailbox is read-only")
+		}
+		return nil
+	}}))
+	if err := h.supervisor.AppendSent(context.Background(), h.account.ID, []byte(rawMessage("outgoing"))); err != nil {
+		t.Fatalf("append sent: %v", err)
+	}
+	if remote := remoteMessages(t, h, "Sent"); len(remote) != 1 || asked.Load() != 2 {
+		t.Fatalf("Sent holds %d messages after %d tries, want the copy after two", len(remote), asked.Load())
+	}
+	never.Store(true)
+	if err := h.supervisor.AppendSent(context.Background(), h.account.ID, []byte(rawMessage("another"))); err == nil {
+		t.Fatal("a copy nobody took was reported as filed")
+	}
+	if remote := remoteMessages(t, h, "Sent"); len(remote) != 1 || asked.Load() != 4 {
+		t.Fatalf("Sent holds %d messages after %d tries", len(remote), asked.Load())
 	}
 }
 

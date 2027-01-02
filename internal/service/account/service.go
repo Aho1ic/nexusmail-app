@@ -85,6 +85,64 @@ func (s *Service) create(ctx context.Context, preset provider.Preset, email, dis
 	return account, nil
 }
 
+// WithPassword returns the account carrying a new authorization code or app password, sealed but not stored: the
+// caller signs in with it first, so a mistyped one never replaces what is there. SaveCredential stores it.
+func (s *Service) WithPassword(ctx context.Context, accountID int64, password string) (domain.Account, error) {
+	account, err := s.repo.GetAccount(ctx, accountID)
+	if err != nil {
+		return domain.Account{}, err
+	}
+	if account.AuthType != "password" {
+		return domain.Account{}, ports.Invalidf("provider requires OAuth2")
+	}
+	if password == "" {
+		return domain.Account{}, ports.Invalidf("authorization code is required")
+	}
+	return s.withCredential(account, Credential{Password: password})
+}
+
+// ErrOtherAddress reports a consent that was given by another mailbox than the one being signed in to again.
+var ErrOtherAddress = errors.New("signed in to another address")
+
+// WithRefreshToken is WithPassword for a completed OAuth consent. accountID 0 looks the account up by its address,
+// for a consent that was started as a new connection. The consent itself says whose mailbox it opens; another
+// address than the account's is refused with ErrOtherAddress, or the account would go on under the wrong mailbox.
+func (s *Service) WithRefreshToken(ctx context.Context, accountID int64, providerName, email, refreshToken string) (domain.Account, error) {
+	accounts, err := s.repo.ListAccounts(ctx)
+	if err != nil {
+		return domain.Account{}, err
+	}
+	for _, account := range accounts {
+		same := account.Provider == providerName && strings.EqualFold(account.Email, email)
+		if accountID != 0 && account.ID != accountID || accountID == 0 && !same {
+			continue
+		}
+		if !same {
+			return domain.Account{}, ports.Conflictf("%w", ErrOtherAddress)
+		}
+		if account.AuthType != "oauth2" || refreshToken == "" {
+			return domain.Account{}, ports.Invalidf("invalid OAuth account")
+		}
+		return s.withCredential(account, Credential{RefreshToken: refreshToken})
+	}
+	return domain.Account{}, ports.NotFoundf("account not found")
+}
+
+func (s *Service) withCredential(account domain.Account, credential Credential) (domain.Account, error) {
+	ciphertext, err := s.seal(credential)
+	if err != nil {
+		return domain.Account{}, err
+	}
+	account.SecretCiphertext = ciphertext
+	return account, nil
+}
+
+// SaveCredential stores the credential the account carries. Everything else about it, its mail and drafts
+// included, stays as it is.
+func (s *Service) SaveCredential(ctx context.Context, account domain.Account) error {
+	return s.repo.UpdateAccountSecret(ctx, account.ID, account.SecretCiphertext)
+}
+
 func (s *Service) Credential(account domain.Account) (Credential, error) {
 	plaintext, err := s.box.Open(account.SecretCiphertext)
 	if err != nil {
